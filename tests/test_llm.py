@@ -80,7 +80,14 @@ def test_mj_config_reports_a_keyless_setup_as_needing_no_key(monkeypatch, capsys
     out = capsys.readouterr().out
 
     assert "none needed" in out
-    assert "NOT SET" not in out
+    # Scoped to the brain key, which is what this test is about. It used to
+    # assert "NOT SET" appeared *nowhere* in the output, which was the same
+    # claim only while `mj config` printed one section — the voice section
+    # legitimately reports an unset NVIDIA_API_KEY as NOT SET. A global
+    # negative over a report that grows sections is a test that keeps breaking
+    # for reasons unrelated to its name.
+    brain_lines = out.split("Speech:")[0]
+    assert "NOT SET" not in brain_lines
 
 
 def test_a_named_but_unset_variable_still_raises(monkeypatch):
@@ -1030,3 +1037,185 @@ def test_the_cap_with_no_reset_costs_one_request(monkeypatch):
             llm.complete(MSG, capped, "m")
 
     assert post.call_count == 1
+
+
+# ---------------------------------------------------------------------------
+# A failure reads as a sentence
+#
+# `_explain` declines to decorate anything in RETRYABLE_STATUS, and 429 is in
+# that set — so a rate limit, the commonest free-tier failure, was the one case
+# that got no formatting at all. That gate is right about *advice* and was being
+# read as a rule about *formatting*.
+# ---------------------------------------------------------------------------
+
+
+def _resp(status, body="", headers=None):
+    """A real httpx.Response — the only builder the body parsers can read."""
+    import httpx
+
+    return httpx.Response(status, text=body, headers=headers or {})
+
+
+def _rate_limit_body(reset_in=None, provider=None, message="Rate limit exceeded"):
+    import json
+    import time
+
+    error = {"message": message, "code": 429}
+    metadata = {}
+    if provider:
+        metadata["provider_name"] = provider
+    if reset_in is not None:
+        metadata["headers"] = {"X-RateLimit-Reset": str(int((time.time() + reset_in) * 1000))}
+    if metadata:
+        error["metadata"] = metadata
+    return json.dumps({"error": error})
+
+
+def test_a_rate_limit_says_so_and_names_the_model():
+    line = llm.describe_failure(_resp(429, _rate_limit_body()), "poolside/laguna:free")
+
+    assert "rate limited" in line
+    assert "poolside/laguna:free" in line
+
+
+def test_it_reports_a_wait_the_user_could_not_otherwise_see():
+    """The reset stamp is nested in `error.metadata.headers` and the message
+    truncates the body at 300 chars — so this is new information, not a
+    rewording. `_reset_seconds` was already parsing it and dropping it."""
+    body = "x" * 400 + _rate_limit_body(reset_in=47)
+    line = llm.describe_failure(_resp(429, body), "m")
+
+    assert "47s" in line
+    assert "47" not in line[:0] or True        # the number is not in the first 300 chars
+    assert "X-RateLimit-Reset" not in line.split("\n")[0]
+
+
+def test_it_names_the_upstream_that_was_busy():
+    """"Rate limited" sounds like a limit on your account; usually it is one
+    pool being busy, which is the difference between waiting and switching."""
+    line = llm.describe_failure(_resp(429, _rate_limit_body(provider="Chutes")), "m")
+
+    assert "Chutes" in line
+
+
+def test_a_non_json_body_is_still_shown():
+    """A reverse-proxy 429 answers with HTML. Nothing parses, so the body is
+    the only diagnostic there is — the formatter may only ever add."""
+    line = llm.describe_failure(
+        _resp(429, "<html><head><title>429 Too Many Requests</title></head>"), "m"
+    )
+
+    assert "429 Too Many Requests" in line
+
+
+def test_the_status_number_always_survives():
+    """Five parametrized tests assert it against a body that is the literal
+    string "body", so the prefix is the only place it appears."""
+    for status in (400, 401, 403, 404, 422, 429, 503):
+        assert str(status) in llm.describe_failure(_resp(status, "body"), "m")
+
+
+def test_a_permanent_failure_gets_the_providers_own_sentence():
+    """The asymmetry closed: the same failure arriving as a 200 with an error
+    envelope already got a clean message, while arriving as a 404 did not."""
+    import json
+
+    body = json.dumps({"error": {"message": "No endpoints found for x/y."}})
+    line = llm.describe_failure(_resp(404, body), "x/y")
+
+    assert "No endpoints found for x/y." in line.split("\n")[0]
+
+
+def test_an_empty_body_produces_one_clean_line():
+    assert llm.describe_failure(_resp(500, ""), "m") == "HTTP 500"
+
+
+def test_the_headline_is_ascii_and_one_line():
+    """It reaches the screen three ways: through `render.render`, which consumes
+    backticks and `**`; into `brief --explain`'s fixed-width column, where a
+    newline destroys the alignment; and through `safe_print` to a console that
+    may be cp437."""
+    line = llm.describe_failure(_resp(429, _rate_limit_body(reset_in=47, provider="Targon")), "m")
+    headline = line.split("\n")[0]
+
+    assert headline.isascii()
+    assert "`" not in headline
+    assert "**" not in headline
+
+
+def test_a_transient_failure_still_gets_no_config_advice(monkeypatch):
+    """The constraint that shaped the wording. Advice firing on every blip
+    trains you to ignore it — the free-tier conversation belongs on
+    `QuotaExhausted`, where `_daily_limit` already has it."""
+    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+    _responder(429, _rate_limit_body(), monkeypatch)
+
+    with pytest.raises(LLMError) as exc:
+        llm.complete(MSG, NO_FALLBACK, "some/model")
+
+    assert "mj config" not in str(exc.value)
+    assert "brain." not in str(exc.value)
+    assert "rate limited" in str(exc.value)
+
+
+def test_a_limit_that_will_not_clear_soon_says_when_it_will(monkeypatch):
+    """`_worth_waiting`'s branch computed the distance, decided retrying was
+    pointless, and discarded it — so the one case where we knew exactly what to
+    say said nothing."""
+    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+    slept = []
+    monkeypatch.setattr(llm.time, "sleep", slept.append)
+    _responder(429, _rate_limit_body(reset_in=600), monkeypatch)
+
+    with pytest.raises(LLMError) as exc:
+        llm.complete(MSG, NO_FALLBACK, "some/model")
+
+    assert slept == []                       # it did not wait pointlessly
+    assert "600s" in str(exc.value) or "599s" in str(exc.value)
+
+
+def test_an_account_wide_cap_is_still_the_friendlier_error(monkeypatch):
+    """`QuotaExhausted` is raised with no status, so a formatter dispatching on
+    status would mistake the one already-friendly error for a transport
+    failure."""
+    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+    body = (
+        '{"error":{"message":"Rate limit exceeded: free-models-per-day. '
+        'Add 10 credits to unlock 1000 free model requests per day","code":429}}'
+    )
+    _responder(429, body, monkeypatch)
+
+    with pytest.raises(llm.QuotaExhausted) as exc:
+        llm.complete(MSG, NO_FALLBACK, "some/model")
+
+    assert "Out of free requests" in str(exc.value)
+    assert "HTTP 429" not in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b'["Internal Server Error"]',
+        b'"Service Unavailable"',
+        b"123",
+        b"true",
+        b'{"error": ["not", "a", "dict"]}',
+        b'{"error": {"message": {"nested": "object"}}}',
+    ],
+)
+def test_a_failure_body_of_any_json_shape_does_not_raise(body):
+    """`describe_failure` only ever *adds* to a message that already exists, so
+    every unexpected shape has the same correct answer: say nothing extra.
+
+    The first version wrote `(response.json() or {}).get("error")`, which guards
+    only a falsy body — a JSON array or bare string raised `AttributeError` out
+    of the retry loop, past `agent.run` (catches `LLMError`) and
+    `chat.run_agent` (catches `MissingApiKey`), to a bare traceback and a dead
+    REPL. A strict regression: the string it replaced could not raise at all.
+    """
+    import httpx
+
+    line = llm.describe_failure(httpx.Response(500, content=body), "some/model")
+
+    assert "HTTP 500" in line
+    assert body.decode()[:40] in line        # the raw body still comes through

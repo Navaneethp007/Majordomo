@@ -62,6 +62,15 @@ def _parse_event(raw: Any) -> SessionEvent | None:
     entrypoint = raw.get("entrypoint")
     kind = raw.get("kind")
 
+    # The two ignores below are real narrowing the checker cannot follow, not a
+    # silence. `surface` and `status` are validated by membership in
+    # `_VALID_SURFACES` / `_VALID_STATUSES` above and the fields are `Literal`s
+    # — and a checker narrows a `Literal` on `==` or `in (...)` against literal
+    # values, not on `in <a set>`. The guard is the thing that makes these safe;
+    # it already ran, and returning None is the failure path.
+    #
+    # They were here unexplained until a test started requiring a reason beside
+    # every ignore, which is the only way a decorative one gets noticed.
     return SessionEvent(
         session_id=session_id,
         surface=surface,  # type: ignore[arg-type]

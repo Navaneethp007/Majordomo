@@ -21,7 +21,6 @@ them just adds latency to a certain failure.
 from __future__ import annotations
 
 import json
-import os
 import re
 import time
 from datetime import datetime, timedelta, timezone
@@ -30,6 +29,7 @@ import httpx
 
 from dataclasses import dataclass
 
+from majordomo import config as config_mod
 from majordomo.config import BrainConfig
 
 
@@ -134,6 +134,9 @@ QUOTA_HORIZON_SECONDS = 120
 #: is nested inside ``error.metadata.headers`` in the body, and it has to be
 #: read out of the JSON text. Case-insensitive because the casing of a key
 #: inside a JSON body is the provider's whim, not a protocol.
+#: The upstream a provider blamed, nested in `error.metadata`.
+_PROVIDER_NAME = re.compile(r'"provider_name"\s*:\s*"([^"]+)"', re.IGNORECASE)
+
 _RESET_STAMP = re.compile(r'"x-ratelimit-reset"\s*:\s*"?(\d+)"?', re.IGNORECASE)
 
 
@@ -431,6 +434,125 @@ def _roles_using(brain: BrainConfig, model: str) -> list[tuple[str, str, str]]:
     ]
 
 
+def _provider_name(response: httpx.Response) -> str:
+    """The upstream a provider blamed, if it named one.
+
+    OpenRouter routes to Chutes, Targon, DeepInfra and others, and a 429 usually
+    says which. Worth extracting rather than dropping, because without it
+    "rate limited" sounds like a limit on *your* account when it is often one
+    pool being busy — and it is the difference between waiting and switching.
+    """
+    match = _PROVIDER_NAME.search(response.text[:4000])
+    return match.group(1) if match else ""
+
+
+def describe_failure(response: httpx.Response, model: str) -> str:
+    """One legible line about an HTTP failure, with the body kept behind it.
+
+    ── WHY THIS EXISTS ──────────────────────────────────────────────────────
+    ``_explain`` declines to decorate anything in ``RETRYABLE_STATUS``, and 429
+    is in that set — so a rate limit, the commonest failure on a free tier, was
+    the one case that got no formatting at all: 300 characters of provider JSON,
+    cut mid-token.
+
+    That gate is right about *advice* and was read as a rule about *formatting*.
+    "Do not tell someone to edit their models because a provider was briefly
+    busy" does not imply "show them the raw body".
+
+    ── IT ADDS INFORMATION, IT DOES NOT JUST REWORD ─────────────────────────
+    The message truncates the body at 300 characters while ``_reset_seconds``
+    and ``_daily_limit`` read 4,000. OpenRouter sends no real ``X-RateLimit-*``
+    headers — see the note on ``_RESET_STAMP`` — so the only copy of the reset
+    stamp is nested in ``error.metadata.headers``, routinely *past the cut*. It
+    was already being parsed and thrown away. Worse, ``_worth_waiting``'s branch
+    computes the distance, decides retrying is pointless, and discards it: the
+    one case where we know exactly what to say said nothing.
+
+    ── WHAT IT MAY NOT DO ───────────────────────────────────────────────────
+    **It only ever adds.** A Cloudflare or reverse-proxy 429 answers with HTML,
+    so nothing parses and ``<html><head><title>429 Too Many Requests`` is the
+    only diagnostic there is. The body therefore stays, after the summary rather
+    than instead of it.
+
+    **The status number survives.** Five parametrized tests assert
+    ``str(status) in str(exc.value)`` against a fixture whose body is the
+    literal string ``"body"`` — the prefix is the only place the number appears.
+
+    **No configuration advice.** ``test_a_transient_failure_gets_no_config_advice``
+    asserts neither ``mj config`` nor the substring ``brain.`` appears, and it is
+    right: advice that fires on every transient blip trains you to ignore it. The
+    free-tier conversation belongs on ``QuotaExhausted``, where ``_daily_limit``
+    already has it and already names no config key.
+
+    **Plain ASCII, no markdown.** This string reaches the screen three ways and
+    each damages it differently: the agent path sends it through
+    ``render.render``, which *consumes* backticks and ``**``; ``brief --explain``
+    prints it into a fixed-width column where a newline destroys the alignment;
+    and ``safe_print`` may be writing to a cp437 console. So the first line is
+    self-contained and anything further is detail below it.
+    """
+    status = response.status_code
+    headline = f"HTTP {status}"
+
+    if status == 429:
+        headline += f": rate limited on {model}" if model else ": rate limited"
+        provider = _provider_name(response)
+        if provider:
+            headline += f" (via {provider})"
+        seconds = _reset_seconds(response)
+        if seconds is not None:
+            headline += (
+                f" - clears in about {seconds:.0f}s"
+                if seconds
+                else " - it says the limit has already cleared"
+            )
+    else:
+        # The provider's own sentence, when there is one. This is the asymmetry
+        # worth closing: a rate limit arriving as a *200* carrying an error
+        # envelope already got a clean message out of `_error_envelope`, while
+        # the same failure arriving as a 429 never called `.json()` at all. Same
+        # problem, two qualities of message, decided by the shape the provider
+        # happened to pick.
+        stated = _stated_message(response)
+        if stated:
+            headline += f": {stated}"
+
+    body = response.text[:300].strip()
+    if not body:
+        return headline
+    # Kept, never replaced — see the HTML case above.
+    return f"{headline}\n  the provider said: {body}"
+
+
+def _stated_message(response: httpx.Response) -> str:
+    """``error.message`` from a failure body, if it parses and has one.
+
+    Every step is guarded because a provider can answer anything. The first
+    version wrote ``(response.json() or {}).get("error")``, which guards only a
+    *falsy* body — so a valid JSON array or bare string raised ``AttributeError``
+    out of the retry loop, past ``agent.run`` (which catches ``LLMError``) and
+    ``chat.run_agent`` (which catches ``MissingApiKey``), to a bare traceback and
+    a dead REPL. That was a strict regression: the string this replaced,
+    ``f"HTTP {status}: {text[:300]}"``, could not raise at all.
+
+    This function only ever *adds* to a message that already exists, so every
+    unexpected shape has the same correct answer: say nothing, and let the raw
+    body through.
+    """
+    try:
+        body = response.json()
+    except ValueError:
+        return ""
+    envelope = body.get("error") if isinstance(body, dict) else None
+    if isinstance(envelope, str):
+        return envelope.strip()
+    if isinstance(envelope, dict):
+        stated = envelope.get("message")
+        if isinstance(stated, str):
+            return stated.strip()
+    return ""
+
+
 def _explain(message: str, brain: BrainConfig, model: str, status: int | None) -> str:
     """Append what to do about it, when there is something to do.
 
@@ -541,24 +663,15 @@ def _request_one(
     messages: list[dict], brain: BrainConfig, model: str, extra: dict
 ) -> dict:
     """One model, with retries. See ``_request`` for the fallback layer."""
-    # An empty ``api_key_env`` means "this endpoint wants no key at all", which
-    # is how you reach a local server — Ollama, llama.cpp, LM Studio. Every
-    # model became a config value, and ``base_url`` could already point
-    # anywhere, but this check made a keyless endpoint unreachable: there was no
-    # way to say "no key" that did not read as "you forgot the key".
-    #
-    # Naming a variable is still a promise that it holds something, so a *named*
-    # variable that is unset keeps raising. That is the case the message below
-    # was written for, and the common one.
-    if brain.api_key_env:
-        api_key = os.environ.get(brain.api_key_env)
-        if not api_key:
-            raise MissingApiKey(
-                f"Set the {brain.api_key_env} environment variable with your "
-                f"{brain.provider} API key."
-            )
-    else:
-        api_key = ""
+    # The rule lives in `config.resolve_api_key` — empty name means keyless,
+    # named-but-unset is an error. It was stated correctly here and nowhere
+    # else, so `tts.speak` and `asr.listen` kept raising on a keyless config.
+    api_key = config_mod.resolve_api_key(brain.api_key_env)
+    if api_key is None:
+        raise MissingApiKey(
+            f"Set the {brain.api_key_env} environment variable with your "
+            f"{brain.provider} API key."
+        )
 
     url = f"{brain.base_url}/chat/completions"
     headers = {
@@ -588,7 +701,7 @@ def _request_one(
         try:
             response = _post(url, headers=headers, json=payload, timeout=brain.timeout)
             if not response.is_success:
-                last_exc = Exception(f"HTTP {response.status_code}: {response.text[:300]}")
+                last_exc = Exception(describe_failure(response, model))
                 last_status = response.status_code
 
                 # Permanent failures are not worth a second look. A 403 on

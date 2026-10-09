@@ -10,6 +10,7 @@ Every knob has a default, so Majordomo runs with no config file at all.
 """
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -90,6 +91,12 @@ DEFAULTS: dict[str, Any] = {
         # summary and keep the recent ones verbatim. The working set is expected
         # around 20k; this is the alarm, not the target.
         "chat_compact_threshold_tokens": 32_000,
+        # The same alarm for `mj do` and `/agent`, which needs its own number.
+        # A chat turn is a sentence; an agent turn can be an 8,000-character
+        # file. So the agent's floor is higher and it climbs far faster — one
+        # knob serving both would be too low to be useful for one and too high
+        # to fire for the other.
+        "agent_compact_threshold_tokens": 48_000,
         "timeout": 120.0,
         "temperature": 0.3,
     },
@@ -131,15 +138,34 @@ DEFAULTS: dict[str, Any] = {
         # speech out can come from different vendors without a second config
         # section — you might want a local Whisper reading a cloud voice.
         "asr_provider": "",
+        # Speech in over plain HTTP, for anything speaking OpenAI's
+        # /v1/audio/transcriptions shape — Groq, OpenAI, or a whisper server on
+        # your own machine. Only consulted by the `openai` adapter; Riva uses
+        # the gRPC endpoint and ignores all three.
+        "asr_base_url": "",
+        # Empty means "use voice.api_key_env", the way asr_provider defaults to
+        # voice.provider. NOT "keyless" — that is spelled by blanking
+        # api_key_env itself, which is the rule brain already documents, and it
+        # then resolves through to here. The one arrangement this cannot express
+        # is a keyless ASR endpoint beside a keyed TTS one.
+        "asr_api_key_env": "",
+        "asr_model": "",
         "asr_language": "en-US",
         # 16kHz is the ASR standard and a quarter the bytes of the TTS rate.
         # Speech recognition gains nothing from the extra bandwidth.
         "asr_sample_rate": 16000,
-        # A hard cap on one utterance. Recording normally stops when you stop
-        # talking; this is the backstop for a noisy room, where silence
-        # detection never triggers and a recorder that never stops is worse
-        # than one that stops early.
-        "listen_max_seconds": 30.0,
+        # A hard cap on one utterance, and at the prompt it is the *only*
+        # automatic cut-off: Ctrl+N starts and stops recording, so no amount of
+        # quiet ends it short of `asr.IDLE_STOP_MS`.
+        #
+        # 90 seconds rather than the 30 this was, because 30 is reachable by a
+        # long answer and would reintroduce the cut-off push-to-talk removed.
+        # Not 120, which looks like the rounder number: `_transcribe_nvidia`
+        # sends the whole recording as one unary gRPC message and sets no
+        # channel options, so gRPC's default 4MB limit applies — 120s of 16kHz
+        # mono 16-bit is 3.84MB, which fails only on long utterances and only
+        # sometimes. 90s is 2.88MB, with room.
+        "listen_max_seconds": 90.0,
         # The key that starts listening from the chat prompt, as a raw control
         # character. Default is Ctrl+N (\x0e).
         #
@@ -148,8 +174,13 @@ DEFAULTS: dict[str, Any] = {
         # start recording.
         "listen_key": "\x0e",
         # How long a pause means "I have finished" rather than "I am
-        # thinking". 0 uses asr.TRAILING_SILENCE_MS. Raise it if you
-        # pause mid-sentence around fillers; lower it if it feels slow.
+        # thinking". 0 uses asr.TRAILING_SILENCE_MS.
+        #
+        # This no longer applies at the chat prompt, where Ctrl+N starts and
+        # stops recording and a pause is only a pause — because no threshold
+        # can tell those two apart, which is why guessing cut people off. It
+        # still governs `mj mic`'s report and any caller that records with no
+        # stop key.
         "trailing_silence_ms": 0,
         # RMS below which a 30ms chunk counts as quiet. 0 uses
         # asr.SILENCE_RMS. Raise it in a noisy room, where background
@@ -289,6 +320,7 @@ class BrainConfig:
     agent_model: str = "poolside/laguna-s-2.1:free"
     fallback_model: str = "nvidia/nemotron-3-ultra-550b-a55b:free"
     chat_compact_threshold_tokens: int = 32_000
+    agent_compact_threshold_tokens: int = 48_000
 
 
 @dataclass(frozen=True)
@@ -307,9 +339,12 @@ class VoiceConfig:
     # Speech in. Defaulted so nothing that builds a VoiceConfig by hand breaks.
     asr_function_id: str = ""
     asr_provider: str = ""
+    asr_base_url: str = ""
+    asr_api_key_env: str = ""
+    asr_model: str = ""
     asr_language: str = "en-US"
     asr_sample_rate: int = 16000
-    listen_max_seconds: float = 30.0
+    listen_max_seconds: float = 90.0
     listen_key: str = "\x0e"
     # 0 means "use the module default". Both depend on the speaker and the
     # room, which no default can know: how long a thinking pause runs before
@@ -385,6 +420,61 @@ class Config:
 # ---------------------------------------------------------------------------
 # Loading
 # ---------------------------------------------------------------------------
+
+
+#: Said by an adapter whose endpoint is a fixed cloud address, when
+#: ``resolve_api_key`` hands it ``""``.
+#:
+#: ``""`` means "this endpoint wants no key", and that is true of a configurable
+#: ``base_url`` pointing at a local server. It is never true of ElevenLabs or of
+#: NVIDIA's NVCF endpoint, which are string literals in their adapters — so an
+#: empty variable name there is a misconfiguration, and the honest answer is the
+#: one ``_transcribe_openai`` already gives about ``asr_model``: name the setting
+#: rather than send a request that cannot work and quote the vendor's 401 back.
+#:
+#: Applying ``if api_key:`` to those three instead — the guard ``llm`` and
+#: ``_transcribe_openai`` use — would have been copying a rule past its premise.
+KEYLESS_UNSUPPORTED = (
+    "{provider} always needs a key, so {setting} cannot be empty — point it at "
+    "an environment variable that holds one."
+)
+
+
+def resolve_api_key(env_name: str) -> str | None:
+    """The credential a named environment variable holds. Here, once, for all of it.
+
+    Two answers, and the distinction is the whole point:
+
+    - ``""`` — the variable name is empty, meaning *this endpoint wants no key
+      at all*. That is how you reach a local server: Ollama, llama.cpp, LM
+      Studio, a self-hosted whisper. Every model is a config value and
+      ``base_url`` can point anywhere, but without this there is no way to say
+      "no key" that does not read as "you forgot the key".
+    - ``None`` — a variable *was* named and is unset or empty. Naming a variable
+      is a promise that it holds something, so this stays an error. It is also
+      the common case, and the one the callers' messages are written for.
+
+    The caller raises, because the three of them genuinely differ: ``llm`` has
+    ``MissingApiKey``, ``tts`` has ``TTSError``, ``asr`` has ``ASRError``, and
+    each names its own provider in the sentence. What they must *not* differ on
+    is the rule, and they did — ``llm._request_one`` learned it and
+    ``tts.speak`` and ``asr.listen`` kept the older unconditional form, so an
+    empty ``api_key_env`` meant "no key needed" for text and "you forgot your
+    key" for audio. One config field, two meanings, chosen by which subsystem
+    happened to read it.
+
+    Returning rather than raising is what makes the third caller possible:
+    ``chat`` asks this to decide whether to *offer* Ctrl+N at all, which is a
+    question about availability, not a failure.
+
+    There is deliberately no ``provider`` argument. Pulling the message in here
+    would mean passing the provider name too, and the two facts come from
+    different places — a provider that does not match its key variable is how
+    you get "set the NVIDIA_API_KEY environment variable with your openai key".
+    """
+    if not env_name:
+        return ""
+    return os.environ.get(env_name) or None
 
 
 def _deep_merge(base: dict[str, Any], over: dict[str, Any]) -> dict[str, Any]:
@@ -474,6 +564,12 @@ def build(data: dict[str, Any]) -> Config:
                     d_brain["chat_compact_threshold_tokens"],
                 )
             ),
+            agent_compact_threshold_tokens=int(
+                brain.get(
+                    "agent_compact_threshold_tokens",
+                    d_brain["agent_compact_threshold_tokens"],
+                )
+            ),
             timeout=float(brain.get("timeout", d_brain["timeout"])),
             temperature=float(brain.get("temperature", d_brain["temperature"])),
         ),
@@ -492,6 +588,15 @@ def build(data: dict[str, Any]) -> Config:
             sample_rate=int(voice.get("sample_rate", d_voice["sample_rate"])),
             asr_function_id=str(voice.get("asr_function_id", d_voice["asr_function_id"])),
             asr_provider=str(voice.get("asr_provider", d_voice["asr_provider"])),
+            # rstrip("/") like brain.base_url: a trailing slash would make the
+            # joined path "…/v1//audio/transcriptions".
+            asr_base_url=str(
+                voice.get("asr_base_url", d_voice["asr_base_url"])
+            ).rstrip("/"),
+            asr_api_key_env=str(
+                voice.get("asr_api_key_env", d_voice["asr_api_key_env"])
+            ),
+            asr_model=str(voice.get("asr_model", d_voice["asr_model"])),
             asr_language=str(voice.get("asr_language", d_voice["asr_language"])),
             asr_sample_rate=int(voice.get("asr_sample_rate", d_voice["asr_sample_rate"])),
             listen_max_seconds=float(voice.get("listen_max_seconds", d_voice["listen_max_seconds"])),

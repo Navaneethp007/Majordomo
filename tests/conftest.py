@@ -22,6 +22,33 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
+def isolated_api_keys(monkeypatch):
+    """No test may depend on which API keys the developer happens to have.
+
+    The hole this closes is the same shape as ``isolated_home``'s, one layer
+    out: the suite was reading the real environment. ``NVIDIA_API_KEY`` is
+    exported on the author's machine and is not on CI, so any test whose
+    behaviour turns on "is the voice key set" passed in one place and failed in
+    the other — and `firstrun`'s voice question turns on exactly that.
+
+    Two tests already knew. ``test_asr_and_keys.py`` calls
+    ``delenv("NVIDIA_API_KEY")`` by hand in the two places it noticed, which is
+    the convention-not-guarantee pattern this file's docstring is about.
+
+    Scrubbed, not faked. A test that wants a key sets it — ``monkeypatch.setenv``
+    — and that is now the only way one can be present, so reading the test tells
+    you what the environment was.
+
+    Only the two variables the shipped defaults name. Widening this to every
+    credential in ``config.DEFAULTS`` would reach ``MAJORDOMO_GH_TOKEN`` and the
+    Gmail pair, which ``no_real_gh`` and the worker tests already arrange for
+    themselves; taking that over from them would be a second owner for one fact.
+    """
+    for name in ("OPENROUTER_API_KEY", "NVIDIA_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(autouse=True)
 def isolated_home(tmp_path, monkeypatch):
     """Point MAJORDOMO_HOME at a per-test directory, for every test."""
     home = tmp_path / "majordomo-home"

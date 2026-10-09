@@ -59,7 +59,7 @@ voice = ["sounddevice>=0.4"]
 # no business carrying a PDF parser, and the refusal without it is honest.
 documents = ["pypdf>=4.0", "python-docx>=1.1"]
 tray = ["pystray>=0.19", "Pillow>=10.0"]
-dev = ["pytest>=8.0"]
+dev = ["pytest>=8.0", "mypy>=1.11"]
 
 [tool.setuptools.dynamic]
 version = { attr = "majordomo.__version__" }
@@ -67,11 +67,39 @@ version = { attr = "majordomo.__version__" }
 # The annotated example config ships with the package: `mj config --init`
 # has to work for a wheel install, which has no repo root to read from.
 [tool.setuptools.package-data]
-majordomo = ["config.example.yml"]
+# `py.typed` ships too, or the annotations are a local-only fiction: without it
+# anything importing `majordomo` is told by PEP 561 to ignore them.
+majordomo = ["config.example.yml", "py.typed"]
 
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["majordomo*"]
+
+# ---------------------------------------------------------------------------
+# mypy
+# ---------------------------------------------------------------------------
+#
+# Added because the architecture rests on *injected callables* — `Terminal`'s
+# three, `dictate`, `confirm`, `write`, `probe`, `_run`, `_post` — and nothing
+# verified a single one of them. `pick_conversation(chat_mod)` passed a module
+# where a writer was expected, shipped, and crashed at runtime. That is the
+# class this catches for free.
+#
+# Not strict mode. The first run found ten real things in 16k lines; strict
+# would have found hundreds of missing annotations and buried them. The settings
+# below are the ones that find *wrong* types rather than absent ones, which is
+# the distinction worth paying for today. `disallow_untyped_defs` is the obvious
+# next notch and belongs in its own change.
+[tool.mypy]
+python_version = "3.10"
+files = ["majordomo"]
+ignore_missing_imports = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+warn_unreachable = true
+# Every `# type: ignore` in this tree names a code and says why. A bare one is
+# a silence nobody can audit.
+enable_error_code = ["ignore-without-code"]
 
 [tool.pytest.ini_options]
 markers = [

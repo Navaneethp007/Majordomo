@@ -175,7 +175,13 @@ def connect(cfg: GmailConfig, address: str, password: str) -> imaplib.IMAP4_SSL:
 def search(client: imaplib.IMAP4_SSL, query: str) -> list[bytes]:
     """UIDs matching a Gmail-syntax query, newest last."""
     try:
-        typ, data = client.uid("SEARCH", None, f'X-GM-RAW "{query}"')
+        # `None` is the charset argument, and omitting a charset is how an IMAP
+        # SEARCH is issued when the query is already ASCII — imaplib accepts it
+        # and threads it straight through. The typeshed stub declares
+        # `*args: str`, which is stricter than imaplib is, so this is the stub
+        # being wrong rather than the call. Narrow ignore, not a blanket one:
+        # the rest of this file is checked.
+        typ, data = client.uid("SEARCH", None, f'X-GM-RAW "{query}"')  # type: ignore[arg-type]
     except imaplib.IMAP4.error as exc:
         raise GmailError(f"search failed: {exc}") from exc
     if typ != "OK":
@@ -191,7 +197,9 @@ def fetch(client: imaplib.IMAP4_SSL, uids: list[bytes]) -> list[Message]:
     try:
         typ, response = client.uid(
             "FETCH",
-            b",".join(uids),
+            # Bytes, because the uids came back from SEARCH as bytes and
+            # imaplib encodes str args anyway. Same stub strictness as above.
+            b",".join(uids),  # type: ignore[arg-type]
             "(X-GM-THRID BODY.PEEK[HEADER.FIELDS "
             "(FROM SUBJECT LIST-ID LIST-UNSUBSCRIBE PRECEDENCE AUTO-SUBMITTED)])",
         )

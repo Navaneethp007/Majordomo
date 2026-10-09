@@ -27,6 +27,7 @@ import wave
 
 import httpx
 
+from majordomo import config as config_mod
 from majordomo.config import VoiceConfig
 
 
@@ -192,6 +193,12 @@ def _synth_elevenlabs(chunks: list[str], api_key: str, cfg: VoiceConfig) -> tupl
         f"https://api.elevenlabs.io/v1/text-to-speech/{cfg.voice_id}"
         "?output_format=pcm_24000"
     )
+    if not api_key:
+        raise TTSError(
+            config_mod.KEYLESS_UNSUPPORTED.format(
+                provider="ElevenLabs", setting="voice.api_key_env"
+            )
+        )
     headers = {"xi-api-key": api_key}
 
     pcm = bytearray()
@@ -234,6 +241,17 @@ def _synth_nvidia(chunks: list[str], api_key: str, cfg: VoiceConfig) -> tuple[by
     no timeout and can block forever, which in a wake-time briefing would mean a
     scheduled task hanging silently until Windows kills it.
     """
+    # Before the import, for the reason `_transcribe_openai` checks `asr_model`
+    # before building a request: a misconfiguration should be named, not
+    # discovered after a package load and a round trip. The endpoint below is a
+    # string literal, so an empty key here is never "this endpoint wants none".
+    if not api_key:
+        raise TTSError(
+            config_mod.KEYLESS_UNSUPPORTED.format(
+                provider="NVIDIA Riva", setting="voice.api_key_env"
+            )
+        )
+
     try:
         riva_client, AudioEncoding = _import_riva()
     except ImportError as exc:
@@ -323,8 +341,12 @@ def speak(text: str, cfg: VoiceConfig) -> None:
     # Fail before spending an API call if we can't play audio here.
     _check_playback()
 
-    api_key = os.environ.get(cfg.api_key_env)
-    if not api_key:
+    # `config.resolve_api_key` holds the rule: an empty variable name means the
+    # endpoint wants no key, a named one that is unset is an error. This used to
+    # read the variable directly and raise either way, so `api_key_env: ""` —
+    # the spelling `brain` documents for a local server — was unreachable here.
+    api_key = config_mod.resolve_api_key(cfg.api_key_env)
+    if api_key is None:
         raise TTSError(
             f"Set the {cfg.api_key_env} environment variable with your "
             f"{cfg.provider} key."
@@ -338,11 +360,18 @@ def speak(text: str, cfg: VoiceConfig) -> None:
     path = tmp.name
     tmp.close()
     try:
-        with wave.open(path, "wb") as wav:
-            wav.setnchannels(1)
-            wav.setsampwidth(2)  # 16-bit PCM
-            wav.setframerate(rate)
-            wav.writeframes(pcm)
+        # The container parameters live in `asr._wav` — mono, 16-bit, `rate` —
+        # because they describe the PCM this project moves around rather than
+        # either direction of it, and stated in two modules they could drift.
+        # Imported here rather than at the top for the reason `asr` is lazy
+        # about everything: nothing should make importing one of these modules
+        # pull in the other's machinery.
+        #
+        # Still a file, not bytes: `_play` hands a path to the OS.
+        from majordomo.asr import _wav
+
+        with open(path, "wb") as handle:
+            handle.write(_wav(pcm, rate))
         _play(path)
     except (OSError, subprocess.CalledProcessError) as exc:
         raise TTSError(f"audio playback failed: {exc}") from exc

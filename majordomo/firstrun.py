@@ -44,7 +44,7 @@ MARKER_NAME = "setup.done"
 #:
 #: ``.env`` is here because the README has always told people to put their key
 #: there, so doing exactly what the documentation says was the one way to get
-#: greeted with "first run — three questions" *after* configuring the thing. The
+#: greeted with "first run — four questions" *after* configuring the thing. The
 #: outcome was harmless — the key reads as set and the question is skipped — but a
 #: false greeting is precisely what this list exists to prevent.
 _LIVED_IN = ("config.yml", ".env", "state.jsonl", "memory", "chats")
@@ -115,6 +115,15 @@ def _is_windows() -> bool:
     A test that set it to ``"posix"`` took pytest down mid-report.
     """
     return os.name == "nt"
+
+
+#: Spelled out up to six, then digits. The greeting reads as a sentence, and
+#: "Majordomo — first run. 4 questions" does not.
+_WORDS = ("no", "One", "Two", "Three", "Four", "Five", "Six")
+
+
+def _count(n: int) -> str:
+    return _WORDS[n] if n < len(_WORDS) else str(n)
 
 
 def _yes(answer: str) -> bool:
@@ -288,121 +297,230 @@ def run(*, write, ask, config, config_path=None, settings_path=None, probe=None)
     report = Report()
     probe = probe or probe_ollama
 
-    write("Majordomo — first run. Three questions, all skippable.")
-    write("")
-
     key_env = config.brain.api_key_env
 
-    # --- 1. a model to talk to ---------------------------------------------
-    if not key_env:
-        report.skipped.append("model (config already names a keyless provider)")
-    elif os.environ.get(key_env):
-        write(f"{key_env} is already set — using it.")
-        report.skipped.append(f"key ({key_env} already set)")
-    else:
-        write(f"An API key for {config.brain.provider}. Paste it, or press Enter")
-        write("to skip and pick a model later.")
-        typed = ask("  key: ").strip()
-        if typed:
-            try:
-                _write_env(key_env, typed)
-            except OSError as exc:
-                write(f"  could not write it: {exc}")
-                report.failed.append("key")
-            else:
-                # Written to disk *and* set here. `main` loads the .env before
-                # dispatch, so this process never re-reads it — without this the
-                # key you just typed would be absent from the environment and
-                # the very first turn would fail as though the key were wrong.
-                os.environ[key_env] = typed
-                write(f"  saved to {_env_display()} (plain text, on this machine only)")
-                # Stated, not asked. "Which model should write your spoken
-                # briefing?" is unanswerable by someone who installed this a
-                # minute ago, and asking it rebuilds the thing the single front
-                # door removed — needing to know something before you arrive. One
-                # line and a pointer costs nothing and is findable later.
-                write(
-                    f"  Using {config.brain.provider}'s defaults for all six model "
-                    f"roles."
-                )
-                write("  `mj config` shows them; edit the config file to change any.")
-                report.did.append("key")
+    def _question_model() -> None:
+        """A model to talk to."""
+        if not key_env:
+            report.skipped.append("model (config already names a keyless provider)")
+        elif os.environ.get(key_env):
+            write(f"{key_env} is already set — using it.")
+            report.skipped.append(f"key ({key_env} already set)")
         else:
-            found = probe()
-            if found:
-                write("")
-                write(f"No key — but Ollama is running here, with {found}.")
-                write("It needs no key and nothing leaves the machine.")
-                if _yes(ask("  Use it? [y/N] ")):
-                    try:
-                        backup = _configure_ollama(found, config_path)
-                    # Broad on purpose: a read-only home, a missing yaml, and a
-                    # config file that will not parse all end the same way, and
-                    # none of them may take down a session that has not started.
-                    except Exception as exc:
-                        write(f"  could not write the config: {exc}")
-                        report.failed.append("ollama")
-                    else:
-                        write(f"  pointed every role at {found}.")
-                        if backup is not None:
-                            write(f"  your previous config is at {backup}")
-                            write("  (comments are not carried through a rewrite)")
-                        # Said out loud, because one model across six roles is a
-                        # guess and two of the roles are the ones it is most
-                        # likely to be wrong for. `mj do` and `/agent` need tool
-                        # calling, which plenty of small local models simply do
-                        # not do — and silently pointing the agent at one means
-                        # discovering that mid-task instead of now.
-                        write("  Note: `mj do` and /agent need a tool-calling model,")
-                        write(f"  which {found} may not be. Set brain.agent_model to a")
-                        write("  coder model if the agent misbehaves.")
-                        write("  `mj config` shows all six; edit the file to change any.")
-                        report.did.append("ollama")
+            write(f"An API key for {config.brain.provider}. Paste it, or press Enter")
+            write("to skip and pick a model later.")
+            typed = ask("  key: ").strip()
+            if typed:
+                try:
+                    _write_env(key_env, typed)
+                except OSError as exc:
+                    write(f"  could not write it: {exc}")
+                    report.failed.append("key")
                 else:
-                    report.skipped.append("model")
+                    # Written to disk *and* set here. `main` loads the .env before
+                    # dispatch, so this process never re-reads it — without this the
+                    # key you just typed would be absent from the environment and
+                    # the very first turn would fail as though the key were wrong.
+                    os.environ[key_env] = typed
+                    write(f"  saved to {_env_display()} (plain text, on this machine only)")
+                    # Stated, not asked. "Which model should write your spoken
+                    # briefing?" is unanswerable by someone who installed this a
+                    # minute ago, and asking it rebuilds the thing the single front
+                    # door removed — needing to know something before you arrive. One
+                    # line and a pointer costs nothing and is findable later.
+                    write(
+                        f"  Using {config.brain.provider}'s defaults for all six model "
+                        f"roles."
+                    )
+                    write("  `mj config` shows them; edit the config file to change any.")
+                    report.did.append("key")
             else:
-                write("  skipped — `mj config` shows what is missing.")
-                report.skipped.append("model")
+                found = probe()
+                if found:
+                    write("")
+                    write(f"No key — but Ollama is running here, with {found}.")
+                    write("It needs no key and nothing leaves the machine.")
+                    if _yes(ask("  Use it? [y/N] ")):
+                        try:
+                            backup = _configure_ollama(found, config_path)
+                        # Broad on purpose: a read-only home, a missing yaml, and a
+                        # config file that will not parse all end the same way, and
+                        # none of them may take down a session that has not started.
+                        except Exception as exc:
+                            write(f"  could not write the config: {exc}")
+                            report.failed.append("ollama")
+                        else:
+                            write(f"  pointed every role at {found}.")
+                            if backup is not None:
+                                write(f"  your previous config is at {backup}")
+                                write("  (comments are not carried through a rewrite)")
+                            # Said out loud, because one model across six roles is a
+                            # guess and two of the roles are the ones it is most
+                            # likely to be wrong for. `mj do` and `/agent` need tool
+                            # calling, which plenty of small local models simply do
+                            # not do — and silently pointing the agent at one means
+                            # discovering that mid-task instead of now.
+                            write("  Note: `mj do` and /agent need a tool-calling model,")
+                            write(f"  which {found} may not be. Set brain.agent_model to a")
+                            write("  coder model if the agent misbehaves.")
+                            write("  `mj config` shows all six; edit the file to change any.")
+                            report.did.append("ollama")
+                    else:
+                        report.skipped.append("model")
+                else:
+                    write("  skipped — `mj config` shows what is missing.")
+                    report.skipped.append("model")
 
-    # --- 2. session awareness in Claude Code -------------------------------
-    write("")
-    write("Claude Code hooks let Majordomo see which coding sessions are")
-    write("waiting on you. This edits ~/.claude/settings.json (backed up first).")
-    if _yes(ask("  Install them? [y/N] ")):
-        try:
-            from majordomo import install as install_mod
+    def _question_voice() -> None:
+        """A key for speaking and listening."""
+        voice_env = config.voice.api_key_env
+        write("")
 
-            result = install_mod.install(settings_path=settings_path)
-            write(f"  wired into {result.settings_path}")
-            report.did.append("hooks")
-        except Exception as exc:
-            write(f"  could not: {exc}")
-            report.failed.append("hooks")
-    else:
-        report.skipped.append("hooks")
+        # The same three-way shape as the model question: nothing to ask for,
+        # already answered, or ask. One question for both directions, because
+        # `tts.speak` and `asr.listen` read the same variable — two questions
+        # would be two ways of asking for one key.
+        from majordomo import asr as asr_mod
 
-    # --- 3. the spoken briefing on wake ------------------------------------
-    write("")
-    write("A spoken briefing on login and on wake, via Task Scheduler.")
-    if _yes(ask("  Set it up? [y/N] ")):
-        if not _is_windows():
-            write("  skipped — Task Scheduler is Windows-only.")
-            report.skipped.append("trigger (not Windows)")
+        # The variable speech-to-text actually consults, resolved the way
+        # `asr.listen` and `cli._print_voice` resolve it. This read only
+        # `api_key_env`, so a user with a separate ASR key variable was told
+        # "Speech is ready" while listening had no key at all.
+        asr_env = config.voice.asr_api_key_env or voice_env
+        asr_provider = config.voice.asr_provider or config.voice.provider
+
+        if not voice_env and not asr_env:
+            report.skipped.append("voice (config names no key variable)")
+            return
+        if all(os.environ.get(name) for name in {voice_env, asr_env} if name):
+            write("Speech is ready — its key is already set.")
+            report.skipped.append("voice (key already set)")
+            return
+
+        # Worded from the provider in the config, not from NVIDIA. The whole
+        # question used to name NVIDIA and build.nvidia.com regardless, so a
+        # user who had already pointed `voice.provider` at ElevenLabs or Groq
+        # was sent to the wrong vendor's website for a key they do not need.
+        if asr_mod.needs_function_id(asr_provider):
+            write("Speaking and listening, via NVIDIA. One key covers both, and")
+            write("there is a free tier at build.nvidia.com. Paste it, or press")
+            write("Enter to skip — nothing here is needed to use the rest.")
         else:
-            try:
-                from majordomo import trigger as trigger_mod
+            write(f"Speaking and listening, via {asr_provider}. Paste its key,")
+            write("or press Enter to skip — nothing here is needed to use the")
+            write("rest.")
 
-                registered, warnings = trigger_mod.install()
-                for name in registered:
-                    write(f"  + {name}")
-                for warning in warnings:
-                    write(f"  ! {warning}")
-                report.did.append("trigger")
+        # The one variable there is to fill. When ASR names its own, it is the
+        # one worth asking for, because speaking has a provider default and
+        # listening does not.
+        target = asr_env or voice_env
+        typed = ask(f"  {target}: ").strip()
+
+        # No y/N question, and nothing written when you decline. Declining used
+        # to be the interesting branch — it was going to set
+        # `voice.enabled: false` so Ctrl+N stopped offering something that could
+        # not work. That merge round-trips the YAML and, as
+        # `_configure_ollama`'s docstring says, "a merge cannot preserve
+        # comments": one Enter would have destroyed every annotation in a config
+        # someone ran `mj config --init` precisely to get. `chat` decides
+        # whether to offer the trigger key by asking whether the key resolves,
+        # which needs no file written and no question answered.
+        if not typed:
+            report.skipped.append("voice")
+            return
+
+        try:
+            _write_env(target, typed)
+        except OSError as exc:
+            write(f"  could not save it: {exc}")
+            report.failed.append("voice")
+            return
+
+        # Both, for the reason the model question records: `.env` is read before
+        # dispatch, so the live process never re-reads it.
+        os.environ[target] = typed
+        write(f"  saved to {_env_display()} (plain text, on this machine only)")
+
+        # Speech *in* needs one more thing, and only on the providers that use
+        # one. Not asked for, because it is not a secret and not a yes/no — it
+        # is a per-model id you have to go and look up, and blocking setup on a
+        # browser trip would be worse than saying so.
+        #
+        # Gated on the provider, the way `cli._print_voice` gates it: telling a
+        # Groq user to go and find an NVIDIA function id is noise, and that
+        # command's comment says so while this one used to say it anyway.
+        if asr_mod.needs_function_id(asr_provider) and not config.voice.asr_function_id:
+            write("  Speaking works now. Listening also needs")
+            write("  voice.asr_function_id — it is per model, from that model's")
+            write("  page at build.nvidia.com. `mj config` will remind you.")
+        report.did.append("voice")
+
+    def _question_hooks() -> None:
+        """Session awareness in Claude Code."""
+        write("")
+        write("Claude Code hooks let Majordomo see which coding sessions are")
+        write("waiting on you. This edits ~/.claude/settings.json (backed up first).")
+        if _yes(ask("  Install them? [y/N] ")):
+            try:
+                from majordomo import install as install_mod
+
+                result = install_mod.install(settings_path=settings_path)
+                write(f"  wired into {result.settings_path}")
+                report.did.append("hooks")
             except Exception as exc:
                 write(f"  could not: {exc}")
-                report.failed.append("trigger")
-    else:
-        report.skipped.append("trigger")
+                report.failed.append("hooks")
+        else:
+            report.skipped.append("hooks")
+
+    def _question_trigger() -> None:
+        """The spoken briefing on wake."""
+        write("")
+        write("A spoken briefing on login and on wake, via Task Scheduler.")
+        if _yes(ask("  Set it up? [y/N] ")):
+            if not _is_windows():
+                write("  skipped — Task Scheduler is Windows-only.")
+                report.skipped.append("trigger (not Windows)")
+            else:
+                try:
+                    from majordomo import trigger as trigger_mod
+
+                    registered, warnings = trigger_mod.install()
+                    for name in registered:
+                        write(f"  + {name}")
+                    for warning in warnings:
+                        write(f"  ! {warning}")
+                    report.did.append("trigger")
+                except Exception as exc:
+                    write(f"  could not: {exc}")
+                    report.failed.append("trigger")
+        else:
+            report.skipped.append("trigger")
+
+    # The questions, in order, and the only place that order is written down.
+    #
+    # The greeting used to say "Three questions" as a literal, three lines above
+    # three blocks — a count a human had to keep in step with a list, which is
+    # the kind of agreement that silently stops being true. It is derived now.
+    #
+    # Order is not arbitrary. The two "paste a key" questions are adjacent
+    # because they are the same act with the same consequence, and the second
+    # inherits the first's explanation of where `.env` lives. More importantly
+    # `_question_trigger` offers a *spoken* briefing and `cli.cmd_brief` gates
+    # the speaking on `voice.enabled` — so asking about voice after it would let
+    # you accept a scheduled task that, by design, says nothing.
+    questions = (
+        _question_model,
+        _question_voice,
+        _question_hooks,
+        _question_trigger,
+    )
+
+    write(f"Majordomo — first run. {_count(len(questions))} questions, all skippable.")
+    write("")
+
+    for question in questions:
+        question()
 
     # The marker goes down whatever happened. "We have met" is true even if the
     # answer to everything was no.

@@ -44,11 +44,15 @@ was; you just do not lose the session finding that out.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
 from majordomo.config import Config
+
+# Re-exported; see `markers` for the registry of what each one owes.
+from majordomo import markers
+from majordomo.markers import SUMMARY_MARKER  # noqa: F401
 from majordomo.paths import chats_dir
 
 #: Turns kept verbatim when compacting. Enough that the immediate thread of the
@@ -64,7 +68,7 @@ MIN_RECENT_TURNS = 2
 #: Prefix identifying a turn as folded notes rather than something anyone said.
 #: `compact` looks for it so a summary is carried forward instead of being
 #: summarised again.
-SUMMARY_MARKER = "[Earlier in this conversation, summarised]"
+
 
 
 @dataclass(frozen=True)
@@ -72,9 +76,27 @@ class Turn:
     role: str  # "user" | "assistant"
     content: str
     at: str = ""
+    #: Where the content came from, when that cannot be read back out of it.
+    #:
+    #: Empty for an ordinary message. ``"paste"`` for a block the user pasted,
+    #: which `chat._as_material` fences with the *same* wrapper `/read` uses —
+    #: so `chat._briefing_line` could not tell them apart and reported a pasted
+    #: traceback as "[the user read a file here: pasted text]", a file that does
+    #: not exist, discarding the content.
+    #:
+    #: A field rather than a second look at the string, because re-reading the
+    #: label out of text we formatted in is how the two came to disagree in the
+    #: first place. Defaulted, so every transcript already on disk loads: the
+    #: reader below passes explicit keywords.
+    kind: str = ""
 
     def to_json(self) -> dict:
-        return {"role": self.role, "content": self.content, "at": self.at}
+        return {
+            "role": self.role,
+            "content": self.content,
+            "at": self.at,
+            "kind": self.kind,
+        }
 
 
 @dataclass
@@ -129,6 +151,27 @@ def _now() -> str:
 # ---------------------------------------------------------------------------
 # Size and compaction
 # ---------------------------------------------------------------------------
+
+
+def is_summary(turn: Turn) -> bool:
+    """Is this turn the folded notes ``compact`` wrote?
+
+    By the field, and only the field. ``SUMMARY_MARKER`` is what the *model*
+    reads; ``kind`` is how Python recognises the turn, and they used to be the
+    same thing — matched with ``startswith`` on content, so a turn that merely
+    began with the prefix was given priority budget in the briefing, exempted
+    from folding, and handed to the reducer as notes to reproduce. Verified
+    reachable by typing it.
+
+    Transcripts written before ``kind`` existed are upgraded by ``load_turns``
+    rather than tolerated here. That is deliberate: a fallback *in this
+    predicate* would have to accept the prefix from any turn, which is the
+    ambiguity it is supposed to remove. At the boundary it applies once, to the
+    first turn, which is the only place ``compact`` ever writes one.
+
+    Three callers, one rule. They were three copies of the ``startswith``.
+    """
+    return turn.kind == markers.SUMMARY_KIND
 
 
 def estimate_tokens(session: Session) -> int:
@@ -197,7 +240,7 @@ def compact(session: Session, config: Config) -> bool:
     # round. Measured — a fact stated in turn one survived the first compaction
     # and was gone by the third.
     carried = ""
-    if old and old[0].content.startswith(SUMMARY_MARKER):
+    if old and is_summary(old[0]):
         carried = old[0].content[len(SUMMARY_MARKER) :].strip()
         old = old[1:]
         if not old:
@@ -248,10 +291,16 @@ def compact(session: Session, config: Config) -> bool:
     session.turns = [
         Turn(
             role="user",
-            content=(
-                f"[Earlier in this conversation, summarised]\n\n{cleaned}"
-            ),
+            # `SUMMARY_MARKER`, not a copy of its text. This was the literal
+            # spelled out again, in the one function that writes it — so the
+            # constant and the string it is meant to be could have drifted and
+            # only a reader would ever have noticed.
+            content=f"{SUMMARY_MARKER}\n\n{cleaned}",
             at=_now(),
+            # What `is_summary` actually reads. The marker above is for the
+            # model; this is for Python, and conflating the two is what let a
+            # typed line be mistaken for folded notes.
+            kind=markers.SUMMARY_KIND,
         ),
         *recent,
     ]
@@ -265,19 +314,29 @@ def compact(session: Session, config: Config) -> bool:
 
 
 class ChatFailed(Exception):
-    """The model call failed. The transcript is intact; try again."""
+    """A conversation operation failed, leaving the transcript intact.
+
+    Raised by ``send`` when the model call fails — try again — and by
+    ``delete_session`` when a file would not go. One typed error for the module
+    rather than one per operation: ``cli`` catches it at the outermost layer and
+    prints it, and what it needs to know is "this failed and here is why".
+    """
 
 
-def send(session: Session, text: str, config: Config) -> str:
+def send(session: Session, text: str, config: Config, kind: str = "") -> str:
     """Add a user turn, get a reply, add it. Raises ChatFailed on a bad call.
 
     On failure the user turn is removed again, so a retry does not stack two
     copies of the same message into the history.
+
+    Args:
+        kind: recorded on the turn, for content whose origin cannot be read back
+            out of it. See ``Turn.kind``.
     """
     from majordomo.llm import LLMError, MissingApiKey, complete
 
     asked_at = _now()
-    session.turns.append(Turn(role="user", content=text, at=asked_at))
+    session.turns.append(Turn(role="user", content=text, at=asked_at, kind=kind))
 
     if needs_compaction(session, config):
         # Recorded rather than discarded. Compaction failing is the one problem
@@ -302,7 +361,7 @@ def send(session: Session, text: str, config: Config) -> str:
     answer = Turn(role="assistant", content=cleaned, at=_now())
     session.turns.append(answer)
     # Appended only now, so a failed call leaves nothing half-written.
-    session.log.append(Turn(role="user", content=text, at=asked_at))
+    session.log.append(Turn(role="user", content=text, at=asked_at, kind=kind))
     session.log.append(answer)
     return cleaned
 
@@ -350,8 +409,28 @@ def load_turns(path: Path | str) -> list[Turn]:
         content = decoded.get("content")
         if role in ("user", "assistant") and isinstance(content, str):
             turns.append(
-                Turn(role=role, content=content, at=str(decoded.get("at") or ""))
+                Turn(
+                    role=role,
+                    content=content,
+                    at=str(decoded.get("at") or ""),
+                    kind=str(decoded.get("kind") or ""),
+                )
             )
+
+    # One-time upgrade for transcripts written before `Turn.kind` existed.
+    #
+    # Those have the marker in their content and no field, and `compact` has to
+    # keep carrying them forward or it re-summarises an existing summary — a
+    # telephone game this module has measured losing a turn-one fact by the
+    # third round.
+    #
+    # Here rather than in `is_summary`, and only on the **first** turn, which is
+    # the only place `compact` ever writes one. A fallback inside the predicate
+    # would have to accept the prefix from any turn, which is exactly the
+    # ambiguity the field was added to remove.
+    if turns and not turns[0].kind and turns[0].content.startswith(SUMMARY_MARKER):
+        turns[0] = replace(turns[0], kind=markers.SUMMARY_KIND)
+
     return turns
 
 
@@ -364,6 +443,29 @@ def saved_sessions() -> list[Path]:
         return sorted(directory.glob("*.jsonl"))
     except OSError:
         return []
+
+
+def delete_session(path: Path) -> bool:
+    """Remove one saved transcript. Returns whether it existed.
+
+    Shaped like ``memory.delete_memory``: a bool for "there was nothing there",
+    a typed error for "there was, and it would not go". The difference between
+    those two is the difference between a typo and a problem, and a caller that
+    cannot tell them apart reports the wrong one.
+
+    Simpler than its model in one respect — memories carry an INDEX.md that has
+    to be regenerated, and the chats directory is its own index. One unlink.
+
+    Raises:
+        ChatFailed: the file exists but could not be removed.
+    """
+    if not path.is_file():
+        return False
+    try:
+        path.unlink()
+    except OSError as exc:
+        raise ChatFailed(f"could not delete {path.name}: {exc}") from exc
+    return True
 
 
 def latest_transcript() -> Path | None:

@@ -170,8 +170,8 @@ def cmd_brief(args) -> None:
     # do — collapsing them into "Needs you" is how a briefing starts lying.
     if result.briefing.context:
         safe_print("\nAlso waiting (nothing required):")
-        for item in result.briefing.context:
-            safe_print(f"  · [{item.source}] {item.title}")
+        for waiting in result.briefing.context:
+            safe_print(f"  · [{waiting.source}] {waiting.title}")
 
     if args.explain:
         safe_print()
@@ -246,7 +246,15 @@ def cmd_resume(args) -> None:
         sys.exit(1)
 
     if args.dry_run:
-        safe_print(command.uri if command.uri else f"{' '.join(command.argv)}  (in {command.cwd})")
+        # `Command` documents `uri` and `argv` as mutually exclusive and the
+        # type says `argv: list[str] | None`, so prose was the only thing
+        # standing between this and `' '.join(None)`. Said out loud instead.
+        if command.uri:
+            safe_print(command.uri)
+        elif command.argv:
+            safe_print(f"{' '.join(command.argv)}  (in {command.cwd})")
+        else:
+            safe_print("(nothing to run)")
         return
 
     resume_mod.launch(command)
@@ -401,6 +409,74 @@ def _enter_session(config, args) -> None:
         safe_print("")
 
 
+def _resolve_session(chat_mod, session_id: str):
+    """One saved conversation by id or unique prefix. Exits if it is not one.
+
+    Shared by `--resume ID` and `--forget ID`, which is more than tidiness:
+    `_forget_conversation` argues that two matching rules over one set of files
+    is how you get a command that deletes something other than what you just
+    looked at, and the same holds for what it *says* about a miss. A prefix that
+    resumes nothing has to explain itself the same way as one that deletes
+    nothing, or the two commands teach you different things about your own
+    filenames.
+
+    Both answers that `find_session` collapses into None are reported, because
+    "matches 3" and "matches none" need different advice from you.
+    """
+    path = chat_mod.find_session(session_id)
+    if path is not None:
+        return path
+
+    count = chat_mod.match_count(session_id)
+    problem = (
+        f"{session_id!r} matches {count} conversations"
+        if count > 1
+        else f"no saved conversation starting with {session_id!r}"
+    )
+    print(f"error: {problem}", file=sys.stderr)
+    print("(`mj chat --list` shows them)", file=sys.stderr)
+    sys.exit(1)
+
+
+def _forget_conversation(chat_mod, session_id: str) -> None:
+    """Delete one saved conversation, named by id or unique prefix.
+
+    The matching is `--resume`'s, deliberately: the same three answers for
+    unique, ambiguous and missing, so a prefix that resumes one conversation
+    deletes that same one. Two matching rules for one set of files is how you
+    get a command that deletes something other than what you looked at.
+
+    It asks when there is somebody to ask. `mj remember --forget` argues that a
+    confirm flow "reads well in a demo and is miserable to script", and that is
+    right about scripts and wrong about a person at a terminal: naming the thing
+    is the authorisation when nothing can come back and ask, but when something
+    can, a mistyped prefix should not be silent. `stdin_is_interactive` is
+    already the predicate for exactly this distinction.
+    """
+    path = _resolve_session(chat_mod, session_id)
+
+    if stdin_is_interactive():
+        safe_print("  " + chat_mod.describe_session(path))
+        if input(f"Delete {path.name} for good? [y/N] ").strip().lower() not in ("y", "yes"):
+            safe_print("(kept)")
+            return
+
+    try:
+        existed = chat_mod.delete_session(path)
+    except chat_mod.ChatFailed as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        sys.exit(1)
+    # The return value is the whole reason `delete_session` has one — its
+    # docstring: "the difference between a typo and a problem, and a caller that
+    # cannot tell them apart reports the wrong one". Both callers discarded it
+    # and said "Deleted" either way. Narrow (the path came out of a glob
+    # moments earlier, so this is a race or a directory entry) and still a lie.
+    if existed:
+        safe_print(f"Deleted {path.name}.")
+    else:
+        safe_print(f"{path.name} was already gone.")
+
+
 def cmd_chat(args) -> None:
     from majordomo import chat as chat_mod
 
@@ -415,21 +491,15 @@ def cmd_chat(args) -> None:
             safe_print("  " + chat_mod.describe_session(path))
         return
 
+    if args.forget:
+        _forget_conversation(chat_mod, args.forget)
+        return
+
     transcript = None
     if args.resume and args.resume is not True:
         # A specific one, by id or unique prefix — the same matching `mj resume`
         # uses for sessions, so the two commands behave alike.
-        transcript = chat_mod.find_session(args.resume)
-        if transcript is None:
-            count = chat_mod.match_count(args.resume)
-            problem = (
-                f"{args.resume!r} matches {count} conversations"
-                if count > 1
-                else f"no saved conversation starting with {args.resume!r}"
-            )
-            print(f"error: {problem}", file=sys.stderr)
-            print("(`mj chat --list` shows them)", file=sys.stderr)
-            sys.exit(1)
+        transcript = _resolve_session(chat_mod, args.resume)
 
     elif args.resume and stdin_is_interactive():
         # `--resume` with no id used to take the newest silently, so picking an
@@ -712,16 +782,13 @@ def cmd_config(args) -> None:
 
     safe_print(f"  file       {target}{'' if target.is_file() else '  (absent — using defaults)'}")
     safe_print(f"  provider   {brain.provider}  ->  {brain.base_url}")
-    import os
+    # Through `_key_state`, shared with the voice section below. An empty
+    # `api_key_env` means this endpoint wants no key, and printing
+    # "key from   (NOT SET)" for it named no variable and reported a problem
+    # that does not exist — a distinction worth making once, not twice.
+    from majordomo import config as config_mod
 
-    if not brain.api_key_env:
-        # An empty `api_key_env` means this endpoint wants no key. Printing
-        # "key from   (NOT SET)" for it named no variable and reported a problem
-        # that does not exist.
-        safe_print("  key        none needed (api_key_env is empty)")
-    else:
-        key_state = "set" if os.environ.get(brain.api_key_env) else "NOT SET"
-        safe_print(f"  key from   {brain.api_key_env}  ({key_state})")
+    safe_print("  " + _key_state(brain.api_key_env, config_mod.resolve_api_key(brain.api_key_env)))
     safe_print("")
     safe_print("  Models, by role:")
     # From `config.MODEL_ROLES`, which `llm` also reads — given a model a provider
@@ -737,9 +804,105 @@ def cmd_config(args) -> None:
             model = "(none)"
         safe_print(f"    {role:<9} {model}")
         safe_print(f"    {'':<9}   {purpose}")
+    _print_voice(config)
+
     safe_print("")
     if not target.is_file():
         safe_print("  `mj config --init` writes an annotated file you can edit.")
+
+
+def _print_voice(config) -> None:
+    """What speech is set up to do, and what it is still missing.
+
+    This section did not exist, and its absence was the whole bug: `voice`
+    ships enabled, speech needs `NVIDIA_API_KEY` and — to listen — a
+    hand-filled per-model `asr_function_id`, and nothing anywhere would tell
+    you whether you had either. `mj config` printed the brain section and
+    stopped, so the only way to find out was to press Ctrl+N and read an error.
+
+    The ASR provider is reported as `asr_provider or provider`, resolved the
+    same way `asr.listen` resolves it, and the key variable as
+    `asr_api_key_env or api_key_env`. Re-deriving them here from the raw fields
+    would let the report disagree with the code, which is worse than no report.
+    """
+    from majordomo import config as config_mod
+
+    voice = config.voice
+    safe_print("")
+    safe_print("  Speech:")
+    if not voice.enabled:
+        safe_print("    off        (voice.enabled is false)")
+        return
+
+    from majordomo import asr as asr_mod, tts as tts_mod
+
+    # Resolved and *validated* the way the code that uses them does. The
+    # docstring promised this and only half kept it: neither row lowercased or
+    # checked its provider against the adapter table, so `provider: elevenlabs`
+    # printed as a configured listener — and `_can_listen` then bound Ctrl+N,
+    # which errored the moment you pressed it. This command exists because "the
+    # only way to find out was to press Ctrl+N and read an error".
+    #
+    # `asr.ADAPTERS` and `tts.ADAPTERS` are asked rather than a tuple of names
+    # being written here. The `("nvidia", "riva")` literal that used to gate the
+    # function-id line was a second copy of the aliasing those tables own.
+    tts_key = config_mod.resolve_api_key(voice.api_key_env)
+    tts_provider = voice.provider.strip().lower()
+    tts_known = tts_provider in tts_mod.ADAPTERS
+    safe_print(
+        f"    speaking   {voice.provider}"
+        f"{'' if tts_known else '  (UNKNOWN — no such speech provider)'}"
+        f"  voice {voice.voice_id or '(none)'}"
+    )
+    safe_print(f"               {_key_state(voice.api_key_env, tts_key)}")
+
+    asr_provider = (voice.asr_provider or voice.provider).strip().lower()
+    asr_known = asr_provider in asr_mod.ADAPTERS
+    asr_env = voice.asr_api_key_env or voice.api_key_env
+    asr_key = config_mod.resolve_api_key(asr_env)
+    safe_print(
+        f"    listening  {voice.asr_provider or voice.provider}"
+        f"{'' if asr_known else '  (UNKNOWN — no such speech provider)'}"
+        f"  (Ctrl+N in `mj chat`)"
+    )
+    safe_print(f"               {_key_state(asr_env, asr_key)}")
+
+    if not asr_known:
+        safe_print(
+            "               one of: " + ", ".join(sorted(asr_mod.ADAPTERS))
+        )
+        return
+
+    # The per-provider settings with no sensible default, reported only where the
+    # provider in use needs them — naming `asr_function_id` to someone pointed at
+    # Groq would be noise. `_needs_function_id` asks the adapter table rather
+    # than naming the aliases again.
+    if asr_mod.needs_function_id(asr_provider):
+        if voice.asr_function_id:
+            safe_print("               asr_function_id set")
+        else:
+            safe_print(
+                "               asr_function_id NOT SET — per model, from "
+                "build.nvidia.com"
+            )
+    else:
+        safe_print(f"               {voice.asr_base_url or 'asr_base_url NOT SET'}")
+        safe_print(f"               model {voice.asr_model or 'NOT SET'}")
+
+
+def _key_state(env_name: str, resolved: str | None) -> str:
+    """One line about a credential. The three states `mj config` already used.
+
+    Shared by the brain and voice sections rather than written twice: "set",
+    "NOT SET" and "none needed" are the vocabulary a reader learns once, and two
+    copies would eventually teach two.
+    """
+    # Padded to 11 columns, the width "file", "provider" and "speaking" are
+    # already set in. Two sections printing the same fact at two indents is
+    # fine; printing it at two *widths* reads as a different kind of line.
+    if not env_name:
+        return "key        none needed (the variable name is empty)"
+    return f"key from   {env_name}  ({'set' if resolved else 'NOT SET'})"
 
 
 def cmd_mic(args) -> None:
@@ -766,9 +929,16 @@ def cmd_mic(args) -> None:
     safe_print(f"  loudest chunk     {result['max']:.0f}")
     safe_print(f"  threshold in use  {result['threshold']:.0f}")
     safe_print(f"  counted as quiet  {result['quiet_fraction']:.0%} of the time")
+    # "stops at" without the qualifier is now wrong where it matters most: at
+    # the chat prompt, Ctrl+N stops the recording and no pause does. The number
+    # is still the one `record` uses when nobody is holding the key — which is
+    # what this command measures — so it stays, with what it applies to said
+    # out loud. The key keeps its name: a rename would be a second thing to
+    # change for no gain, and `test_cli_assistant` pins it.
     safe_print(
         f"  longest quiet run {result['longest_quiet_ms']}ms "
-        f"(recording stops at {result['stops_at_ms']}ms)"
+        f"(a pause this long ends a recording that nobody is holding the key for; "
+        f"the limit is {result['stops_at_ms']}ms)"
     )
     safe_print("")
 
@@ -1294,6 +1464,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_chat.add_argument(
         "--list", action="store_true", help="list saved conversations and exit"
+    )
+    p_chat.add_argument(
+        "--forget",
+        metavar="ID",
+        help="delete a saved conversation by id/prefix and exit",
     )
     p_chat.set_defaults(func=cmd_chat)
 

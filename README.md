@@ -135,6 +135,78 @@ arrive" problem the single front door removes.
 
 [majordomo/config.example.yml](majordomo/config.example.yml) explains every setting.
 
+### Talking to it out loud
+
+Optional in both directions, and off until you have a key. `mj config` shows where
+you stand.
+
+Speech ships pointed at NVIDIA, which does text-to-speech and speech-to-text from
+the same endpoint with the same key. Setup asks for it; afterwards it goes in
+`~/.majordomo/.env`:
+
+```
+NVIDIA_API_KEY=nvapi-...
+```
+
+There is a free tier at [build.nvidia.com](https://build.nvidia.com). That gets you
+**speaking**. **Listening** needs one more thing, and it is the one piece nothing can
+guess for you:
+
+```yaml
+voice:
+  asr_function_id: "..."   # per model, from that model's page at build.nvidia.com
+```
+
+It is an NVCF function id, it is different for every model, and it is a *different
+function from the text-to-speech one*. Guessing gets you `DEADLINE_EXCEEDED` or
+`INVALID_ARGUMENT`. `mj config` tells you whether it is set.
+
+Then **Ctrl+N** at the chat prompt starts dictating. Press it again — or Enter — to stop,
+and the words appear **on the line you were typing**, where you can fix them before a
+second Enter sends. `/voice` does the same for the next line, for terminals that swallow
+Ctrl+N.
+
+It is push-to-talk on purpose. Recording used to end after 1.8 seconds of quiet, which
+cannot tell a thinking pause from a finished sentence — so pausing mid-clause lost the
+rest of what you said, with nothing on screen to say so. Nothing but your keypress ends
+it now, short of 30 seconds of silence or a 90-second cap. `mj mic` still measures your
+microphone, and still reports the pause threshold that applies when nothing is holding
+the key.
+
+#### Speech-to-text from somewhere else
+
+NVIDIA speaks gRPC, which is why it is a separate extra. Anything speaking OpenAI's
+`/v1/audio/transcriptions` shape works instead, needs no function id, and needs no
+extra beyond microphone capture — Groq, OpenAI, or a whisper server on your own
+machine:
+
+```yaml
+voice:
+  asr_provider: openai
+  asr_base_url: https://api.groq.com/openai/v1
+  asr_api_key_env: GROQ_API_KEY
+  asr_model: whisper-large-v3
+```
+
+`asr_provider` is separate from `provider` on purpose: speech in and speech out can
+come from different places, so a local Whisper can read a cloud voice.
+
+For a local server with no key at all, note *where* the empty key goes:
+
+```yaml
+voice:
+  api_key_env: ""                        # <- here, not asr_api_key_env
+  asr_provider: openai
+  asr_base_url: http://localhost:8000/v1
+  asr_model: Systran/faster-whisper-small
+```
+
+An empty `asr_api_key_env` means "use `api_key_env`", the same way an empty
+`asr_provider` means "use `provider`". So blanking the shared one is what says "no
+key" — the rule `brain` uses above, reaching speech as well. The one arrangement this
+cannot express is a keyless listener beside a keyed speaker.
+
+
 Optional extras, none required for text:
 
 | Extra | For |
@@ -168,9 +240,10 @@ Inside the session:
 | `/clear` | start fresh, keeping the loaded context |
 | `/read PATH` | hand it a document — text, PDF or Word — to talk about |
 | `/remember` | propose what from this conversation is worth keeping |
-| `/agent TASK` | put the agent to work without leaving the conversation |
+| `/agent TASK` | put the agent to work without leaving the conversation — it inherits what you have been discussing |
+| `/forget` | delete a saved conversation for good (`mj chat --forget ID` from outside) |
 | `/build NAME` | scaffold a repo from this conversation |
-| `/voice` | speak your next message instead of typing it |
+| `/voice` | dictate your next message — **Ctrl+N** does this any time, into the line you are typing |
 | `/help` | the list |
 
 These are cheap to rename precisely because nobody scripts against them — which is the

@@ -3,6 +3,18 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+# Re-exported from `markers`, which owns every structural token and the table
+# of what each one owes. Imported rather than redefined so the registry and the
+# code cannot name different strings — the duplication it exists to prevent.
+from majordomo import markers
+from majordomo.markers import (  # noqa: F401
+    DOCUMENT_CLOSE,
+    DOCUMENT_OPEN,
+    NEEDS_AGENT_MARKER,
+    PLAN_CLOSE,
+    PLAN_OPEN,
+    REMEMBER_MARKER,
+)
 from majordomo.models import SourceReport
 
 _VOICE = (
@@ -16,7 +28,7 @@ _VOICE = (
 #: What the model emits instead of answering when the question needs the disk.
 #: Parsed in Python by ``needs_agent`` — the caller then offers to hand it to
 #: the agent, which is the only thing here that can actually read a file.
-NEEDS_AGENT_MARKER = "NEEDS_AGENT:"
+
 
 #: The assistant voice, as distinct from the briefing voice above. The briefing
 #: is read aloud to someone who just sat down; this is a conversation with
@@ -64,7 +76,7 @@ _NO_TOOLS = (
     "no tool here and no access to his machine.\n\n"
     "When answering would require looking at a file, a directory or a "
     "repository, your **entire reply** is this one line:\n\n"
-    f"    {NEEDS_AGENT_MARKER} <the task, phrased for a coding agent>\n\n"
+    f"{NEEDS_AGENT_MARKER} <the task, phrased for a coding agent>\n\n"
     "No preamble, no apology, no code fence, nothing after it. Something else "
     "acts on that line and hands the work to an agent that genuinely can look. "
     "Never offer to have files pasted to you instead, and never emit a tool "
@@ -102,7 +114,7 @@ _NO_TOOLS = (
 #: ``wants_remembered``, then offered — never written unattended. A wrong memory
 #: replays into every future conversation that matches it, which is why
 #: ``build_memory_proposal_prompt`` never writes either.
-REMEMBER_MARKER = "REMEMBER:"
+
 
 #: Appended alongside ``_NO_TOOLS`` for chat. Not for `mj ask`: one-shot, so
 #: there is nobody to confirm to, and a marker nobody acts on would print.
@@ -110,7 +122,7 @@ _REMEMBER = (
     "\n\nWhen he asks you to remember something — \"remember this\", \"keep that "
     "in mind\", \"note that I prefer X\" — end your reply with a line of its "
     "own:\n\n"
-    f"    {REMEMBER_MARKER} <the fact, in one sentence, written about him>\n\n"
+    f"{REMEMBER_MARKER} <the fact, in one sentence, written about him>\n\n"
     "Answer him normally first; this line goes last. Something else acts on it "
     "and asks him before anything is saved, so do not claim you have saved "
     "anything.\n\n"
@@ -118,6 +130,132 @@ _REMEMBER = (
     "works, what his projects are. Not a passing detail of the conversation you "
     "are already having, and never a credential."
 )
+
+
+#: What the model emits around a plan worth carrying out. Parsed by
+#: ``wants_plan``, then offered — the agent is what actually runs it, and it
+#: still asks before every write and command.
+#:
+#: ``PROPOSED_PLAN:`` rather than ``PLAN:``, which is what this was first. The
+#: other two markers are coined tokens; ``PLAN:`` is an English word and a
+#: colon, matching "The plan:" and a markdown "## Plan:". The plan document for
+#: this feature contained seven occurrences of ``PLAN:``, every one of them
+#: talking *about* the marker — so any conversation on the subject would have
+#: tripped it.
+
+
+#: Anchored to **column zero**, and searched only outside code fences. Both are
+#: necessary and neither is sufficient, which is why the first version — leading
+#: whitespace allowed, fences ignored — fired on a reply that merely *explained*
+#: the protocol:
+#:
+#:     fenced example   -> wants_plan(...) == '<the plan, in steps>'
+#:     4-space example  -> wants_plan(...) == 'steps'
+#:
+#: `_outside_fences` understands ``` and has no concept of a 4-space indented
+#: markdown block, so the indented case is caught *only* by column zero; the
+#: fenced case *only* by `_outside_fences`. Teaching `_outside_fences` about
+#: indentation was rejected: it is shared with `looks_like_a_tool_call`, where it
+#: would silently change the answer for every indented snippet.
+#:
+#: Column zero costs a false negative for a marker inside a list item or
+#: blockquote. `_EMITTED_CALL`'s comment already rules on that trade — a false
+#: negative prints the plan as prose, a false positive offers to execute
+#: whatever followed it — and `_PLAN` is worded to put the marker at column zero.
+_PLAN_OPEN_LINE = re.compile(rf"^{re.escape(PLAN_OPEN)}", re.MULTILINE)
+_PLAN_CLOSE_LINE = re.compile(rf"^{re.escape(PLAN_CLOSE)}[^\S\n]*$", re.MULTILINE)
+
+
+@dataclass(frozen=True)
+class ProposedPlan:
+    """A reply carrying a plan, already parsed. Shaped like ``AgentHandoff``.
+
+    One parse, one object — the thing `classify_reply` exists to be for the
+    hand-off. Two independent parses was the actual defect here: `wants_plan`
+    found the markers with one set of rules and `without_plan_markers` removed
+    them with another, so making the finding fence-aware while the removal
+    stayed a blind `re.sub` meant the marker lines were still deleted out of the
+    middle of the fence the user was reading.
+
+    Attributes:
+        plan: The body between the markers. Never empty — a markers-only reply
+            yields no ``ProposedPlan`` at all.
+        kept: The whole reply with just the two marker lines removed, **plan
+            included**. This is what gets shown and stored; the plan body *is*
+            the answer, and you have to read it before being asked to run it.
+    """
+
+    plan: str
+    kept: str
+
+
+def proposed_plan(reply: str) -> ProposedPlan | None:
+    """The plan this reply wants carried out, if it wrote one. ``None`` if not.
+
+    Deliberately **not** part of ``classify_reply``. That function answers one
+    question — "did this reply fail to answer, and want the agent instead?" —
+    which is why it guarantees a non-empty task and falls back to what was asked
+    for. A plan is the opposite shape: a complete answer that happens to be
+    runnable. Folding them would give ``AgentHandoff`` a field meaningless on
+    both of its existing branches.
+
+    The other half of that argument is ``build_ask_prompt``: ``_REMEMBER`` is
+    kept out of it because one-shot has nobody to confirm to, ``_PLAN`` is that
+    category exactly, and ``classify_reply`` is shared *with* ``cmd_ask``.
+
+    Open and close, with end-of-reply as the fallback when the close is missing.
+    End-of-reply alone would forbid the model saying anything afterwards, which
+    it does regardless.
+
+    ── THE OFFSETS ──────────────────────────────────────────────────────────
+    `_outside_fences` is applied **once**, to the whole reply, and both markers
+    are located in that blanked copy before anything is sliced out of the
+    original. The obvious shortcut — find the opener, slice, then blank the
+    remainder to find the closer — is wrong: slicing mid-document destroys fence
+    parity, so a plan body containing a code block flips `inside` and blanks the
+    wrong half. `_emitted_call_at` gets away with one search; this needs two,
+    and that is the whole difference.
+    """
+    searchable = _outside_fences(reply)
+
+    opened = _PLAN_OPEN_LINE.search(searchable)
+    if opened is None:
+        return None
+
+    closed = _PLAN_CLOSE_LINE.search(searchable, opened.end())
+    body_end = closed.start() if closed is not None else len(reply)
+    plan = reply[opened.end() : body_end].strip()
+    if not plan:
+        return None
+
+    # Built from the same two offsets, so "where the markers are" is decided
+    # once. Cut the close line first, so the open line's offsets stay valid.
+    kept = reply
+    if closed is not None:
+        kept = kept[: closed.start()] + kept[closed.end() :]
+    kept = kept[: opened.start()] + kept[opened.end() :]
+    return ProposedPlan(plan=plan, kept=kept.strip() or plan)
+
+
+#: A hand-off marker and the rest of its line. ``.`` does not cross a newline,
+#: so this takes the marker and its task wherever the marker appears — matching
+#: how ``needs_agent`` *detects* one, which is anywhere at all.
+_HANDOFF_LINE = re.compile(re.escape(NEEDS_AGENT_MARKER) + r".*")
+
+
+def without_handoff_line(reply: str) -> str:
+    """The reply with any hand-off marker line removed, keeping everything else.
+
+    Distinct from ``strip_needs_agent``, which keeps only the text *before* the
+    marker because there everything after it is the task. That is right when the
+    hand-off is the whole reply, which ``_NO_TOOLS`` requires — and wrong here,
+    where a plan has already been found and may sit on either side of the
+    marker. Taking the head would discard the plan when the model put the marker
+    first.
+
+    Used only to resolve a reply that carried both markers, where the plan wins.
+    """
+    return _HANDOFF_LINE.sub("", reply).strip()
 
 
 def wants_remembered(reply: str) -> str | None:
@@ -281,6 +419,49 @@ def strip_tool_call(text: str) -> str:
     return text[: match.start()].strip()
 
 
+#: The end of the block a leaked call sits in: the next blank line, or nothing.
+#:
+#: `_EMITTED_CALL` matches only the *opening* of a call and there is no reliable
+#: closing pattern across providers — `</function_call>`, a bare closing brace, a
+#: `<|tool_call_end|>`, or nothing at all. So the block is delimited the way a
+#: model actually lays one out, by the blank line it leaves around it.
+_BLOCK_END = re.compile(r"\n[^\S\n]*\n")
+
+
+def without_tool_call(reply: str) -> str:
+    """The reply with a leaked call block removed, keeping prose on both sides.
+
+    The sibling of ``without_handoff_line``, and it exists for the identical
+    reason that one does. ``strip_tool_call`` keeps only the text *before* the
+    call, which is right where the call **is** the reply — that is
+    ``classify_reply``'s leaked branch, and it keeps using it. It is wrong once
+    a plan has already been found and may sit on either side of the block:
+    taking the head would delete the plan body while the extracted plan was
+    still handed on to be offered, so you would approve a plan that is no longer
+    on screen and no longer in the transcript.
+
+    That is exactly the fault ``without_handoff_line`` was written to avoid for
+    the marker, recorded in
+    ``test_the_plan_wins_even_when_the_marker_came_first``. The hand-off had a
+    surgical sibling and the tool call did not; this is that gap.
+
+    Bounded by a blank line rather than by a closing tag, because there is no
+    closing tag to rely on. A model that runs its prose straight into the call
+    with no blank line loses that prose — the same direction of error
+    ``strip_tool_call`` makes everywhere, and the safe one: it can only remove
+    too much text, never leave a call block behind.
+    """
+    match = _emitted_call_at(reply)
+    if match is None:
+        return reply.strip()
+
+    # To the start of the opening line, so the block goes whole.
+    start = reply.rfind("\n", 0, match.start()) + 1
+    after = _BLOCK_END.search(reply, match.start())
+    end = after.end() if after is not None else len(reply)
+    return (reply[:start] + reply[end:]).strip()
+
+
 #: Shown in place of that block. Says what happened and what to do instead —
 #: the request itself is reasonable, it was simply made of the wrong command.
 NO_TOOLS_HERE = (
@@ -361,8 +542,7 @@ def build_ask_prompt(context_text: str, question: str) -> list[dict]:
 
 
 #: Wrappers for text that came out of a file. See ``_DOCUMENT``.
-DOCUMENT_OPEN = "<<<DOCUMENT {name}>>>"
-DOCUMENT_CLOSE = "<<<END DOCUMENT>>>"
+
 
 
 def wrap_document(name: str, body: str) -> str:
@@ -443,7 +623,14 @@ def _defang(text: str) -> str:
     to hold than "the closing one but not the opening one".
     """
     text = text.replace(_DOCUMENT_OPEN_PREFIX, "<<< DOCUMENT")
-    for marker in (DOCUMENT_CLOSE, NEEDS_AGENT_MARKER, REMEMBER_MARKER):
+    # From the registry, not from a list written here. This was a literal
+    # tuple, and every marker defect in this project is a token that was not in
+    # it: `PROPOSED_PLAN:` was added only after a document could smuggle a plan,
+    # and `SUMMARY_MARKER` was missing until the table made the gap visible.
+    #
+    # Derived, a new marker is defanged by filling in its row — and if the row
+    # says it should not be, `test_markers` makes it say why.
+    for marker in markers.DEFANGED_TOKENS:
         text = text.replace(marker, f"{marker[:-1]} {marker[-1]}")
     return text
 
@@ -496,13 +683,50 @@ _DOCUMENT = (
 )
 
 
+#: Appended alongside ``_REMEMBER`` for chat, and — like it — kept out of
+#: ``build_ask_prompt``: `mj ask` is one-shot, so there is nobody to offer the
+#: plan to and the markers would simply print.
+#:
+#: The last paragraph is the load-bearing one. ``_NO_TOOLS`` says that anything
+#: needing the disk is a one-line ``NEEDS_AGENT:`` with "nothing after it", so
+#: asked to *plan* a refactor the model has two rules pointing opposite ways.
+#: ``_NO_TOOLS``'s own comment records that exactly this kind of collision was
+#: measured once before, and that saying which rule wins is what fixed it.
+#: Chat-only addendum to ``_NO_TOOLS``. Not in ``build_ask_prompt``: `mj ask`
+#: is one-shot, so there is no conversation for the agent to inherit and this
+#: would be telling the model something untrue about its own situation.
+_HANDOFF_CARRIES = (
+    "\n\nThe agent is given this conversation along with the task, so a "
+    f"{NEEDS_AGENT_MARKER} line does not have to carry everything that was "
+    "said — name the thing to be done and let the discussion supply the rest."
+)
+
+
+_PLAN = (
+    "\n\nWhen you have worked out a plan he might want carried out — steps to "
+    "change code, set something up, or fix something — wrap it in two lines of "
+    "their own:\n\n"
+    f"{PLAN_OPEN}\n"
+    "<the plan, in steps>\n"
+    f"{PLAN_CLOSE}\n\n"
+    "Write the plan as you normally would; the markers only bracket it. "
+    "Something else acts on them and asks him before anything runs, so do not "
+    "say you have started, and do not claim anything has been changed.\n\n"
+    "Only when there is something to carry out. An explanation, an opinion, "
+    "or a list of options is not a plan.\n\n"
+    "This outranks the hand-off rule above: when he asks you to *plan* "
+    "something rather than to look at it, write the plan — do not reply "
+    f"with a {NEEDS_AGENT_MARKER} line, and never emit both in one reply."
+)
+
+
 def build_chat_system_prompt(context_text: str) -> str:
     """The frozen prefix for an interactive session.
 
     Returned as one system string rather than a message list because the caller
     holds the growing turn list and must be able to keep this part unchanged.
     """
-    system = _ASSISTANT + _NO_TOOLS + _REMEMBER + _DOCUMENT
+    system = _ASSISTANT + _NO_TOOLS + _HANDOFF_CARRIES + _REMEMBER + _PLAN + _DOCUMENT
     if not context_text:
         return system
     return f"{system}\n\n---\n\n{context_text}"
@@ -536,6 +760,65 @@ def build_memory_proposal_prompt(transcript: str) -> list[dict]:
             ),
         },
     ]
+
+
+def build_agent_notes_prompt(trace: str, carried: str = "") -> list[dict]:
+    """Ask for running notes on a task in progress, to replace the trace so far.
+
+    The sibling of ``session.compact``'s prompt, and deliberately not a reuse of
+    it. That one says "you are maintaining running notes on a **conversation**",
+    asks for "facts the user stated about themselves", and tells the model to
+    "drop pleasantries". None of it fits a tool trace: there is no user talking,
+    nothing is a pleasantry, and the facts worth keeping are what is on disk.
+
+    What an agent actually needs carried forward is narrower and more concrete —
+    what it looked at, what it changed, and what it has not done yet. Those map
+    onto the three ways a compacted run goes wrong:
+
+    - **Forgetting what it read** makes it read the same file again, burning a
+      turn against ``MAX_TURNS``.
+    - **Forgetting what it changed** is the dangerous one. An agent that has
+      already edited a file and does not know it will edit it again, and the
+      second edit lands on top of the first.
+    - **Forgetting what failed** makes it retry the thing that does not work,
+      which is how a run reaches the turn cap having achieved nothing.
+
+    Paths and commands are asked for verbatim because a paraphrase is useless
+    here: "edited the config" cannot be acted on, ``majordomo/config.py`` can.
+
+    ``carried`` is a previous set of notes, reproduced rather than
+    re-summarised, for the reason ``session.compact`` records from measurement:
+    folding a summary back into the body re-compresses it every round, and a
+    fact stated at the start survived one compaction and was gone by the third.
+    """
+    instructions = (
+        "You are keeping running notes for a coding agent part-way through a "
+        "task. The notes replace the steps they cover, so anything you leave "
+        "out is gone — the agent will not be able to look it up again without "
+        "spending another step.\n\n"
+        "Record, as compactly as you can:\n"
+        "- Files read, by path, and what was found in them that matters.\n"
+        "- Files written or edited, by path, and what the change was. Never "
+        "omit one: an agent that does not know it already edited a file will "
+        "edit it again, on top of itself.\n"
+        "- Commands run, verbatim, and whether they succeeded.\n"
+        "- What failed, and the reason, so it is not retried blindly.\n"
+        "- What remains to be done.\n\n"
+        "Keep paths, identifiers and commands exactly as they appear. Do not "
+        "paraphrase them — \"edited the config\" cannot be acted on.\n\n"
+        "Write notes, not prose. No preamble.\n\n"
+    )
+    if carried:
+        instructions += (
+            "These are the existing notes. Reproduce every fact in them, "
+            "changing one only if the steps below correct it:\n\n"
+            f"{carried}\n\n"
+            "New steps to fold in:\n\n"
+        )
+    else:
+        instructions += "Steps so far:\n\n"
+
+    return [{"role": "user", "content": instructions + trace}]
 
 
 def build_summarize_prompt(source: str, payload: str) -> list[dict]:

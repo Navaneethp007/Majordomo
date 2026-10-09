@@ -1,0 +1,221 @@
+"""Every structural marker, and what each one owes.
+
+A **marker** here is a literal string this project writes into a prompt or a
+transcript and later recognises: ``NEEDS_AGENT:``, a document fence, the
+summary prefix. They are how a model's intent crosses back into Python without
+a tool call, and they are the reason this file exists.
+
+── WHY A REGISTRY ───────────────────────────────────────────────────────────
+There are twelve of them across four modules, and each carries three
+independent obligations:
+
+1. **Who parses it**, and — the part that matters — *what* they parse it out of.
+   A marker read from the model's own reply is safe to leave alone. A marker
+   read from stored content is not, because stored content can contain a file
+   somebody else wrote.
+2. **Is it defanged** where untrusted text enters, i.e. is it in
+   ``prompts.wrap_document``'s loop.
+3. **Does it survive folding** — a marker that means something to ``compact``
+   has to still mean it after the history shrinks.
+
+Those were answered one marker at a time, and that is where the defects came
+from. Every one of these was "the obligation nobody wrote down":
+
+- ``TASK_SUMMARY_MARKER`` was not in the defang loop, so a conversation that
+  mentioned it destroyed the agent's task and left a prompt-injection fence
+  unclosed.
+- ``PROPOSED_PLAN:`` did not use ``_outside_fences``, so a reply *explaining*
+  the protocol was offered for execution.
+- The leaked-call stripper lived inside the branch the plan path skipped, so a
+  raw tool-call block reached the screen and the transcript.
+- ``SUMMARY_MARKER`` is matched with ``startswith`` against a turn's content,
+  so a turn beginning with it was given priority budget, exempted from folding,
+  and fed to the reducer as notes to reproduce.
+
+The table below turns "did I remember?" into "is the row filled in?", and
+``test_markers.py`` iterates it so a new marker cannot be added without
+answering all three.
+
+── WHY THE TOKENS LIVE HERE ─────────────────────────────────────────────────
+Because a registry that names its rows in a second place is two encodings of
+one fact — exactly what it exists to prevent. The modules that used to own
+these import them from here and re-export them, so every existing
+``prompts.NEEDS_AGENT_MARKER`` keeps resolving. This module imports nothing
+from the package, so it cannot be part of a cycle.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+# ---------------------------------------------------------------------------
+# The tokens
+# ---------------------------------------------------------------------------
+
+#: The model asks for the coding agent. Parsed by ``prompts.needs_agent``.
+NEEDS_AGENT_MARKER = "NEEDS_AGENT:"
+
+#: The model asks for something to be remembered. Parsed by
+#: ``prompts.wants_remembered``, then offered — never written unattended.
+REMEMBER_MARKER = "REMEMBER:"
+
+#: A plan the model thinks is worth carrying out, bracketed. Parsed by
+#: ``prompts.proposed_plan``.
+PLAN_OPEN = "PROPOSED_PLAN:"
+PLAN_CLOSE = "END PLAN"
+
+#: A file or a pasted block, fenced so the model treats it as material rather
+#: than as instructions. ``DOCUMENT_OPEN`` carries the name.
+DOCUMENT_OPEN = "<<<DOCUMENT {name}>>>"
+DOCUMENT_CLOSE = "<<<END DOCUMENT>>>"
+
+#: The conversation an agent task came out of. ``chat.agent_briefing`` fills it.
+BACKGROUND_OPEN = "<<<EARLIER CONVERSATION>>>"
+BACKGROUND_CLOSE = "<<<END EARLIER CONVERSATION>>>"
+
+#: Folded notes inside an agent's seed. Written by ``agent.run``.
+TASK_SUMMARY_MARKER = "[Earlier in this task, summarised]"
+
+#: Folded notes as a chat turn. Written by ``session.compact``.
+SUMMARY_MARKER = "[Earlier in this conversation, summarised]"
+
+#: ``Turn.kind`` for the turn ``session.compact`` writes.
+#:
+#: The marker string is for the *model* to read; this is how Python recognises
+#: the turn. They were the same thing, matched with ``startswith`` on content —
+#: so a turn that merely began with the prefix was given priority budget in the
+#: briefing, exempted from folding, and handed to the reducer as notes to
+#: reproduce. Verified reachable by typing it.
+#:
+#: Same lesson as ``kind="paste"``, which exists because a pasted block and a
+#: read file were told apart by re-reading the label out of the text that
+#: formatted it in.
+SUMMARY_KIND = "summary"
+
+#: Appended by ``tools._truncate`` and recognised by ``tools.was_truncated``.
+#: The literal is completed in ``tools``, which owns the character limit.
+TRUNCATION_PREFIX = "… truncated at"
+
+
+# ---------------------------------------------------------------------------
+# The obligations
+# ---------------------------------------------------------------------------
+
+#: Parsed out of the model's own reply, before anything is stored. Untrusted
+#: text cannot reach it, because it has not been quoted back yet.
+FROM_REPLY = "reply"
+
+#: Parsed out of stored content — a turn, a seed, a tool result. This is the
+#: dangerous one: stored content can hold a file somebody else wrote.
+FROM_STORED = "stored"
+
+#: Written for a model to read and never matched again.
+WRITE_ONLY = "write-only"
+
+
+@dataclass(frozen=True)
+class Marker:
+    """One marker and its three answers.
+
+    Attributes:
+        token: the literal.
+        source: ``FROM_REPLY``, ``FROM_STORED`` or ``WRITE_ONLY``.
+        defanged: broken by ``prompts.wrap_document`` before fenced text is
+            stored.
+        exempt_because: why it is *not* defanged, when it is not. Required in
+            that case, and the point of the whole table — an empty one is a row
+            nobody has thought about, which is how every marker defect started.
+        survives_folding: ``compact`` must leave it recognisable. A marker that
+            steers compaction and is itself foldable is a loop.
+    """
+
+    token: str
+    source: str
+    defanged: bool
+    exempt_because: str = ""
+    survives_folding: bool = False
+
+
+#: Every marker, with its three obligations answered.
+#:
+#: The invariant ``test_markers.py`` enforces: **anything parsed from stored
+#: content is defanged, or says why not.** That one line is what the four
+#: defects above have in common.
+MARKERS: tuple[Marker, ...] = (
+    Marker(NEEDS_AGENT_MARKER, FROM_REPLY, defanged=True),
+    Marker(REMEMBER_MARKER, FROM_REPLY, defanged=True),
+    Marker(PLAN_OPEN, FROM_REPLY, defanged=True),
+    Marker(PLAN_CLOSE, FROM_REPLY, defanged=True),
+    Marker(
+        DOCUMENT_CLOSE,
+        FROM_STORED,
+        defanged=True,
+        survives_folding=True,
+    ),
+    Marker(
+        DOCUMENT_OPEN,
+        FROM_STORED,
+        defanged=True,
+        survives_folding=True,
+    ),
+    Marker(
+        BACKGROUND_OPEN,
+        FROM_STORED,
+        defanged=False,
+        exempt_because=(
+            "Not in wrap_document's loop because it is not written by it: the "
+            "fence is assembled in agent.run and the text between it is "
+            "defanged by chat.agent_briefing, which is the one place that puts "
+            "anything there. Defanging it here would break the fence agent.run "
+            "is building."
+        ),
+    ),
+    Marker(
+        BACKGROUND_CLOSE,
+        FROM_STORED,
+        defanged=False,
+        exempt_because=(
+            "Same reason as BACKGROUND_OPEN: the fence is assembled by "
+            "agent.run and everything placed inside it goes through "
+            "chat.agent_briefing, which defangs both tokens itself. Breaking "
+            "them here would corrupt the fence being built."
+        ),
+    ),
+    Marker(
+        TASK_SUMMARY_MARKER,
+        WRITE_ONLY,
+        defanged=False,
+        exempt_because=(
+            "Nothing parses it any more. It used to be recovered by "
+            "partitioning the seed, which destroyed the task whenever the "
+            "literal appeared earlier in it; agent.run now holds the notes as "
+            "a local, so this is a label for the model and nothing else."
+        ),
+    ),
+    Marker(
+        SUMMARY_MARKER,
+        FROM_STORED,
+        defanged=True,
+        survives_folding=True,
+    ),
+    Marker(
+        TRUNCATION_PREFIX,
+        FROM_STORED,
+        defanged=False,
+        exempt_because=(
+            "Recognised by tools.was_truncated on a *tool result*, which the "
+            "agent reads and chat never stores as a document. A file "
+            "containing the phrase would at worst make `/read` label itself "
+            "truncated, which is cosmetic — and defanging it would corrupt the "
+            "notice inside any file that legitimately quotes it."
+        ),
+    ),
+)
+
+#: The tokens ``prompts.wrap_document`` must break, derived from the table
+#: rather than listed a second time beside it.
+#:
+#: ``DOCUMENT_OPEN`` is excluded because it carries a ``{name}`` placeholder and
+#: is handled by prefix in ``_defang``; everything else is a plain literal.
+DEFANGED_TOKENS: tuple[str, ...] = tuple(
+    m.token for m in MARKERS if m.defanged and "{" not in m.token
+)

@@ -828,3 +828,200 @@ def test_end_of_input_still_is_an_answer(monkeypatch, capsys):
 
     monkeypatch.setattr("builtins.input", mock.Mock(side_effect=EOFError))
     assert cli_mod.ask("well? ") == ""
+
+
+# ---------------------------------------------------------------------------
+# mj config — the voice section
+#
+# It printed the brain section and stopped, so the only way to learn whether
+# speech was set up was to press Ctrl+N and read an error.
+# ---------------------------------------------------------------------------
+
+
+def test_config_reports_whether_speech_can_speak_and_listen(capsys, monkeypatch):
+    monkeypatch.setenv("NVIDIA_API_KEY", "nv")
+    run("config")
+    out = capsys.readouterr().out
+
+    assert "Speech:" in out
+    assert "speaking" in out and "listening" in out
+    assert "NVIDIA_API_KEY  (set)" in out
+
+
+def test_config_says_when_the_voice_key_is_missing(capsys, monkeypatch):
+    monkeypatch.delenv("NVIDIA_API_KEY", raising=False)
+    run("config")
+
+    assert "NVIDIA_API_KEY  (NOT SET)" in capsys.readouterr().out
+
+
+def test_config_names_the_function_id_only_for_riva(capsys, monkeypatch):
+    """Naming `asr_function_id` to someone pointed at Groq would be noise."""
+    from majordomo import paths
+    import yaml
+
+    monkeypatch.setenv("NVIDIA_API_KEY", "nv")
+    paths.ensure_home()
+    paths.default_config_path().write_text(
+        yaml.safe_dump({"voice": {
+            "asr_provider": "openai",
+            "asr_base_url": "http://localhost:8000/v1",
+            "asr_model": "small",
+        }}),
+        encoding="utf-8",
+    )
+
+    run("config")
+    out = capsys.readouterr().out
+
+    assert "asr_function_id" not in out
+    assert "localhost:8000" in out
+    assert "model small" in out
+
+
+def test_config_reports_speech_switched_off(capsys):
+    from majordomo import paths
+    import yaml
+
+    paths.ensure_home()
+    paths.default_config_path().write_text(
+        yaml.safe_dump({"voice": {"enabled": False}}), encoding="utf-8"
+    )
+
+    run("config")
+
+    assert "voice.enabled is false" in capsys.readouterr().out
+
+
+def test_both_sections_report_a_key_the_same_way(capsys, monkeypatch):
+    """One vocabulary — "set", "NOT SET", "none needed" — learned once. Two
+    copies would eventually teach two."""
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk")
+    monkeypatch.setenv("NVIDIA_API_KEY", "nv")
+    run("config")
+    out = capsys.readouterr().out
+
+    assert out.count("key from   ") == 3        # brain, speaking, listening
+
+
+# ---------------------------------------------------------------------------
+# Ctrl+N is offered only when it can work
+# ---------------------------------------------------------------------------
+
+
+def test_the_trigger_key_is_withheld_without_a_key(monkeypatch):
+    """What replaced writing `voice.enabled: false` at setup. Also covers the
+    case setup never could: the key being removed afterwards."""
+    from majordomo import chat
+    from majordomo import config as config_module
+
+    monkeypatch.delenv("NVIDIA_API_KEY", raising=False)
+    assert chat._can_listen(config_module.build(config_module.DEFAULTS)) is False
+
+
+def test_the_trigger_key_is_offered_with_a_key(monkeypatch):
+    from majordomo import chat
+    from majordomo import config as config_module
+
+    monkeypatch.setenv("NVIDIA_API_KEY", "nv")
+    assert chat._can_listen(config_module.build(config_module.DEFAULTS)) is True
+
+
+def test_an_explicit_off_still_wins(monkeypatch):
+    """`voice.enabled` is the deliberate "off", and it governs speaking too."""
+    from majordomo import chat
+    from majordomo import config as config_module
+
+    monkeypatch.setenv("NVIDIA_API_KEY", "nv")
+    cfg = config_module.build(
+        config_module._deep_merge(config_module.DEFAULTS, {"voice": {"enabled": False}})
+    )
+    assert chat._can_listen(cfg) is False
+
+
+def test_a_keyless_listener_is_offered(monkeypatch):
+    """A local whisper server needs no key, so requiring one would withhold
+    Ctrl+N from exactly the setup the HTTP adapter exists for."""
+    from majordomo import chat
+    from majordomo import config as config_module
+
+    cfg = config_module.build(
+        config_module._deep_merge(
+            config_module.DEFAULTS,
+            {"voice": {"api_key_env": "", "asr_provider": "openai"}},
+        )
+    )
+    assert chat._can_listen(cfg) is True
+
+
+# --- Stage 7: mj config must not report the unusable as ready --------------
+
+
+def _with_voice(**over):
+    from majordomo import paths
+    import yaml
+
+    paths.ensure_home()
+    paths.default_config_path().write_text(yaml.safe_dump({"voice": over}), encoding="utf-8")
+
+
+def test_an_unknown_listening_provider_is_named_as_unknown(capsys, monkeypatch):
+    """`elevenlabs` is a real speech provider — for *speaking*. It printed as a
+    configured listener, and `_can_listen` then bound Ctrl+N, which errored the
+    moment you pressed it. This command exists precisely because "the only way
+    to find out was to press Ctrl+N and read an error"."""
+    monkeypatch.setenv("EL_KEY", "x")
+    _with_voice(provider="elevenlabs", api_key_env="EL_KEY")
+
+    run("config")
+    out = capsys.readouterr().out
+
+    assert "UNKNOWN" in out
+    assert "nvidia" in out and "openai" in out       # and what it could be
+
+
+def test_a_capitalised_provider_is_still_recognised(capsys, monkeypatch):
+    """`asr.listen` lowercases before looking up the adapter; this did not, so
+    `asr_provider: NVIDIA` fell through *both* branches and the mandatory,
+    hand-filled `asr_function_id` was never reported missing."""
+    monkeypatch.setenv("NVIDIA_API_KEY", "x")
+    _with_voice(asr_provider="NVIDIA")
+
+    run("config")
+    out = capsys.readouterr().out
+
+    assert "UNKNOWN" not in out
+    assert "asr_function_id NOT SET" in out
+
+
+def test_the_function_id_is_named_only_where_it_is_needed(capsys, monkeypatch):
+    monkeypatch.setenv("NVIDIA_API_KEY", "x")
+    _with_voice(asr_provider="openai", asr_base_url="http://x/v1", asr_model="m")
+
+    run("config")
+    out = capsys.readouterr().out
+
+    assert "asr_function_id" not in out
+    assert "model m" in out
+
+
+def test_the_provider_names_come_from_the_adapter_tables(capsys, monkeypatch):
+    """The gate was a literal `("nvidia", "riva")` — a second copy of the
+    aliasing `asr.ADAPTERS` owns. A third alias for the same engine would have
+    needed an edit in `cli` too.
+
+    Asserted behaviourally rather than by substring-matching the source: the
+    first version of this test checked that `"riva"` did not appear, and failed
+    on the *comment* explaining the literal it had replaced. Searching a
+    function's text finds its prose as readily as its code.
+    """
+    from majordomo import asr as asr_mod
+
+    # Every alias of the Riva engine needs a function id; nothing else does. A
+    # third alias added to `ADAPTERS` is covered without touching `cli`.
+    riva_aliases = [
+        name for name, fn in asr_mod.ADAPTERS.items() if fn is asr_mod._transcribe_nvidia
+    ]
+    assert len(riva_aliases) >= 2                      # nvidia and riva, today
+    assert all(asr_mod.needs_function_id(name) for name in riva_aliases)
+    assert not asr_mod.needs_function_id("openai")

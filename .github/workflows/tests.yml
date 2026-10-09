@@ -79,6 +79,21 @@ jobs:
       # config: 87 passed. A step that cannot do what it claims is worse than no
       # step, because the claim gets copied into the next workflow.
 
+      # Before pytest, because it is seconds against a minute and the failures
+      # it reports are cheaper to read. Only on one cell: the annotations are
+      # the same on every platform and version, so six runs of it would be five
+      # copies of the same answer.
+      - name: mypy
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
+        run: python -m mypy
+        # The first run found ten real things in 16k lines, two of them latent
+        # crashes — `session.path` is `Path | None` and two messages read
+        # `.name` off it, and `resume.Command.argv` is optional where a
+        # `' '.join` assumed otherwise. Both reachable, neither caught by 1,600
+        # tests, because the architecture rests on injected callables and
+        # optional fields that nothing verified. `pick_conversation(chat_mod)`
+        # passed a module where a writer was expected, shipped, and crashed.
+
       - name: pytest
         run: python -m pytest -q
 

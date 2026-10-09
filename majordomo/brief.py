@@ -35,7 +35,14 @@ class BriefResult:
         """
         lines = ["Routing:"]
         for report in self.reports:
-            lines.append(f"  {report.source:<10} {report.path:<10} {report.route_reason}")
+            # Collapsed to one line. `llm.describe_failure` returns a headline
+            # plus the provider's raw body on a second line, and its own
+            # docstring names this column as the hazard — then a newline reached
+            # it anyway and wrapped to column 0, orphaning the rest of the
+            # sentence. The detail is still in the error itself; this is the
+            # fixed-width summary.
+            reason = " ".join(report.route_reason.split())
+            lines.append(f"  {report.source:<10} {report.path:<10} {reason}")
         if self.briefing.note:
             # The fusing step belongs to no source, so it has nowhere else to
             # report from — and a fallback briefing otherwise looks exactly like

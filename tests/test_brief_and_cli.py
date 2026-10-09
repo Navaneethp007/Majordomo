@@ -743,3 +743,80 @@ def test_a_closed_stream_in_the_fallback_does_not_raise():
     with mock.patch("builtins.print", side_effect=UnicodeEncodeError(
         "cp1252", "x", 0, 1, "no")):
         cli.safe_print("\U0001f916", file=stream)
+
+
+# ---------------------------------------------------------------------------
+# mj chat --forget
+#
+# The matching is `--resume`'s, deliberately: two matching rules over one set
+# of files is how you get a command that deletes something other than what you
+# just looked at.
+# ---------------------------------------------------------------------------
+
+
+def _saved(tmp_path, monkeypatch, *names):
+    from majordomo import session as session_mod
+
+    monkeypatch.setattr(session_mod, "chats_dir", lambda: tmp_path)
+    paths = []
+    for name in names:
+        path = tmp_path / (name + ".jsonl")
+        path.write_text("{}\n", encoding="utf-8")
+        paths.append(path)
+    return paths
+
+
+def test_forget_by_prefix_deletes_without_asking_when_nothing_can_ask(
+    tmp_path, monkeypatch, capsys
+):
+    """Naming the thing is the authorisation when there is nobody to ask —
+    `mj remember --forget` makes the same argument about scripts."""
+    from majordomo import cli
+
+    doomed, = _saved(tmp_path, monkeypatch, "20260901-120000")
+    monkeypatch.setattr(cli, "stdin_is_interactive", lambda: False)
+
+    cli.main(["chat", "--forget", "20260901"])
+
+    assert not doomed.exists()
+    assert "Deleted" in capsys.readouterr().out
+
+
+def test_forget_asks_when_somebody_is_there(tmp_path, monkeypatch):
+    """A mistyped prefix should not be silent when something can come back and
+    check — `stdin_is_interactive` is already the predicate for exactly this."""
+    from majordomo import cli
+
+    kept, = _saved(tmp_path, monkeypatch, "20260901-120000")
+    monkeypatch.setattr(cli, "stdin_is_interactive", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda _prompt: "n")
+
+    cli.main(["chat", "--forget", "20260901"])
+
+    assert kept.exists()
+
+
+def test_an_ambiguous_prefix_says_how_many(tmp_path, monkeypatch, capsys):
+    from majordomo import cli
+
+    _saved(tmp_path, monkeypatch, "20260901-120000", "20260901-130000")
+
+    with pytest.raises(SystemExit):
+        cli.main(["chat", "--forget", "202609"])
+
+    assert "matches 2" in capsys.readouterr().err
+    assert len(list(tmp_path.glob("*.jsonl"))) == 2
+
+
+def test_a_missing_prefix_says_so_rather_than_deleting_the_nearest(
+    tmp_path, monkeypatch, capsys
+):
+    from majordomo import cli
+
+    _saved(tmp_path, monkeypatch, "20260901-120000")
+
+    with pytest.raises(SystemExit):
+        cli.main(["chat", "--forget", "19990101"])
+
+    assert "no saved conversation" in capsys.readouterr().err
+    assert len(list(tmp_path.glob("*.jsonl"))) == 1

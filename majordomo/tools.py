@@ -59,7 +59,7 @@ import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 #: Longer than this and a tool result starts crowding out the conversation.
 #: Truncation is always stated, so the model can ask for a narrower slice.
@@ -1323,7 +1323,24 @@ def grep(
     return _truncate("\n".join(hits)) if hits else "(no matches)"
 
 
-def write_file(root: Path, path: str = "", content: str = "", **_ignored) -> str:
+#: The type of a tool argument as it actually arrives.
+#:
+#: These handlers are called `HANDLERS[name](project, **call.arguments)` and
+#: `call.arguments` is JSON a *model* produced — so a parameter the schema
+#: declares as a string can turn up as a list, a number or a dict. That is why
+#: the `isinstance` guards below exist, and why `agent._run_one` wraps the call
+#: in `except TypeError`.
+#:
+#: Annotating them `str` made those guards unreachable *on paper* while staying
+#: reachable in fact, which is the worst of both: a checker flags the guard, and
+#: a reader trusts a signature that cannot be enforced. `FromModel` says where
+#: the value came from, and the guard is the thing that makes it a `str`.
+FromModel = Any
+
+
+def write_file(
+    root: Path, path: str = "", content: FromModel = "", **_ignored
+) -> str:
     if not isinstance(content, str):
         # Say what was wrong rather than coercing. A list of lines is ambiguous
         # about its line endings and trailing newline, and quietly guessing
@@ -1345,7 +1362,9 @@ def write_file(root: Path, path: str = "", content: str = "", **_ignored) -> str
     return f"{'Replaced' if existed else 'Created'} {path} ({len(content)} chars)"
 
 
-def edit_file(root: Path, path: str = "", old: str = "", new: str = "", **_ignored) -> str:
+def edit_file(
+    root: Path, path: str = "", old: FromModel = "", new: FromModel = "", **_ignored
+) -> str:
     for label, value in (("old", old), ("new", new)):
         if not isinstance(value, str):
             return (
@@ -1384,7 +1403,7 @@ def edit_file(root: Path, path: str = "", old: str = "", new: str = "", **_ignor
     return f"Edited {path}"
 
 
-def run_command(root: Path, command: str = "", **_ignored) -> str:
+def run_command(root: Path, command: FromModel = "", **_ignored) -> str:
     # Same guard as write_file and edit_file. A list here would reach
     # subprocess with shell=True and fail somewhere less legible.
     if not isinstance(command, str):
@@ -1660,7 +1679,11 @@ def github(root: Path, args=None, **_ignored) -> str:
     return formatted
 
 
-HANDLERS = {
+#: Annotated because the values have different signatures, so an unannotated
+#: dict infers a union a checker cannot call — `agent._run_one` does
+#: `HANDLERS[call.name](project, **call.arguments)` and the arguments come from
+#: a model, which is exactly why the `TypeError` around it exists.
+HANDLERS: dict[str, Callable[..., str]] = {
     "read_file": read_file,
     "list_files": list_files,
     "grep": grep,

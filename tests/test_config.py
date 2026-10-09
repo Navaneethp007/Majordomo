@@ -167,10 +167,17 @@ def test_the_example_loads_and_agrees_with_the_defaults():
     from_example = config_module.load(str(EXAMPLE))
     from_defaults = config_module.build(config_module.DEFAULTS)
 
+    # Every section, not the four that happened to be here first. The rule this
+    # test states — "a stale example is worse than none" — was being applied to
+    # `brain` and withheld from `voice`, so a key could land in DEFAULTS and
+    # never reach the example with nothing failing. Which is exactly what the
+    # ASR keys were about to do.
     assert from_example.brain == from_defaults.brain
     assert from_example.router == from_defaults.router
     assert from_example.memory == from_defaults.memory
     assert from_example.scaffold == from_defaults.scaffold
+    assert from_example.voice == from_defaults.voice
+    assert from_example.sources == from_defaults.sources
 
 
 def test_the_example_documents_every_brain_role():
@@ -191,3 +198,47 @@ def test_the_example_names_no_secrets():
     assert "sk-" not in text
     assert "ghp_" not in text
     assert "API_KEY:" not in text        # a key named as a value, not an env var
+
+
+# ---------------------------------------------------------------------------
+# The typing gate
+# ---------------------------------------------------------------------------
+
+
+def test_the_package_ships_its_type_marker():
+    """Without `py.typed`, PEP 561 tells every importer to ignore the
+    annotations — so the checking would be local-only fiction. It is listed in
+    `package-data` beside `config.example.yml`, which is the half that gets
+    forgotten."""
+    from pathlib import Path
+
+    import majordomo
+
+    assert (Path(majordomo.__file__).parent / "py.typed").is_file()
+
+
+def test_every_type_ignore_names_a_code_and_says_why():
+    """A bare `# type: ignore` is a silence nobody can audit. `mypy`'s
+    `ignore-without-code` enforces the code; this enforces the reason, which no
+    checker can.
+
+    Both ignores in this tree are typeshed being stricter than `imaplib`
+    actually is — a real distinction, and one that stops being obvious the
+    moment it is unexplained.
+    """
+    import pathlib
+
+    bare = []
+    for path in pathlib.Path("majordomo").rglob("*.py"):
+        lines = path.read_text(encoding="utf-8").splitlines()
+        for n, line in enumerate(lines):
+            if "type: ignore" not in line:
+                continue
+            if "type: ignore[" not in line:
+                bare.append(f"{path}:{n + 1} has no error code")
+            # A reason within the three lines above it.
+            above = "\n".join(lines[max(0, n - 3):n])
+            if "#" not in above:
+                bare.append(f"{path}:{n + 1} has no comment explaining it")
+
+    assert bare == []

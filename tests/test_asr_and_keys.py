@@ -1,13 +1,14 @@
 """Tests for speech input and the chat trigger key. No microphone, no network."""
 from __future__ import annotations
 
+import io
 import re
 import struct
 from unittest import mock
 
 import pytest
 
-from majordomo import asr, chat, keys
+from majordomo import asr, chat, keys, tts
 from majordomo import config as config_module
 
 CFG = config_module.build(config_module.DEFAULTS)
@@ -202,11 +203,40 @@ def _clean_history():
     keys.reset_history()
 
 
-def _raw(chars):
-    """Patch msvcrt.getwch to hand back these characters in order."""
-    supply = list(chars)
+def _raw(script, burst=False):
+    """Patch msvcrt to hand back these characters in order.
+
+    ``kbhit`` matters as much as ``getwch`` now that `read_line` asks it whether
+    a newline arrived as part of a paste. The whole module is a ``MagicMock``,
+    so without the line below ``kbhit()`` returns a *truthy Mock* — and every
+    scripted ``\r`` in this file would read as the middle of a paste. A correct
+    implementation and a broken one would then fail identically, with
+    ``IndexError: pop from empty list``.
+
+    ── WHY THE FLAG IS PER CHARACTER ────────────────────────────────────────
+    It used to be one predicate over the whole supply, which is the same answer
+    for every key in a script. That could express a human (never queued) or a
+    paste (always queued) and *nothing in between* — so dictation, where the
+    stop key is already buffered and the Enter after it is not, could not be
+    scripted at all. Modelling what ``kbhit`` actually answers — "is the next
+    character already in the console buffer?" — covers all three.
+
+    Both previous behaviours are reproduced exactly, which is what makes this
+    safe to change under an existing suite: with ``burst=False`` every pair is
+    ``(c, False)`` and ``kbhit`` is always False; with ``burst=True`` it is True
+    while anything remains and False once the supply empties.
+
+    Args:
+        script: characters in order. An item may be a bare ``str`` — taking
+            ``burst`` as its flag — or a ``(char, already_queued)`` pair, which
+            is how a dictation script says "this key was waiting, that one was
+            not".
+        burst: the default flag for bare characters. True scripts a paste.
+    """
+    supply = [(c, burst) if isinstance(c, str) else tuple(c) for c in script]
     module = mock.MagicMock()
-    module.getwch.side_effect = lambda: supply.pop(0)
+    module.getwch.side_effect = lambda: supply.pop(0)[0]
+    module.kbhit.side_effect = lambda: bool(supply) and supply[0][1]
     return mock.patch.dict("sys.modules", {"msvcrt": module})
 
 
@@ -228,6 +258,13 @@ def typed(chars, trigger=TRIGGER):
         return keys.read_line("> ", trigger)
 
 
+def pasted(chars, trigger=TRIGGER):
+    """Run read_line over a paste rather than a person typing."""
+    with mock.patch.object(keys, "raw_reads_available", return_value=True), \
+         _raw(chars, burst=True):
+        return keys.read_line("> ", trigger)
+
+
 def test_a_pipe_falls_back_to_plain_input():
     """Scripted input has no use for a hotkey or history."""
     with mock.patch.object(keys, "raw_reads_available", return_value=False):
@@ -240,7 +277,212 @@ def test_ordinary_typing_returns_the_line():
 
 
 def test_the_trigger_key_returns_the_sentinel():
+    """With no dictation offered. This is the contract a caller without speech
+    configured still gets, and it is why `dictate` is a parameter rather than a
+    rewrite of the trigger branch."""
     assert typed(TRIGGER) is keys.TRIGGERED
+
+
+# ---------------------------------------------------------------------------
+# Dictating into the line
+#
+# The transcript lands at the cursor and you send it yourself, so the stop key
+# and Enter do the same thing and a second Enter is what submits. These drive
+# `read_line` with a scripted keyboard and a fake dictation; the recording side
+# is tested separately, against `record`.
+# ---------------------------------------------------------------------------
+
+
+def dictating(script, spoken="add tests for the parser", trigger=TRIGGER, now=False):
+    """Run `read_line` over a scripted dictation. Returns (line, statuses).
+
+    Script items follow `_raw`: mark the stop key ``(TRIGGER, True)`` so the
+    first `should_stop` poll finds it already buffered, and leave the final
+    Enter ``(ENTER, False)`` so it submits rather than reading as a paste.
+    """
+    statuses: list[str] = []
+
+    def dictate(d):
+        statuses.extend(["polled"] if d.should_stop() else [])
+        d.status("[listening...]")
+        return spoken
+
+    with mock.patch.object(keys, "raw_reads_available", return_value=True), _raw(script):
+        line = keys.read_line(
+            PROMPT, trigger, dictate=dictate, dictate_now=now
+        )
+    return line, statuses
+
+
+def test_dictation_lands_on_the_line_rather_than_sending_it():
+    line, _ = dictating([(TRIGGER, True), (ENTER, False)])
+    assert line == "add tests for the parser"
+
+
+def test_enter_stops_the_recording_and_a_second_enter_sends():
+    """Both endings do the same thing, which is why the stop key never has to be
+    told apart from Enter."""
+    line, _ = dictating([(TRIGGER, True), (ENTER, True), (ENTER, False)])
+    assert line == "add tests for the parser"
+
+
+def test_dictated_text_lands_at_the_cursor_not_at_the_end():
+    line, _ = dictating(
+        [*"xy", *LEFT, (TRIGGER, True), (ENTER, False)], spoken="word"
+    )
+    assert line == "x word y"
+
+
+def test_dictated_text_is_spaced_from_what_you_typed():
+    """Otherwise Ctrl+N after `hello` gives `helloworld`."""
+    assert dictating([*"hello", (TRIGGER, True), (ENTER, False)], spoken="world")[0] == (
+        "hello world"
+    )
+
+
+def test_an_existing_space_is_not_doubled():
+    assert dictating([*"fix ", (TRIGGER, True), (ENTER, False)], spoken="the parser")[
+        0
+    ] == "fix the parser"
+
+
+def test_a_dictated_newline_does_not_collapse_the_line_to_a_paste_label():
+    """The highest-value line in the feature.
+
+    `on_one_line` turns a buffer containing a newline into `[pasted 2 lines, …]`
+    — right for a real paste, fatal here, because the editable line this exists
+    to produce would vanish behind a label. Whisper returns newlines freely and
+    neither adapter promises one line.
+    """
+    line, _ = dictating(
+        [(TRIGGER, True), (ENTER, False)], spoken="first line\nsecond line"
+    )
+    assert line == "first line second line"
+    assert "pasted" not in line
+
+
+def test_dictation_that_heard_nothing_leaves_the_line_alone():
+    line, _ = dictating([*"typed", (TRIGGER, True), (ENTER, False)], spoken="")
+    assert line == "typed"
+
+
+def test_the_stop_key_is_consumed_rather_than_landing_in_the_line():
+    line, _ = dictating([(TRIGGER, True), (ENTER, False)], spoken="hello")
+    assert TRIGGER not in line and "\r" not in line
+
+
+def test_an_arrow_pressed_while_recording_does_not_leak_its_scan_code():
+    """A prefix and a scan code arrive as two reads.
+
+    Consuming only the prefix leaves the scan code queued, and if the recording
+    ends on that same poll the main loop reads it as a bare `H` and types it
+    into the line.
+    """
+    line, _ = dictating(
+        [(TRIGGER, True), ("\xe0", True), ("H", True), (TRIGGER, True), (ENTER, False)],
+        spoken="hello",
+    )
+    assert line == "hello"
+
+
+def test_escape_while_recording_cancels_it_and_keeps_the_line():
+    def dictate(d):
+        d.should_stop()  # raises _Cancelled
+        raise AssertionError("should not get here")
+
+    with mock.patch.object(keys, "raw_reads_available", return_value=True), _raw(
+        [*"typed", (TRIGGER, True), ("\x1b", True), (ENTER, False)]
+    ):
+        line = keys.read_line(PROMPT, TRIGGER, dictate=dictate)
+    assert line == "typed"
+
+
+def test_ctrl_c_while_recording_abandons_the_recording_not_the_session():
+    """Asymmetric with Ctrl+C at the prompt, deliberately.
+
+    `chat.run` catches `KeyboardInterrupt` around `read_line` by *leaving the
+    conversation*, so an interrupt meant as "stop listening" would have ended
+    the session. It is caught here instead.
+    """
+    def dictate(d):
+        d.should_stop()  # raises KeyboardInterrupt
+        raise AssertionError("should not get here")
+
+    with mock.patch.object(keys, "raw_reads_available", return_value=True), _raw(
+        [*"typed", (TRIGGER, True), ("\x03", True), (ENTER, False)]
+    ):
+        line = keys.read_line(PROMPT, TRIGGER, dictate=dictate)
+    assert line == "typed"
+
+
+def test_voice_can_arm_the_line_before_the_first_keystroke():
+    """`/voice` arrives as typed text, after its own prompt is gone, so it arms
+    the next line rather than dictating into one that no longer exists."""
+    line, _ = dictating([(ENTER, False)], now=True)
+    assert line == "add tests for the parser"
+
+
+def test_a_dictated_line_enters_history_once():
+    """By the normal route: `remember` means "a line you submitted", and the
+    Enter branch already stores the composed line. The old trigger path skipped
+    it only because the buffer was being thrown away."""
+    keys.reset_history()
+    dictating([*"fix", (TRIGGER, True), (ENTER, False)], spoken="the parser")
+    assert keys.history() == ["fix the parser"]
+
+
+def test_a_pipe_never_dictates():
+    """No raw reads means no trigger key to press, so there is nothing to offer."""
+    called = []
+    with mock.patch.object(keys, "raw_reads_available", return_value=False):
+        with mock.patch("builtins.input", return_value="typed"):
+            line = keys.read_line(PROMPT, TRIGGER, dictate=lambda d: called.append(1))
+    assert line == "typed" and not called
+
+
+def test_typing_while_recording_is_dropped():
+    """The microphone has the floor.
+
+    Buffering stray keystrokes and replaying them afterwards would mean a second
+    queue inside `read_line` and a second thing that can fall out of step with
+    the console. So they go — which is worth a test, because it is a decision
+    rather than an oversight.
+    """
+    def dictate(d):
+        d.should_stop()
+        return "spoken"
+
+    with mock.patch.object(keys, "raw_reads_available", return_value=True), _raw(
+        [(TRIGGER, True), ("x", True), (TRIGGER, True), (ENTER, False)]
+    ):
+        line = keys.read_line(PROMPT, TRIGGER, dictate=dictate)
+    assert line == "spoken", "a key pressed mid-recording reached the line"
+
+
+def test_paste_detection_still_works_after_a_dictation():
+    """The collision regression.
+
+    `read_line` asks `kbhit` whether a newline arrived as part of a paste, and
+    `should_stop` consumes keys through that same queue. So: dictate, stop, then
+    paste a two-line block and check the first newline is still read as part of
+    the paste rather than as a submit.
+    """
+    def dictate(d):
+        d.should_stop()
+        return "spoken"
+
+    with mock.patch.object(keys, "raw_reads_available", return_value=True), _raw(
+        [
+            (TRIGGER, True),   # starts it
+            (TRIGGER, True),   # stops it, and nothing else is consumed
+            ("a", True),
+            ("\r", True),      # queued, so: a paste newline, not a submit
+            ("b", True),
+            (ENTER, False),    # not queued, so: submit
+        ]
+    ):
+        line = keys.read_line(PROMPT, TRIGGER, dictate=dictate)
+    assert line == "spokena\nb"
 
 
 def test_ctrl_c_is_re_raised_not_treated_as_a_message():
@@ -394,25 +636,56 @@ def test_ctrl_m_cannot_be_distinguished_from_enter():
 # ---------------------------------------------------------------------------
 
 
+def _dictation():
+    """A `keys.Dictation` that records what it was shown.
+
+    Returns ``(dictation, shown)``. Nothing stops: these cases are about what
+    happens when recording *fails*, which it does before any key is pressed.
+    """
+    shown: list[str] = []
+    return keys.Dictation(should_stop=lambda: False, status=shown.append), shown
+
+
 def test_a_missing_microphone_returns_you_to_typing():
-    said = []
+    dictation, shown = _dictation()
     with mock.patch.object(asr, "listen", side_effect=asr.MicrophoneUnavailable("no mic")):
-        assert chat._listen(CFG, chat.Terminal(write=said.append)) is None
-    assert "no microphone" in said[0]
+        assert chat._listen(CFG, dictation) == ""
+    assert "no microphone" in shown[0]
 
 
 def test_a_failed_transcription_returns_you_to_typing():
-    said = []
+    dictation, shown = _dictation()
     with mock.patch.object(asr, "listen", side_effect=asr.ASRError("heard nothing")):
-        assert chat._listen(CFG, chat.Terminal(write=said.append)) is None
-    assert "could not hear you" in said[0]
+        assert chat._listen(CFG, dictation) == ""
+    assert "could not hear you" in shown[0]
 
 
-def test_a_successful_transcription_is_echoed_and_returned():
-    said = []
+def test_a_failure_is_reported_through_status_not_as_a_printed_line():
+    """A printed line would land above the row `read_line` is tracking.
+
+    `row` is the caller's only state, so that drift is permanent and every later
+    repaint goes to the wrong place — which is why `_listen` takes a `Dictation`
+    rather than a `Terminal` now. Pinned because the obvious maintenance edit is
+    to reach for `terminal.write` again.
+    """
+    dictation, shown = _dictation()
+    printed = []
+    with mock.patch.object(asr, "listen", side_effect=asr.ASRError("heard nothing")):
+        with mock.patch.object(chat.Terminal, "write", printed.append):
+            chat._listen(CFG, dictation)
+    assert shown and not printed
+
+
+def test_a_successful_transcription_is_returned_without_being_echoed():
+    """The words are on the line in front of you now.
+
+    Echoing them would print a duplicate *and* desync the row counter, which is
+    the same fault one layer over.
+    """
+    dictation, shown = _dictation()
     with mock.patch.object(asr, "listen", return_value="what did I ship"):
-        assert chat._listen(CFG, chat.Terminal(write=said.append)) == "what did I ship"
-    assert "what did I ship" in said[0]
+        assert chat._listen(CFG, dictation) == "what did I ship"
+    assert not any("what did I ship" in message for message in shown)
 
 
 # ---------------------------------------------------------------------------
@@ -493,6 +766,203 @@ def test_recording_stops_after_the_configured_pause():
     # calibration is consumed, then 3 loud chunks + 10 quiet (300ms / 30ms)
     assert len(audio) == len(loud) * 3 + len(quiet) * 10
     assert rate == voice.asr_sample_rate
+
+
+# ---------------------------------------------------------------------------
+# Push to talk
+#
+# `should_stop` replaces the trailing-silence rule and nothing else. These pin
+# both halves of that: the pause no longer ends a recording, and a caller that
+# passes no predicate is byte-for-byte unaffected.
+# ---------------------------------------------------------------------------
+
+
+def stops_after(n):
+    """A `should_stop` that says yes on its ``n``-th poll. Counts the calls."""
+    polls = [0]
+
+    def requested():
+        polls[0] += 1
+        return polls[0] > n
+
+    requested.polls = polls
+    return requested
+
+
+def test_push_to_talk_ignores_a_thinking_pause():
+    """The regression this whole change exists for.
+
+    Three seconds of silence mid-utterance is a pause, not an ending. Under the
+    old rule it ended the recording at 1,800ms and the second half of the
+    sentence was simply lost, with nothing on screen to say so.
+    """
+    speech = tone(10, 8000)
+    pause = tone(100, 0)  # 3s, well past TRAILING_SILENCE_MS
+    module = fake_stream(room() + speech + pause + speech)
+
+    with mock.patch.object(asr, "_import_sounddevice", return_value=module):
+        pcm_out, _ = asr.record(VOICE, should_stop=stops_after(220))
+
+    kept = len(pcm_out) // len(speech[0])
+    assert kept == 220, "the pause ended the recording"
+
+
+def test_silence_still_stops_a_recording_with_no_stop_key():
+    """The other half. `mj mic` and every non-interactive caller rely on it."""
+    speech = tone(10, 8000)
+    module = fake_stream(room() + speech)
+
+    with mock.patch.object(asr, "_import_sounddevice", return_value=module):
+        pcm_out, _ = asr.record(VOICE)
+
+    # 10 of speech, then TRAILING_SILENCE_MS of quiet, and no more.
+    expected = 10 + asr.TRAILING_SILENCE_MS // asr.CHUNK_MS
+    assert len(pcm_out) // len(speech[0]) == expected
+
+
+def test_the_stop_key_ends_the_recording_mid_speech():
+    """Stopping is not conditional on a pause — you can stop while still loud."""
+    module = fake_stream(room() + tone(200, 8000))
+
+    with mock.patch.object(asr, "_import_sounddevice", return_value=module):
+        pcm_out, _ = asr.record(VOICE, should_stop=stops_after(5))
+
+    assert len(pcm_out) // 960 == 5
+
+
+def test_the_stop_key_is_polled_before_the_block_is_read():
+    """So stopping consumes no audio, and the chunk count is exact.
+
+    Polled after the read, a stop would keep one block nobody asked for, and a
+    test driving a stream that runs dry would see an `IndexError` instead of a
+    clean stop.
+    """
+    size = int(VOICE.asr_sample_rate * asr.CHUNK_MS / 1000)
+    loud = pcm(*([9000] * size))
+    blocks = [pcm(*([20] * size))] * CALIBRATION + [loud] * 3
+
+    module = mock.MagicMock()
+    module.RawInputStream.return_value = canned_stream(blocks)
+
+    # Exactly three blocks exist past calibration; the stream raises after
+    # them. A fourth read would be an IndexError rather than a stop.
+    with mock.patch.object(asr, "_import_sounddevice", return_value=module):
+        audio, _ = asr.record(VOICE, should_stop=stops_after(3))
+
+    assert len(audio) == len(loud) * 3
+
+
+def test_a_long_idle_ends_a_push_to_talk_recording():
+    """Pressed start, walked away. Thirty seconds is not a thinking pause.
+
+    Without this the only backstop is the hard cap, and the whole recording —
+    minutes of room tone — gets uploaded to a provider.
+    """
+    module = fake_stream(room() + tone(10, 8000))
+
+    with mock.patch.object(asr, "_import_sounddevice", return_value=module):
+        pcm_out, _ = asr.record(VOICE, should_stop=lambda: False)
+
+    kept = len(pcm_out) // 960
+    idle = asr.IDLE_STOP_MS // asr.CHUNK_MS
+    assert idle <= kept <= idle + 20
+    assert kept < int(VOICE.listen_max_seconds * 1000 / asr.CHUNK_MS), "hit the cap"
+
+
+def test_the_idle_backstop_is_reachable_before_the_hard_cap():
+    """A guard that can never fire is not a guard.
+
+    When the cap was 30s this was exactly true: both worked out to 1,000 blocks
+    and the cap always won, so raising the cap is what made the backstop real.
+    """
+    assert asr.IDLE_STOP_MS // asr.CHUNK_MS < int(
+        VOICE.listen_max_seconds * 1000 / asr.CHUNK_MS
+    )
+
+
+def test_leading_silence_still_gives_up_when_nothing_is_said():
+    """Otherwise a caller that never stops waits out the entire cap in silence."""
+    module = fake_stream(room())
+
+    with mock.patch.object(asr, "_import_sounddevice", return_value=module):
+        with pytest.raises(asr.ASRError):
+            asr.record(VOICE, should_stop=lambda: False)
+
+
+def test_the_hard_cap_still_ends_a_push_to_talk_recording():
+    """A noisy room defeats every silence rule; the cap is what is left."""
+    module = fake_stream(room() + tone(10_000, 8000))
+
+    with mock.patch.object(asr, "_import_sounddevice", return_value=module):
+        pcm_out, _ = asr.record(VOICE, should_stop=lambda: False)
+
+    assert len(pcm_out) // 960 == int(VOICE.listen_max_seconds * 1000 / asr.CHUNK_MS)
+
+
+def test_stopping_before_saying_anything_says_so():
+    """Not "heard nothing above a level of 100", which is true and useless here:
+    there is no threshold to tune and naming one sends you to the wrong setting.
+    """
+    module = fake_stream(room() + tone(50, 0))
+
+    with mock.patch.object(asr, "_import_sounddevice", return_value=module):
+        with pytest.raises(asr.ASRError, match="before you said anything"):
+            asr.record(VOICE, should_stop=stops_after(1))
+
+
+def test_calibration_still_runs_under_push_to_talk():
+    """Deliberately not skipped to save its 500ms.
+
+    `MIN_SILENCE_RMS` as a fixed gate is a guess about microphone gain that this
+    module records being measurably wrong in the dangerous direction — and a
+    branch here would mean the threshold `mj mic` prints is not the one the
+    interactive path used, which is the coupling `measure` exists to maintain.
+    """
+    seen = []
+    real = asr._calibrate
+
+    def spy(stream, chunk, rate):
+        seen.append(True)
+        return real(stream, chunk, rate)
+
+    module = fake_stream(room() + tone(10, 8000))
+    with mock.patch.object(asr, "_import_sounddevice", return_value=module):
+        with mock.patch.object(asr, "_calibrate", spy):
+            asr.record(VOICE, should_stop=stops_after(30))
+
+    assert seen == [True]
+
+
+def test_listen_passes_the_stop_key_and_the_transcribe_hook_through():
+    """`listen` chooses the provider; `record` decides which blocks to keep.
+
+    The hook sits between them because this is the only function that knows
+    recording has finished and the upload has not started.
+    """
+    order = []
+    stop = lambda: False  # noqa: E731
+
+    def fake_record(cfg, on_start=None, should_stop=None):
+        assert should_stop is stop
+        order.append("recorded")
+        return b"\x00\x00", cfg.asr_sample_rate
+
+    with mock.patch.object(asr, "record", fake_record):
+        with mock.patch.dict(
+            asr.ADAPTERS, {"nvidia": lambda *a: order.append("uploaded") or "hi"}
+        ):
+            with mock.patch.object(asr, "check_microphone"):
+                with mock.patch(
+                    "majordomo.config.resolve_api_key", return_value="k"
+                ):
+                    text = asr.listen(
+                        VOICE,
+                        should_stop=stop,
+                        on_transcribe=lambda: order.append("said transcribing"),
+                    )
+
+    assert text == "hi"
+    assert order == ["recorded", "said transcribing", "uploaded"]
 
 
 # ---------------------------------------------------------------------------
@@ -712,12 +1182,25 @@ class Screen:
     #: which move nothing and so are consumed and discarded. Without `m` here,
     #: a highlighted row's escape bytes land in the text and the row no longer
     #: reads as what a person would see.
-    ESCAPE = re.compile(r"\x1b\[(\d*)([ABCJm])")
+    #:
+    #: `?` and `h`/`l` are here for the same reason: DECSET/DECRST private
+    #: modes, of which synchronized output (`\x1b[?2026h`) is the one this
+    #: package emits. They move nothing either. Note what happens without
+    #: them — the pattern simply fails to match, `write` falls through to
+    #: `_put`, and the escape bytes are *typed onto the screen as text*. The
+    #: `lines ==` assertions then fail with a diff that reads like a rendering
+    #: bug rather than a gap in this emulator, which is a bad half-hour.
+    ESCAPE = re.compile(r"\x1b\[\??(\d*)([ABCJmhl])")
 
     def __init__(self, width=24):
         self.width = width
         self.rows = [""]
         self.row = self.column = 0
+        #: Every byte written, escapes included. `rows` is what a person sees;
+        #: this is what went down the wire, which is the only way to assert
+        #: that a repaint was *not* issued — an absent escape sequence leaves
+        #: no trace on the screen, by definition.
+        self.text = ""
 
     def _put(self, char):
         while len(self.rows) <= self.row:
@@ -730,6 +1213,7 @@ class Screen:
             self.row += 1
 
     def write(self, text):
+        self.text += text
         i = 0
         while i < len(text):
             match = self.ESCAPE.match(text[i:])
@@ -1078,3 +1562,718 @@ def test_a_short_terminal_paints_within_its_height(monkeypatch):
     monkeypatch.setattr(keys, "_terminal_height", lambda stream=None: 8)
     _, screen = pick([ENTER], options=[f"session {i}" for i in range(40)])
     assert len(screen.rows) <= 8
+
+
+# ---------------------------------------------------------------------------
+# The prompt holds still
+#
+# Measured before any of this: typing 51 characters cost 51 full repaints, 51
+# `SetConsoleMode` calls (an uncached Win32 *state write*, per character) and
+# 2,197 bytes. The reported symptom was the prompt "vibrating" while typing.
+# ---------------------------------------------------------------------------
+
+
+def _typed(chars, width=80, ansi=True):
+    """Drive `read_line` over a fake console. Returns (line, what was written)."""
+    screen = Screen(width)
+    supply = list(chars)
+    module = mock.MagicMock()
+    module.getwch.side_effect = lambda: supply.pop(0)
+
+    with _raw(chars), \
+         mock.patch.object(keys, "raw_reads_available", return_value=True), \
+         mock.patch.object(keys, "_ansi_available", return_value=ansi), \
+         mock.patch.object(keys, "_terminal_width", return_value=width), \
+         mock.patch("sys.stdout", screen):
+        line = keys.read_line(PROMPT)
+    return line, screen
+
+
+def test_the_console_is_asked_about_once_per_line_not_once_per_keystroke():
+    """`_ansi_available` reaches `render.supports_ansi`, which on Windows calls
+    `SetConsoleMode` — a state write — and is uncached."""
+    asked = []
+
+    with _raw("hello\r"), \
+         mock.patch.object(keys, "raw_reads_available", return_value=True), \
+         mock.patch.object(keys, "_terminal_width", return_value=80), \
+         mock.patch.object(keys, "_ansi_available",
+                           side_effect=lambda *a: asked.append(1) or True), \
+         mock.patch("sys.stdout", Screen(80)):
+        keys.read_line(PROMPT)
+
+    assert len(asked) == 1
+
+
+def test_ordinary_typing_emits_no_escape_codes():
+    """The append fast path. A terminal echoing one character cannot flicker,
+    because there is no frame in which the line is missing."""
+    _line, screen = _typed("hello there\r")
+
+    assert "\x1b" not in screen.text
+    assert screen.lines == [PROMPT + "hello there"]
+
+
+def _dictated_on_screen(script, spoken, width=80):
+    """Drive a dictation against a fake console. Returns (line, screen)."""
+    screen = Screen(width)
+
+    def dictate(d):
+        d.should_stop()
+        d.status("[listening...]")
+        return spoken
+
+    with _raw(script), \
+         mock.patch.object(keys, "raw_reads_available", return_value=True), \
+         mock.patch.object(keys, "_ansi_available", return_value=True), \
+         mock.patch.object(keys, "_terminal_width", return_value=width), \
+         mock.patch("sys.stdout", screen):
+        line = keys.read_line(PROMPT, TRIGGER, dictate=dictate)
+    return line, screen
+
+
+def test_the_status_leaves_nothing_behind_on_the_line():
+    """It is a transient suffix, erased by the next repaint's erase-to-end.
+
+    A printed line would have put a newline above the row `read_line` is
+    tracking — and `row` is its only state, so every later repaint would land
+    in the wrong place. That is why `_listen` reports through `status`.
+    """
+    line, screen = _dictated_on_screen(
+        [(TRIGGER, True), (TRIGGER, True), (ENTER, False)], "hello there"
+    )
+
+    assert line == "hello there"
+    assert screen.lines == [PROMPT + "hello there"]
+    assert "listening" not in "\n".join(screen.lines)
+    assert "warming up" not in "\n".join(screen.lines)
+
+
+def test_a_status_on_a_wrapped_line_leaves_no_debris():
+    """The suffix can push the line past the margin on its own.
+
+    It sits at or below the cursor's row, so erase-to-end-of-screen reaches it —
+    but only if `row` was carried through every status paint. Dropping one
+    return value strands a row that nothing can erase afterwards.
+    """
+    spoken = "tell me about the coffee machine on the third floor"
+    line, screen = _dictated_on_screen(
+        [(TRIGGER, True), (TRIGGER, True), (ENTER, False)], spoken, width=24
+    )
+
+    assert line == spoken
+    assert len(screen.lines) > 1, "the line did not actually wrap"
+
+    # `rows` rather than `lines`: the latter rstrips, which would eat the space
+    # a wrap falls on and make the reconstruction look broken when it is not.
+    visible = " ".join("".join(screen.rows).split())
+    assert visible == " ".join((PROMPT + spoken).split())
+
+
+def test_the_line_still_reads_correctly_after_a_fast_append():
+    line, _screen = _typed("coffee\r")
+
+    assert line == "coffee"
+
+
+def test_editing_mid_line_still_repaints():
+    """The fast path is for appends. An insert moves everything after it."""
+    _line, screen = _typed("abc" + LEFT + "X\r")
+
+    assert "\x1b" in screen.text              # it had to repaint
+    assert screen.lines == [PROMPT + "abXc"]
+
+
+def test_a_character_landing_in_the_last_column_repaints():
+    """Derived from `_redraw`'s own arithmetic: `(L + 1) % width == 0` is the
+    one keystroke where `row` increments, so echoing it would leave `row` wrong
+    for every keystroke after."""
+    width = len(PROMPT) + 4             # the 4th character lands in the margin
+    _line, screen = _typed("abcd\r", width=width)
+
+    assert screen.lines[0] == PROMPT + "abcd"
+
+
+@pytest.mark.parametrize("n", [3, 4, 5])
+def test_the_cursor_is_right_either_side_of_the_margin(n):
+    """One column either side as well as on it — an off-by-one here puts the
+    cursor on the wrong row for the rest of the line."""
+    width = len(PROMPT) + 4
+    text = "abcde"[:n]
+    _line, screen = _typed(text + "\r", width=width)
+
+    assert "".join(screen.lines).replace(PROMPT, "", 1).strip() == text
+
+
+def test_the_fast_path_is_refused_without_ansi():
+    """The guard that would have shipped silently.
+
+    In the no-ANSI branch `_redraw` writes `"\\r" + prompt + text + " "` and then
+    `back = len(text) - cursor`, which is 0 at the end of a line — so the
+    `if back > 0` guard never fires, no backspaces are emitted, and the cursor
+    is left one column *past* the pad space. Echoing there writes into the wrong
+    cell. That branch has no other coverage.
+    """
+    assert keys._appendable(PROMPT, "ab", 2, ansi=False) is False
+    assert keys._appendable(PROMPT, "ab", 2, ansi=True) is True
+
+
+def test_a_no_ansi_line_is_still_read_correctly():
+    """The fallback branch had no test at all before this."""
+    line, _screen = _typed("hello\r", ansi=False)
+
+    assert line == "hello"
+
+
+def test_a_repaint_is_one_synchronized_frame():
+    """So the erase and the rewrite are never presented separately."""
+    screen = painted("tell me about the coffee")
+
+    assert screen.text.count(keys._SYNC_BEGIN) == screen.text.count(keys._SYNC_END)
+    assert screen.text.index(keys._SYNC_BEGIN) < screen.text.index("\x1b[0J")
+    # The frame closes after the cursor is placed, not mid-move.
+    assert screen.text.rstrip().endswith(keys._SYNC_END)
+
+
+def test_the_picker_is_synchronized_too():
+    """`/resume` and `/forget` both use it, and it repaints on every keypress."""
+    screen = Screen(40)
+    with mock.patch.object(keys, "_terminal_width", return_value=40), \
+         mock.patch.object(keys, "_terminal_height", return_value=24):
+        keys._paint_options("Which?", ["one", "two"], 0, 0, 0, 2, screen, ansi=True)
+
+    assert keys._SYNC_BEGIN in screen.text
+    assert keys._SYNC_END in screen.text
+
+
+def test_the_synchronized_frame_is_invisible_on_screen():
+    """An unrecognised DECSET is ignored, which is why it is safe to emit
+    without feature detection. The emulator models that by consuming it."""
+    screen = painted("hi")
+
+    assert screen.lines == [PROMPT + "hi"]
+    assert "2026" not in "".join(screen.lines)
+
+
+# ---------------------------------------------------------------------------
+# The shared key rule
+#
+# "An empty variable name means this endpoint wants no key; a named variable
+# that is unset is an error." It was stated correctly in `llm._request_one` and
+# nowhere else, so `api_key_env: ""` — the spelling `brain` documents for a
+# local server — meant "no key needed" for text and "you forgot your key" for
+# audio. One config field, two meanings, chosen by subsystem.
+# ---------------------------------------------------------------------------
+
+
+def test_an_unnamed_variable_means_no_key_is_wanted():
+    assert config_module.resolve_api_key("") == ""
+
+
+def test_a_named_variable_that_is_unset_is_an_error(monkeypatch):
+    """Naming a variable is a promise that it holds something."""
+    monkeypatch.delenv("SOME_KEY", raising=False)
+    assert config_module.resolve_api_key("SOME_KEY") is None
+
+
+def test_a_named_variable_that_is_set_is_the_key(monkeypatch):
+    monkeypatch.setenv("SOME_KEY", "abc123")
+    assert config_module.resolve_api_key("SOME_KEY") == "abc123"
+
+
+def test_an_empty_value_is_as_absent_as_no_value(monkeypatch):
+    """`KEY=` in a .env file is a promise unkept, not a keyless endpoint."""
+    monkeypatch.setenv("SOME_KEY", "")
+    assert config_module.resolve_api_key("SOME_KEY") is None
+
+
+def _voice(**over):
+    return config_module.build(
+        config_module._deep_merge(config_module.DEFAULTS, {"voice": over})
+    ).voice
+
+
+def test_listening_needs_no_key_when_none_is_named():
+    """The case the old unconditional check made unreachable — and the whole
+    point of the HTTP adapter, since a local whisper server wants no key."""
+    cfg = _voice(
+        api_key_env="",
+        asr_provider="openai",
+        asr_base_url="http://localhost:8000/v1",
+        asr_model="small",
+    )
+    seen = {}
+
+    def fake_post(url, **kwargs):
+        seen["url"] = url
+        seen["headers"] = kwargs["headers"]
+        return mock.Mock(is_success=True, json=lambda: {"text": "hello"})
+
+    with mock.patch.object(asr, "check_microphone"), \
+         mock.patch.object(asr, "record", return_value=(b"\x00\x00", 16000)), \
+         mock.patch("httpx.post", fake_post):
+        assert asr.listen(cfg) == "hello"
+
+    assert seen["url"] == "http://localhost:8000/v1/audio/transcriptions"
+    # Absent, not empty: a server that rejects `Bearer ` with nothing after it
+    # is worse than one that never saw the header.
+    assert "Authorization" not in seen["headers"]
+
+
+@pytest.mark.parametrize(
+    "provider,voice_id",
+    [("elevenlabs", "v"), ("nvidia", "Magpie-Multilingual.EN-US.Sofia")],
+)
+def test_a_fixed_endpoint_names_the_setting_instead_of_sending_no_key(provider, voice_id):
+    """This test asserted the opposite, on a premise that does not hold.
+
+    `""` means "this endpoint wants no key" — true of a configurable `base_url`
+    pointing at a local server, which is why `llm` and `_transcribe_openai`
+    guard with `if api_key:`. Both TTS adapters hardcode their endpoint
+    (`api.elevenlabs.io`, `grpc.nvcf.nvidia.com:443`), so there an empty
+    variable name is a *misconfiguration* — and sending `xi-api-key: ""` or
+    `Bearer ` buys a vendor's 401 quoted back instead of a sentence naming the
+    setting to fix. Copying the guard there would have been copying a rule past
+    its premise.
+
+    Both providers are parametrized because the first attempt guarded
+    ElevenLabs and left Riva — my own review had claimed Riva already guarded,
+    and it did not.
+    """
+    cfg = _voice(api_key_env="", provider=provider, voice_id=voice_id, model="m")
+
+    with mock.patch.object(tts, "_check_playback"), \
+         mock.patch.object(tts, "_play"), \
+         mock.patch("httpx.post") as posted:
+        with pytest.raises(tts.TTSError, match="voice.api_key_env"):
+            tts.speak("hi", cfg)
+
+    posted.assert_not_called()      # named before anything was sent
+
+
+def test_the_same_guard_covers_riva_speech_to_text():
+    """The third site. `_transcribe_openai` guarded, `_transcribe_nvidia` did
+    not, so the asymmetry this closes existed inside `asr` as well as between
+    `asr` and `tts`."""
+    cfg = _voice(api_key_env="", asr_function_id="f")
+
+    with pytest.raises(asr.ASRError, match="voice.api_key_env"):
+        asr._transcribe_nvidia(b"\x00\x00", 16000, "", cfg)
+
+
+def test_a_named_but_unset_listening_key_still_errors(monkeypatch):
+    monkeypatch.delenv("NVIDIA_API_KEY", raising=False)
+    with mock.patch.object(asr, "check_microphone"), \
+         mock.patch.object(asr, "record") as record:
+        with pytest.raises(asr.ASRError, match="NVIDIA_API_KEY"):
+            asr.listen(_voice())
+    assert not record.called        # before anything is recorded or uploaded
+
+
+def test_the_error_names_the_variable_that_was_actually_consulted(monkeypatch):
+    """With `asr_api_key_env` set, the shared variable is not the one checked —
+    and naming the wrong variable is worse than naming none."""
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.setenv("NVIDIA_API_KEY", "nv")
+    cfg = _voice(asr_provider="openai", asr_api_key_env="GROQ_API_KEY")
+
+    with mock.patch.object(asr, "check_microphone"):
+        with pytest.raises(asr.ASRError, match="GROQ_API_KEY"):
+            asr.listen(cfg)
+
+
+# ---------------------------------------------------------------------------
+# The OpenAI-compatible adapter
+# ---------------------------------------------------------------------------
+
+
+def test_the_adapters_are_keyed_by_protocol_not_vendor():
+    """Two entries for one vendor's engine, one for a wire shape that Groq,
+    OpenAI and the self-hosted whisper servers all speak.
+
+    No `whisper` alias: that would pair a protocol name with a model name and
+    teach that the adapter is Whisper-specific. `ADAPTERS` is also the menu
+    `listen` prints for an unknown provider.
+    """
+    assert sorted(asr.ADAPTERS) == ["nvidia", "openai", "riva"]
+
+
+def test_pcm_is_wrapped_in_a_wav_container():
+    """`record` returns headerless PCM; no HTTP endpoint will take that."""
+    import io
+    import wave
+
+    data = asr._wav(b"\x01\x02" * 50, 16000)
+    with wave.open(io.BytesIO(data)) as w:
+        assert (w.getnchannels(), w.getsampwidth(), w.getframerate()) == (1, 2, 16000)
+        assert w.getnframes() == 50
+
+
+def test_tts_and_asr_agree_about_the_container():
+    """One fact, one place. Stated in both modules they could drift."""
+    import inspect
+
+    assert "from majordomo.asr import _wav" in inspect.getsource(tts.speak)
+
+
+def test_a_missing_base_url_names_the_setting():
+    cfg = _voice(asr_provider="openai", asr_model="whisper-1")
+    with pytest.raises(asr.ASRError, match="asr_base_url"):
+        asr._transcribe_openai(b"\x00\x00", 16000, "k", cfg)
+
+
+def test_a_missing_model_names_the_setting():
+    """Rather than letting the vendor's 400 body be the error message."""
+    cfg = _voice(asr_provider="openai", asr_base_url="http://x/v1")
+    with pytest.raises(asr.ASRError, match="asr_model"):
+        asr._transcribe_openai(b"\x00\x00", 16000, "k", cfg)
+
+
+def test_an_http_failure_is_reported_with_its_status():
+    cfg = _voice(asr_provider="openai", asr_base_url="http://x/v1", asr_model="m")
+    with mock.patch("httpx.post", return_value=mock.Mock(is_success=False, status_code=401, text="nope")):
+        with pytest.raises(asr.ASRError, match="401"):
+            asr._transcribe_openai(b"\x00\x00", 16000, "k", cfg)
+
+
+def test_a_two_hundred_that_is_not_json_is_reported(monkeypatch):
+    """Point asr_base_url at a web server by mistake and it answers 200/HTML."""
+    cfg = _voice(asr_provider="openai", asr_base_url="http://x/v1", asr_model="m")
+    bad = mock.Mock(is_success=True)
+    bad.json.side_effect = ValueError("not json")
+    with mock.patch("httpx.post", return_value=bad):
+        with pytest.raises(asr.ASRError, match="no JSON"):
+            asr._transcribe_openai(b"\x00\x00", 16000, "k", cfg)
+
+
+def test_the_key_is_sent_when_there_is_one():
+    cfg = _voice(asr_provider="openai", asr_base_url="http://x/v1", asr_model="m")
+    seen = {}
+
+    def fake_post(url, **kwargs):
+        seen.update(kwargs)
+        return mock.Mock(is_success=True, json=lambda: {"text": "ok"})
+
+    with mock.patch("httpx.post", fake_post):
+        asr._transcribe_openai(b"\x00\x00", 16000, "sk-123", cfg)
+
+    assert seen["headers"]["Authorization"] == "Bearer sk-123"
+    assert seen["data"]["model"] == "m"
+
+
+def test_the_upload_timeout_is_derived_from_the_recording_length():
+    """Not `voice.timeout`, which is 90s chosen for chunked Riva synthesis —
+    one number answering two different questions."""
+    cfg = _voice(asr_provider="openai", asr_base_url="http://x/v1", asr_model="m")
+    seen = {}
+
+    def fake_post(url, **kwargs):
+        seen.update(kwargs)
+        return mock.Mock(is_success=True, json=lambda: {"text": "ok"})
+
+    with mock.patch("httpx.post", fake_post):
+        asr._transcribe_openai(b"\x00\x00", 16000, "k", cfg)
+
+    assert seen["timeout"] == cfg.listen_max_seconds + asr.UPLOAD_HEADROOM
+    assert seen["timeout"] != cfg.timeout
+
+
+def test_an_empty_asr_key_variable_inherits_the_shared_one(monkeypatch):
+    """Empty means "inherit", matching how asr_provider falls back to provider.
+    Keyless is spelled by blanking api_key_env, which resolves through."""
+    monkeypatch.setenv("NVIDIA_API_KEY", "nv-key")
+    cfg = _voice(asr_provider="openai", asr_base_url="http://x/v1", asr_model="m")
+    seen = {}
+
+    def fake_post(url, **kwargs):
+        seen.update(kwargs)
+        return mock.Mock(is_success=True, json=lambda: {"text": "ok"})
+
+    with mock.patch.object(asr, "check_microphone"), \
+         mock.patch.object(asr, "record", return_value=(b"\x00\x00", 16000)), \
+         mock.patch("httpx.post", fake_post):
+        asr.listen(cfg)
+
+    assert seen["headers"]["Authorization"] == "Bearer nv-key"
+
+
+# ---------------------------------------------------------------------------
+# Pasting a block sends one message
+#
+# `_ENTER` is ("\r", "\n") and `read_line` returned on the first one, so a
+# pasted article became one message per line — and any line starting with `/`
+# was dispatched as a command, so a pasted document containing `/exit` ended
+# the session.
+# ---------------------------------------------------------------------------
+
+
+def test_a_pasted_block_is_one_message():
+    """The bug. Three lines in, one string out, with the newlines kept."""
+    assert pasted("one\rtwo\rthree\r") == "one\ntwo\nthree"
+
+
+def test_a_typed_enter_still_submits():
+    """`kbhit` is False for a person: their next keystroke is 100ms away, not
+    microseconds. Everything about typing has to be untouched."""
+    assert typed("hello\r") == "hello"
+
+
+def test_a_paste_ending_without_a_newline_waits_for_one():
+    """The burst runs out mid-line, so the last `\r` is a real Enter."""
+    assert pasted("x\ry\r") == "x\ny"
+
+
+def test_crlf_does_not_double_space():
+    """A Windows paste can deliver both. Nothing normalised them before, so the
+    pair would have become two newlines and a blank line between every line."""
+    assert pasted("a\r\nb\r\n\r") == "a\nb"
+
+
+def test_trailing_blank_lines_come_off():
+    """Whether the last newline arrives as content depends on the line endings,
+    which is not a difference worth exposing."""
+    assert pasted("only\r\r\r\r") == "only"
+
+
+def test_a_pasted_tab_survives_as_spaces():
+    """Pasted code is indented, and dropping tabs mangles it — but keeping the
+    tab byte breaks every calculation in the module, which counts one character
+    as one column while a console expands a tab to the next 8-stop.
+
+    So the indentation survives and the byte does not. This test asserted the
+    byte at first, which is how the arithmetic defect shipped: the thing worth
+    guarding is that pasted code still *looks* pasted correctly.
+    """
+    assert pasted("def f():\r\tpass\r") == "def f():\n" + " " * 8 + "pass"
+
+
+def test_an_expanded_tab_moves_the_cursor_by_its_full_width():
+    """`cursor += 1` for an eight-character insert left the cursor inside the
+    run of spaces, so everything typed after a tab landed in the middle of it."""
+    assert pasted("a\r\tbc\r") == "a\n" + " " * 8 + "bc"
+
+
+def test_other_control_characters_are_still_dropped():
+    """The guard it makes an exception to still has to hold."""
+    assert pasted("a\x01b\r") == "ab"
+
+
+# --- the single-line contract -----------------------------------------------
+
+
+def test_a_pasted_block_shows_as_one_line():
+    """`_redraw`'s arithmetic treats every character as a column. A newline
+    costs a row and no columns, so a painted block drifts the cursor
+    permanently — `row` is the caller's only state."""
+    screen = Screen(80)
+    supply = list("one\rtwo\rthree\r")
+    module = mock.MagicMock()
+    module.getwch.side_effect = lambda: supply.pop(0)
+    module.kbhit.side_effect = lambda: bool(supply)
+
+    with mock.patch.object(keys, "raw_reads_available", return_value=True), \
+         mock.patch.dict("sys.modules", {"msvcrt": module}), \
+         mock.patch.object(keys, "_ansi_available", return_value=True), \
+         mock.patch.object(keys, "_terminal_width", return_value=80), \
+         mock.patch("sys.stdout", screen):
+        keys.read_line(PROMPT)
+
+    assert len(screen.lines) == 1
+    assert "pasted 3 lines" in screen.lines[0]
+
+
+def test_redraw_is_never_handed_a_newline():
+    """The invariant that keeps the cursor arithmetic true. Asserted at the
+    seam, because every call site goes through `_paint`."""
+    seen = []
+
+    with mock.patch.object(keys, "_redraw", lambda p, t, c, r, **k: seen.append(t) or 0):
+        keys._paint(PROMPT, "a\nb\nc", 5, 0, True)
+
+    assert seen and "\n" not in seen[0]
+
+
+def test_a_single_line_is_passed_through_unchanged():
+    """Identity, not a copy — the common keystroke must pay nothing, and the
+    real cursor must be used so ordinary editing is untouched."""
+    text = "an ordinary line"
+
+    assert keys.on_one_line(text) is text
+
+
+def test_the_label_states_lines_and_size():
+    shown = keys.on_one_line("intro:\n" + "x" * 2000)
+
+    assert shown.startswith("intro:")
+    assert "2 lines" in shown
+    assert "KB" in shown
+
+
+def test_a_block_with_a_blank_first_line_is_just_the_label():
+    assert keys.on_one_line("\nsecond\nthird").startswith("[pasted 3 lines")
+
+
+def test_the_collapsed_form_fits_a_narrow_terminal():
+    """It is one visual row or it is not a collapsed form."""
+    with mock.patch.object(keys, "_terminal_width", return_value=40):
+        shown = keys.on_one_line("a very long first line indeed, quite long\nmore\nmore")
+
+    assert len(shown) <= 40
+
+
+def test_the_fast_path_refuses_a_multi_line_buffer():
+    """`_appendable` derives its margin from len(prompt) + len(text), which is
+    meaningless once a newline is in there."""
+    assert keys._appendable(PROMPT, "a\nb", 3, ansi=True) is False
+
+
+def test_recalling_a_pasted_entry_shows_it_collapsed():
+    """History stores what was submitted, so a recalled paste is the same
+    problem by another route. One rendering rule, both routes."""
+    keys.reset_history()
+    keys.remember("first\nsecond\nthird")
+
+    assert typed(UP + "\r") == "first\nsecond\nthird"
+
+
+def test_the_fast_path_does_not_leave_row_stale_past_the_margin():
+    """The regression the first fast path shipped.
+
+    `_appendable`'s derivation is stated for the length *before* the insert; the
+    call site inserts first and then asks. Transcribing the `+ 1` literally
+    shifted the guard one cell, so the fast path fired on exactly the keystroke
+    that wraps the cursor and `row` was never updated.
+
+    This types *past* the margin and then forces a repaint with Backspace.
+    `test_a_character_landing_in_the_last_column_repaints` misses it because it
+    presses Enter immediately, so nothing ever repaints against the stale `row`
+    — which is how a duplicated prompt reached a passing suite.
+    """
+    screen = Screen(10)                      # prompt is 6 columns, so 'd' wraps
+    with mock.patch.object(keys, "raw_reads_available", return_value=True), \
+         _raw("abcde\b\r"), \
+         mock.patch.object(keys, "_ansi_available", return_value=True), \
+         mock.patch.object(keys, "_terminal_width", return_value=10), \
+         mock.patch("sys.stdout", screen):
+        keys.read_line(PROMPT)
+
+    assert screen.lines.count(PROMPT + "abcd") == 1
+
+
+@pytest.mark.parametrize("n", [3, 4, 5, 6])
+def test_the_fast_path_agrees_with_the_wrap_point(n):
+    """Asserted against the margin arithmetic rather than against a screen, so
+    the boundary is pinned at every cell either side of it."""
+    width = 10
+    text = "abcdef"[:n]
+    with mock.patch.object(keys, "_terminal_width", return_value=width):
+        fast = keys._appendable(PROMPT, text, len(text), True)
+
+    lands_in_last_column = (len(PROMPT) + len(text)) % width == 0
+    assert fast is not lands_in_last_column
+
+
+# --- Stage 2: the paste input defects -------------------------------------
+
+
+@pytest.mark.parametrize(
+    "script,want",
+    [
+        ("para one\n\npara two\n\r", "para one\n\npara two"),
+        ("a\n\n\n\nb\n\r", "a\n\n\n\nb"),
+        ("one\r\n\r\ntwo\r\n\r", "one\n\ntwo"),
+        ("a\r\nb\r\n\r", "a\nb"),
+    ],
+    ids=["lf-paragraph", "lf-three-blanks", "crlf-paragraph", "crlf-simple"],
+)
+def test_blank_lines_survive_either_line_ending(script, want):
+    """The CR-LF guard keyed off "the buffer ends in a newline", which is true
+    after *any* accepted newline — so with LF-only endings the second LF of a
+    paragraph break was eaten as though it were a CR's partner.
+
+    Measured before the fix: 'a\\n\\n\\n\\nb' arrived as 'a\\nb'. Every blank line
+    gone, silently, and LF-only is what VS Code, WSL and most web pages produce.
+    Both endings are parametrized here because fixing one broke the other on the
+    first attempt.
+    """
+    assert pasted(script) == want
+
+
+def test_the_collapsed_label_is_ascii_at_every_width():
+    """It is written straight to the stream, so there is no `safe_print` to
+    catch a UnicodeEncodeError — the rule `_dictate_into`'s status line and
+    `choose`'s hint already follow, measured in this module: the single-character
+    ellipsis raises on cp437 and cp850.
+    """
+    block = "a fairly long first line of text here\nsecond\nthird"
+    for width in (10, 20, 28, 40, 80):
+        with mock.patch.object(keys, "_terminal_width", return_value=width):
+            shown = keys.on_one_line(block)
+        assert shown.isascii(), (width, shown)
+        shown.encode("cp437")                 # the console this would have killed
+
+
+def test_the_collapsed_label_fits_the_terminal():
+    """One visual row or it is not a collapsed form. Below ~28 columns the label
+    was returned untruncated and wrapped to a second row."""
+    block = "a long first line\nsecond\nthird"
+    for width in (8, 12, 20, 26, 28, 40, 80):
+        with mock.patch.object(keys, "_terminal_width", return_value=width):
+            assert len(keys.on_one_line(block)) < width, width
+
+
+def test_a_throw_mid_repaint_still_closes_the_synchronized_frame():
+    """Otherwise the terminal is left in synchronized-update mode with no close
+    ever sent, and stops redrawing entirely — a wedged display on top of
+    whatever raised."""
+
+    class Breaks(io.StringIO):
+        def write(self, text):
+            if "boom" in text:
+                raise UnicodeEncodeError("charmap", text, 0, 1, "nope")
+            return super().write(text)
+
+    out = Breaks()
+    with mock.patch.object(keys, "_terminal_width", return_value=80):
+        with pytest.raises(UnicodeEncodeError):
+            keys._redraw("> ", "boom", 4, 0, stream=out, ansi=True)
+
+    written = out.getvalue()
+    assert written.count(keys._SYNC_BEGIN) == written.count(keys._SYNC_END) == 1
+
+
+def test_the_language_is_rendered_for_the_shape_that_receives_it():
+    """One config field, two vocabularies. `voice.asr_language` is BCP-47
+    because that is what Riva's `language_code` takes, and the same string went
+    verbatim to `/v1/audio/transcriptions`, which wants ISO-639-1 — so the Groq
+    setup the README advertises returned a 400 on every keypress."""
+    cfg = _voice(asr_provider="openai", asr_base_url="http://x/v1", asr_model="m")
+    seen = {}
+
+    def fake_post(_url, **kwargs):
+        seen.update(kwargs)
+        return mock.Mock(is_success=True, json=lambda: {"text": "ok"})
+
+    with mock.patch("httpx.post", fake_post):
+        asr._transcribe_openai(b"\x00\x00", 16000, "k", cfg)
+
+    assert cfg.asr_language == "en-US"          # stored form is unchanged
+    assert seen["data"]["language"] == "en"     # sent form is rendered
+
+
+def test_a_blank_language_is_omitted_rather_than_sent_empty():
+    """`asr_language: ""` is the natural spelling of "detect it", and
+    `language=""` is rejected."""
+    cfg = _voice(
+        asr_provider="openai", asr_base_url="http://x/v1", asr_model="m", asr_language=""
+    )
+    seen = {}
+
+    def fake_post(_url, **kwargs):
+        seen.update(kwargs)
+        return mock.Mock(is_success=True, json=lambda: {"text": "ok"})
+
+    with mock.patch("httpx.post", fake_post):
+        asr._transcribe_openai(b"\x00\x00", 16000, "k", cfg)
+
+    assert "language" not in seen["data"]

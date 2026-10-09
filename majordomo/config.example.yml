@@ -68,6 +68,12 @@ brain:
   # keeping recent ones verbatim. Lower it to see compaction happen.
   chat_compact_threshold_tokens: 32000
 
+  # The same, for `mj do` and `/agent`. Higher because an agent turn can be a
+  # whole file rather than a sentence, and the agent re-sends its entire history
+  # on every step — so this is the number that decides whether a long task
+  # finishes or dies of its own transcript. Lower it to see compaction happen.
+  agent_compact_threshold_tokens: 48000
+
   timeout: 120.0
   # Low on purpose. Every role here reports facts; none of them is writing
   # prose you want surprised by.
@@ -146,6 +152,47 @@ voice:
   sample_rate: 44100
   asr_sample_rate: 16000
 
+  # The language, as BCP-47 (en-US, pt-BR). Riva takes this form directly; the
+  # OpenAI shape wants the short code and is sent "en" automatically, so you
+  # write one format whichever provider you use. Leave it empty to let the
+  # provider detect the language.
+  asr_language: en-US
+
+  # --- SPEECH IN FROM SOMEWHERE ELSE ---
+  #
+  # Riva is the default and speaks gRPC. Anything speaking OpenAI's
+  # /v1/audio/transcriptions shape works instead — Groq, OpenAI, or a whisper
+  # server on your own machine — and needs no function id.
+  #
+  # asr_provider is separate from provider on purpose, so speech *in* and speech
+  # *out* can come from different places. A local Whisper reading a cloud voice
+  # is the case this is for.
+  #
+  # Groq:
+  # asr_provider: openai
+  # asr_base_url: https://api.groq.com/openai/v1
+  # asr_api_key_env: GROQ_API_KEY
+  # asr_model: whisper-large-v3
+  #
+  # OpenAI:
+  # asr_provider: openai
+  # asr_base_url: https://api.openai.com/v1
+  # asr_api_key_env: OPENAI_API_KEY
+  # asr_model: whisper-1
+  #
+  # On your own machine, with no key at all — faster-whisper-server and
+  # friends. Note WHERE the empty key goes: api_key_env, not asr_api_key_env.
+  # An empty asr_api_key_env means "use api_key_env" (the way an empty
+  # asr_provider means "use provider"), so blanking the shared one is what says
+  # "no key", and it then resolves through to speech-in. That is the same rule
+  # brain states above. The one thing it cannot express is a keyless listener
+  # beside a keyed speaker.
+  # enabled: false          # or leave it on and accept that speaking needs a key
+  # api_key_env: ""
+  # asr_provider: openai
+  # asr_base_url: http://localhost:8000/v1
+  # asr_model: Systran/faster-whisper-small
+
   # Don't repeat a briefing you already heard within this many minutes.
   repeat_after_minutes: 120
 
@@ -162,16 +209,27 @@ voice:
   # speech and your pauses actually sit, and tells you whether these are right.
   #
   # How long a pause means "I have finished" rather than "I am thinking".
-  # 0 calibrates automatically. Raise it if you pause mid-sentence around
-  # fillers; the default was once 900ms and cut people off constantly.
+  #
+  # This no longer applies at the chat prompt. Ctrl+N starts recording and
+  # Ctrl+N or Enter stops it, so a pause of any length is just a pause — which
+  # is the point: no threshold can tell thinking from finishing, and guessing
+  # was what cut people off. It still governs `mj mic`'s report and any caller
+  # that records without a stop key.
   trailing_silence_ms: 0
   # How loud a chunk must be to count as speech. 0 measures the room for half a
   # second and derives it, which is almost always better than a fixed number —
   # a threshold above your speaking level stops recording mid-word, and one
   # below your room tone never stops at all. Set it only if `mj mic` says to.
+  #
+  # Still used under push-to-talk, for one job: deciding whether you said
+  # anything at all, so pressing start and stop does not upload silence.
   silence_rms: 0
 
-  listen_max_seconds: 30.0
+  # The hard cap on one recording, and under push-to-talk the only automatic
+  # cut-off besides 30s of total silence. 90s rather than 120 because the
+  # NVIDIA adapter sends the whole recording as one gRPC message against a
+  # default 4MB limit, and 120s of audio is 3.84MB.
+  listen_max_seconds: 90.0
 
 # ---------------------------------------------------------------------------
 # sources — where the briefing gets its facts

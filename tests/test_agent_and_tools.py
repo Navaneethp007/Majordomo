@@ -6,6 +6,9 @@ circles. Those are the parts where being wrong is expensive.
 """
 from __future__ import annotations
 
+import itertools
+import json
+
 import os
 import shutil
 import subprocess
@@ -33,8 +36,20 @@ def project(tmp_path):
     return tmp_path
 
 
+_next_id = itertools.count(1)
+
+
 def call(name, **arguments):
-    return ToolCall(id="c1", name=name, arguments=arguments)
+    """One tool call, with an id of its own.
+
+    The id used to be the literal `"c1"` for every call, which was fine while
+    nothing read it — and is not fine now that compaction has to keep each
+    `role: "tool"` message paired with the assistant message that asked for it.
+    Two calls in one turn sharing an id made that pairing untestable, and a
+    compactor keyed on id uniqueness would have passed against these fixtures
+    and produced a 400 in real use.
+    """
+    return ToolCall(id=f"c{next(_next_id)}", name=name, arguments=arguments)
 
 
 def replies(*items):
@@ -43,7 +58,35 @@ def replies(*items):
 
 
 def tool_reply(*calls):
-    return Reply(text="", tool_calls=list(calls), raw={"role": "assistant"})
+    """An assistant turn that asks for tools, shaped the way a provider sends it.
+
+    `raw` used to be the stub `{"role": "assistant"}` — with **no `tool_calls`
+    key at all**. Every assistant message the agent appended in a test was
+    therefore not a message the API would have accepted, and nothing noticed
+    because nothing inspected `messages`.
+
+    That mattered the moment compaction arrived: `raw["tool_calls"]` is how you
+    find which tool replies belong to which assistant turn, so the stub made
+    the one invariant that produces a hard 400 impossible to assert. Built
+    properly here — `function.arguments` is a JSON *string*, as providers send
+    it, which is also where a `write_file`'s whole payload lives.
+    """
+    return Reply(
+        text="",
+        tool_calls=list(calls),
+        raw={
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": c.id,
+                    "type": "function",
+                    "function": {"name": c.name, "arguments": json.dumps(c.arguments)},
+                }
+                for c in calls
+            ],
+        },
+    )
 
 
 def final(text):
@@ -2142,3 +2185,435 @@ def test_decoding_terminates_and_leaves_ordinary_paths_alone():
     assert tools._fully_unquoted("") == ""
     # A string that never stops producing % would hit the cap rather than spin.
     assert isinstance(tools._fully_unquoted("%25" * 50), str)
+
+
+# ---------------------------------------------------------------------------
+# The agent compacts its own history
+#
+# Before this, `run` only ever appended: turn 20 still shipped turn 2's whole
+# 8,000-character `read_file` result, up to MAX_TURNS = 24 times. Chat had the
+# machinery and the agent had none of it.
+# ---------------------------------------------------------------------------
+
+
+def _pairs_are_intact(messages):
+    """Every tool reply answers a call that is still in the list, and vice versa.
+
+    The one invariant whose violation is a hard 400 rather than a worse answer,
+    so it is asserted structurally rather than by eyeballing a case.
+    """
+    offered, answered = [], []
+    for message in messages:
+        for tool_call in message.get("tool_calls") or []:
+            offered.append(tool_call["id"])
+        if message.get("role") == "tool":
+            answered.append(message["tool_call_id"])
+    return offered == answered
+
+
+def _history(groups=6, result_chars=4000):
+    """A seed plus `groups` assistant turns, each with one sizeable result."""
+    messages = [
+        {"role": "system", "content": agent.SYSTEM},
+        {"role": "user", "content": "Project directory: /p\n\nfix the parser"},
+    ]
+    for n in range(groups):
+        calls = [call("read_file", path=f"f{n}.py")]
+        messages.append(tool_reply(*calls).raw)
+        for c in calls:
+            messages.append(
+                {"role": "tool", "tool_call_id": c.id, "content": "x" * result_chars}
+            )
+    return messages
+
+
+def _cfg(threshold):
+    return config_module.build(
+        config_module._deep_merge(
+            config_module.DEFAULTS,
+            {"brain": {"agent_compact_threshold_tokens": threshold}},
+        )
+    )
+
+
+def test_the_estimator_counts_tool_arguments_not_just_content():
+    """A `write_file` ships its whole payload in `function.arguments`, a JSON
+    string. Counting only `content` reads the largest message as free."""
+    heavy = tool_reply(call("write_file", path="a.py", content="x" * 4000)).raw
+
+    assert agent.estimate_message_tokens([heavy]) > 900
+
+
+def test_the_estimator_survives_a_null_content():
+    """`content` is None on a tool-call-only turn; `len(None)` raises.
+
+    Asserted as "small and does not raise" rather than exactly zero. The
+    estimator walks the structure now and counts every string in it, `role`
+    included — which is honest, since those are sent and do cost tokens. The
+    `== 0` was incidental to what this test is about.
+    """
+    assert agent.estimate_message_tokens([{"role": "assistant", "content": None}]) < 10
+
+
+def test_the_estimator_ignores_a_shape_it_has_never_seen():
+    """These dicts come straight from a provider. A surprise must not take the
+    run down on the way to being measured."""
+    assert agent.estimate_message_tokens([{"role": "assistant"}, {}]) < 10
+
+
+def test_a_group_is_one_assistant_turn_and_its_results():
+    messages = _history(groups=2, result_chars=10)
+    shapes = [[m.get("role") for m in g] for g in agent._groups(messages)]
+
+    assert shapes == [["system"], ["user"], ["assistant", "tool"], ["assistant", "tool"]]
+
+
+def _seed_after_run(task, background="", threshold=6000, folds=3, notes="NOTES"):
+    """Run the agent past the threshold `folds` times. Returns the seed sent last.
+
+    Driven through `run` rather than `compact`, because `compact` no longer
+    touches the seed — asserting against it directly is how two of these tests
+    became tautologies that passed while checking nothing.
+    """
+    seeds = []
+    step = 0
+
+    def fake_tools(messages, *_a, **_k):
+        # Enough groups must accumulate *before* the threshold trips, or the
+        # first fold finds nothing to drop, returns None, and the latch stops it
+        # ever trying again — which is how the first version of this helper
+        # measured zero folds and looked like a product bug.
+        nonlocal step
+        seeds.append(messages[1]["content"])
+        if step >= folds * 8:
+            return final("done")
+        step += 1
+        return tool_reply(call("read_file", path=f"f{step}.py"))
+
+    def fake_result(_call, *_a, **_k):
+        return agent.Step("read_file", {}, "x" * 4000)
+
+    cfg = config_module.build(
+        config_module._deep_merge(
+            config_module.DEFAULTS,
+            {"brain": {"agent_compact_threshold_tokens": threshold}},
+        )
+    )
+    with mock.patch("majordomo.llm.complete_with_tools", fake_tools), \
+         mock.patch("majordomo.llm.complete", return_value=notes), \
+         mock.patch.object(agent, "_run_one", fake_result):
+        outcome = agent.run(
+            task, cfg, root=".", write=lambda *_: None, max_turns=200,
+            background=background,
+        )
+
+    return seeds[-1], outcome
+
+
+# --- compact, at its own level ---------------------------------------------
+
+
+def test_compaction_drops_the_old_groups_and_returns_notes():
+    messages = _history(groups=6)
+    before = len(messages)
+
+    with mock.patch("majordomo.llm.complete", return_value="read f0..f3; nothing changed"):
+        notes = agent.compact(messages, _cfg(1000))
+
+    assert notes == "read f0..f3; nothing changed"
+    assert len(messages) < before
+
+
+def test_compaction_does_not_touch_the_seed():
+    """It used to write the seed, and parsing it back is what destroyed the task.
+    `run` owns the one assembly expression now."""
+    messages = _history(groups=6)
+    seed_before = messages[1]["content"]
+
+    with mock.patch("majordomo.llm.complete", return_value="notes"):
+        agent.compact(messages, _cfg(1000))
+
+    assert messages[1]["content"] == seed_before
+
+
+def test_no_tool_reply_is_ever_orphaned():
+    """The invariant that is a 400 rather than a degraded answer."""
+    messages = _history(groups=8)
+    assert _pairs_are_intact(messages)
+
+    with mock.patch("majordomo.llm.complete", return_value="notes"):
+        agent.compact(messages, _cfg(1000))
+
+    assert _pairs_are_intact(messages)
+
+
+def test_a_turn_with_several_calls_is_dropped_whole():
+    """Each call needs its own reply, so a half-dropped turn is malformed."""
+    messages = [
+        {"role": "system", "content": "S"},
+        {"role": "user", "content": "task"},
+    ]
+    for n in range(5):
+        calls = [call("read_file", path=f"a{n}.py"), call("read_file", path=f"b{n}.py")]
+        messages.append(tool_reply(*calls).raw)
+        for c in calls:
+            messages.append({"role": "tool", "tool_call_id": c.id, "content": "y" * 3000})
+
+    with mock.patch("majordomo.llm.complete", return_value="notes"):
+        agent.compact(messages, _cfg(1000))
+
+    assert _pairs_are_intact(messages)
+
+
+def test_the_newest_group_always_survives():
+    """It is what the next decision is made from."""
+    messages = _history(groups=6)
+
+    with mock.patch("majordomo.llm.complete", return_value="notes"):
+        agent.compact(messages, _cfg(1))          # absurdly tight
+
+    assert any(m.get("role") == "tool" for m in messages)
+
+
+def test_few_but_huge_groups_can_still_compact():
+    """The regression `session.compact` already had once: the trigger is in
+    tokens, so a guard counting messages means a history of four big diffs
+    crosses the threshold, hits the guard, and can never compact again."""
+    messages = _history(groups=3, result_chars=20_000)
+
+    with mock.patch("majordomo.llm.complete", return_value="notes"):
+        assert agent.compact(messages, _cfg(1000)) == "notes"
+
+
+def test_a_failed_fold_leaves_the_history_alone():
+    """Dropping steps because a summary call failed would lose the work to save
+    the budget."""
+    messages = _history(groups=6)
+    before = list(messages)
+
+    with mock.patch("majordomo.llm.complete", side_effect=LLMError("503")):
+        assert agent.compact(messages, _cfg(1000)) is None
+
+    assert messages == before
+
+
+def test_an_empty_summary_is_not_accepted():
+    messages = _history(groups=6)
+    before = len(messages)
+
+    with mock.patch("majordomo.llm.complete", return_value="   "):
+        assert agent.compact(messages, _cfg(1000)) is None
+
+    assert len(messages) == before
+
+
+def test_previous_notes_are_handed_to_the_reducer_to_reproduce():
+    """Folding a summary back into the body re-compresses it every round — a
+    fact stated at the start survived one fold and was gone by the third."""
+    messages = _history(groups=6)
+    seen = {}
+
+    def capture(msgs, *_a, **_k):
+        seen["prompt"] = msgs[0]["content"]
+        return "second notes"
+
+    with mock.patch("majordomo.llm.complete", capture):
+        agent.compact(messages, _cfg(1000), "first notes")
+
+    assert "first notes" in seen["prompt"]
+    assert "Reproduce every fact" in seen["prompt"]
+
+
+# --- the seed, at run level ------------------------------------------------
+
+
+def test_the_notes_land_in_the_seed_after_the_task():
+    """The task is the instruction and the notes are progress against it."""
+    seed, outcome = _seed_after_run("fix the parser", notes="read a, edited b")
+
+    assert outcome.compactions >= 1
+    assert "fix the parser" in seed
+    assert agent.TASK_SUMMARY_MARKER in seed
+    assert seed.index("fix the parser") < seed.index(agent.TASK_SUMMARY_MARKER)
+    assert "read a, edited b" in seed
+
+
+def test_a_task_naming_the_marker_survives_every_fold():
+    """The one-line repro for the worst defect in the review.
+
+    `compact` recovered the previous notes by partitioning the seed on
+    `TASK_SUMMARY_MARKER` and keeping the head — which worked for the marker it
+    had appended and destroyed the seed whenever the literal appeared earlier.
+    `mj do "explain what [Earlier in this task, summarised] does"` kept
+    "explain what " as the whole task, and handed " does" to the reducer as
+    *previous notes*, which that prompt instructs the model to reproduce.
+    """
+    task = f"explain what {agent.TASK_SUMMARY_MARKER} does in agent.py"
+
+    seed, outcome = _seed_after_run(task)
+
+    assert outcome.compactions >= 1
+    assert task in seed
+
+
+def test_the_background_fence_stays_balanced_across_folds():
+    """The half `SYSTEM` actually promises. With the marker arriving in the
+    inherited conversation, the opening fence survived and the closing one did
+    not — so the notes landed *inside* the region the model is told is context
+    rather than instructions. An inverted boundary, not a lost one.
+    """
+    background = f"Me: what does {agent.TASK_SUMMARY_MARKER} mean?"
+
+    seed, _outcome = _seed_after_run("fix the parser", background=background)
+
+    assert seed.count(agent.BACKGROUND_OPEN) == 1
+    assert seed.count(agent.BACKGROUND_CLOSE) == 1
+    assert seed.index(agent.BACKGROUND_OPEN) < seed.index(agent.BACKGROUND_CLOSE)
+
+
+def test_repeated_folds_leave_exactly_one_marker():
+    """Otherwise the seed accumulates a marker per fold and the notes nest."""
+    seed, outcome = _seed_after_run("fix the parser", folds=4)
+
+    assert outcome.compactions >= 2
+    assert seed.count(agent.TASK_SUMMARY_MARKER) == 1
+
+
+def test_the_seed_stays_the_only_user_message_across_folds():
+    """Two consecutive `user` turns are rejected by several local chat
+    templates, which is why the seed is one message at all."""
+    roles = []
+
+    def fake_tools(messages, *_a, **_k):
+        roles.append([m["role"] for m in messages])
+        return final("done") if len(roles) > 12 else tool_reply(call("read_file", path="f.py"))
+
+    with mock.patch("majordomo.llm.complete_with_tools", fake_tools), \
+         mock.patch("majordomo.llm.complete", return_value="notes"), \
+         mock.patch.object(agent, "_run_one", lambda *_a, **_k: agent.Step("read_file", {}, "x" * 4000)):
+        agent.run("t", _cfg(1000), root=".", write=lambda *_: None)
+
+    assert all(r.count("user") == 1 for r in roles)
+
+
+def test_step_results_are_never_shrunk():
+    """`messages` shrinks, `Outcome.steps` does not — the `turns`/`log` split
+    mapped across. `last_result` salvages from `steps`, so shrinking it hands
+    back a placeholder as the agent's answer."""
+    with mock.patch(
+        "majordomo.llm.complete_with_tools",
+        replies(tool_reply(call("list_files", directory=".")), final("done")),
+    ):
+        outcome = agent.run("x", CFG, root=".", write=lambda *_: None)
+
+    assert outcome.steps[0].result
+    assert agent.TASK_SUMMARY_MARKER not in outcome.steps[0].result
+
+
+# --- the trigger, inside the loop ------------------------------------------
+
+
+def test_folding_does_not_consume_a_turn():
+    """`max_turns` stops a model going in circles. Housekeeping is not the
+    model's choice, so charging it would shorten every long task."""
+    forever = mock.Mock(return_value=tool_reply(call("list_files", directory=".")))
+
+    with mock.patch.object(agent, "compact", return_value="notes"), \
+         mock.patch.object(agent, "estimate_message_tokens", return_value=10**6), \
+         mock.patch("majordomo.llm.complete_with_tools", forever):
+        agent.run("x", CFG, root=".", write=lambda *_: None, max_turns=4)
+
+    assert forever.call_count == 4
+
+
+def test_a_failed_fold_is_tried_once_not_every_step():
+    """Retrying would spend a model call each remaining step to fail the same
+    way, which is the opposite of what compaction is for."""
+    attempts = []
+
+    def failing(_messages, _config, _notes=""):
+        attempts.append(1)
+        return None
+
+    forever = mock.Mock(return_value=tool_reply(call("list_files", directory=".")))
+
+    with mock.patch.object(agent, "compact", failing), \
+         mock.patch.object(agent, "estimate_message_tokens", return_value=10**6), \
+         mock.patch("majordomo.llm.complete_with_tools", forever):
+        outcome = agent.run("x", CFG, root=".", write=lambda *_: None, max_turns=5)
+
+    assert len(attempts) == 1
+    assert outcome.compaction_failed is True
+
+
+def test_a_small_history_is_left_alone(project):
+    """The common case must pay nothing — no extra model call, no rewriting."""
+    with mock.patch.object(agent, "compact") as compacting, \
+         mock.patch(
+             "majordomo.llm.complete_with_tools",
+             replies(tool_reply(call("list_files", directory=".")), final("done")),
+         ):
+        outcome = agent.run("x", CFG, root=project, write=lambda *_: None)
+
+    compacting.assert_not_called()
+    assert outcome.compactions == 0
+
+
+# --- Stage 11: the estimator must see everything that is sent --------------
+
+
+def test_the_estimator_counts_a_reasoning_trace():
+    """It counted `content` plus `tool_calls[].function.{name,arguments}` — an
+    allowlist of three — and read **zero** for a message carrying 80,000
+    characters of `reasoning`, which is where a reasoning model puts its trace
+    and which is echoed back on every later request.
+
+    The shipped free model ids are reasoning-capable, so the trigger could fire
+    late or never and the request would sail past the context window: the
+    provider 400 this whole feature exists to prevent.
+    """
+    heavy = [{"role": "assistant", "content": None, "reasoning": "r" * 80_000}]
+
+    assert agent.estimate_message_tokens(heavy) > 19_000
+
+
+def test_the_estimator_counts_block_form_content():
+    """`content` can be a list of blocks rather than a string."""
+    blocks = [{"role": "user", "content": [{"type": "text", "text": "x" * 4000}]}]
+
+    assert agent.estimate_message_tokens(blocks) > 900
+
+
+@pytest.mark.parametrize(
+    "messages",
+    [
+        [{"role": "a", "tool_calls": "not a list"}],
+        [{"tool_calls": [None]}],
+        [{"tool_calls": {"a": 1}}],
+        [{"tool_calls": [{"function": "a string"}]}],
+        [{"content": 42}],
+        [None],
+    ],
+)
+def test_the_estimator_survives_any_shape(messages):
+    """These dicts come straight from a provider. Walking the structure has
+    nothing to guard — the `or {}` guards it replaced did not cover a non-dict
+    `tool_calls` entry."""
+    assert agent.estimate_message_tokens(messages) >= 0
+
+
+def test_nothing_to_fold_is_not_reported_as_a_failure():
+    """`compact` returned the same answer for "the reducer failed" and "there
+    was nothing worth folding", and the report claimed the first on a run where
+    the second was true."""
+    messages = _history(groups=1, result_chars=9000)
+
+    with pytest.raises(agent.NothingToFold):
+        agent.compact(messages, _cfg(10))
+
+
+def test_a_reducer_failure_is_still_a_failure():
+    messages = _history(groups=6)
+
+    with mock.patch("majordomo.llm.complete", side_effect=LLMError("503")):
+        assert agent.compact(messages, _cfg(1000)) is None

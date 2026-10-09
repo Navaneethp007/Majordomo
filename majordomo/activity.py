@@ -110,13 +110,19 @@ def _parse_event(raw: object) -> ActivityEvent | None:
         return None
     if not isinstance(kind, str) or not isinstance(at, str):
         return None
+    repo = raw.get("repo")
+    title = raw.get("title")
     url = raw.get("url")
     return ActivityEvent(
         id=ident,
         kind=kind,
         at=at,
-        repo=raw.get("repo") if isinstance(raw.get("repo"), str) else "",
-        title=raw.get("title") if isinstance(raw.get("title"), str) else "",
+        # Bound once each. Written as `raw.get(k) if isinstance(raw.get(k), str)`
+        # these were two separate lookups, so the check proved nothing about the
+        # value actually used — a dict mutated between them would slip through,
+        # and no reader could tell the guard was decorative.
+        repo=repo if isinstance(repo, str) else "",
+        title=title if isinstance(title, str) else "",
         url=url if isinstance(url, str) else None,
     )
 
