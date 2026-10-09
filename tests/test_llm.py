@@ -1,6 +1,7 @@
 """Tests for the brain client. All HTTP mocked."""
 from __future__ import annotations
 
+import json
 import time
 from dataclasses import replace
 from unittest import mock
@@ -1128,6 +1129,147 @@ def test_a_permanent_failure_gets_the_providers_own_sentence():
 
 def test_an_empty_body_produces_one_clean_line():
     assert llm.describe_failure(_resp(500, ""), "m") == "HTTP 500"
+
+
+# ---------------------------------------------------------------------------
+# The headline is reachable, not just intended
+#
+# "The first line is self-contained" was true of the string and unavailable to
+# every consumer of it: they had `str(exc)`. `brief --explain` worked around
+# that by flattening the newline away; `agent.Outcome.stopped_because` did not
+# work around it at all, and 300 characters of provider JSON became an
+# assistant turn in a saved transcript.
+# ---------------------------------------------------------------------------
+
+
+def test_the_headline_is_exactly_what_the_full_message_starts_with():
+    """One source of truth. Two functions composing the same sentence is how
+    the headline and the message come to disagree about what failed — so
+    `describe_failure` is built on `failure_headline` rather than beside it."""
+    response = _resp(429, _rate_limit_body(reset_in=47, provider="Targon"))
+
+    full = llm.describe_failure(response, "m")
+    headline = llm.failure_headline(response, "m")
+
+    assert full.split("\n")[0] == headline
+
+
+def test_the_headline_leaves_the_provider_body_behind():
+    body = json.dumps({"error": {"message": "No endpoints found for x/y.", "code": 404}})
+
+    headline = llm.failure_headline(_resp(404, body), "x/y")
+
+    assert "No endpoints found for x/y." in headline
+    assert "{" not in headline            # none of the envelope came with it
+    assert "\n" not in headline
+
+
+def test_an_error_carries_its_headline_past_the_config_advice(monkeypatch):
+    """`_explain` appends several lines of advice, so this is the precise site
+    where the message stops being one line. The headline has to be carried
+    across rather than recovered from the result."""
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-x")
+    _responder(404, json.dumps({"error": {"message": "No endpoints for a/b."}}), monkeypatch)
+
+    with pytest.raises(llm.LLMError) as caught:
+        llm.complete(MSG, NO_FALLBACK, "a/b")
+
+    assert "No endpoints for a/b." in caught.value.headline
+    assert "\n" not in caught.value.headline
+    assert "\n" in str(caught.value)                      # the advice is still there
+    assert "mj config" in str(caught.value)
+
+
+def test_a_provider_cannot_make_the_headline_arbitrarily_long():
+    """The headline was unbounded, which quietly defeated the point of it.
+    `error.message` is whatever the provider put there, and a 503 carrying 800
+    characters of repeated prose produced a 1,753-character "one-line" summary
+    that then went into a transcript."""
+    import json as _json
+
+    body = _json.dumps({"error": {"message": "Upstream is on fire. " * 40}})
+
+    headline = llm.failure_headline(_resp(503, body), "m")
+
+    assert len(headline) < 250
+    assert "\n" not in headline
+    assert headline.endswith("...")       # cut, and visibly so
+    assert headline.isascii()             # not the ellipsis character
+
+
+def test_a_short_provider_message_is_left_exactly_as_it_came():
+    """The bound must not reword the common case."""
+    import json as _json
+
+    body = _json.dumps({"error": {"message": "No endpoints found for x/y."}})
+
+    assert llm.failure_headline(_resp(404, body), "x/y").endswith(
+        "No endpoints found for x/y."
+    )
+
+
+def test_both_models_failing_reports_both_headlines_and_neither_body(monkeypatch):
+    """The worst case for message length in the package: two full failures,
+    each with its own 300-character body and its own newlines, interpolated
+    inside parentheses — and then `_explain` appends to that."""
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-x")
+    _responder(503, json.dumps({"error": {"message": "Upstream is on fire. " * 40}}), monkeypatch)
+    monkeypatch.setattr(llm.time, "sleep", lambda _s: None)
+
+    with pytest.raises(llm.LLMError) as caught:
+        llm.complete(MSG, replace(BRAIN, fallback_model="second/one"), "first/one")
+
+    headline = caught.value.headline
+    assert "first/one" in headline and "second/one" in headline
+    assert "\n" not in headline
+    assert len(headline) < 600
+
+
+def test_a_headline_is_never_paired_with_a_later_attempts_failure(monkeypatch):
+    """A 2xx with no "choices" carries a body, so it states its own headline.
+    If that were a loop-local left standing, a timeout on the next attempt
+    would be reported under the earlier attempt's headline.
+    """
+    import httpx
+
+    attempts = []
+
+    def post(url, headers=None, **_kwargs):
+        attempts.append(1)
+        if len(attempts) == 1:
+            r = mock.MagicMock()
+            r.is_success = True
+            r.status_code = 200
+            r.text = '{"unexpected": "shape"}'
+            r.json.return_value = {"unexpected": "shape"}
+            r.headers = {}
+            return r
+        raise httpx.ConnectError("connection reset")
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-x")
+    monkeypatch.setattr(llm, "_post", post)
+    monkeypatch.setattr(llm.time, "sleep", lambda _s: None)
+
+    with pytest.raises(llm.LLMError) as caught:
+        llm.complete(MSG, NO_FALLBACK, "a/b")
+
+    assert "connection reset" in caught.value.headline
+    assert "choices" not in caught.value.headline
+
+
+def test_a_one_line_failure_is_its_own_headline():
+    """The default is not a loophole: a transport error and a quota sentence
+    are already one line, and for those the two really are the same string."""
+    error = llm.LLMError("the key in OPENROUTER_API_KEY is not set")
+
+    assert error.headline == "the key in OPENROUTER_API_KEY is not set"
+
+
+def test_headline_of_works_for_an_exception_that_has_no_headline():
+    """`MissingApiKey` and a bare transport error are one line and are their
+    own headline. Callers ask rather than knowing which types have the field."""
+    assert llm.headline_of(llm.MissingApiKey("no key")) == "no key"
+    assert llm.headline_of(ValueError("something else")) == "something else"
 
 
 def test_the_headline_is_ascii_and_one_line():

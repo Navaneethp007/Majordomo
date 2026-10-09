@@ -45,11 +45,53 @@ class LLMError(Exception):
     the message. Kept as an attribute rather than threaded through the dozen
     places that display an ``LLMError``: the advice ends up *in* the message, so
     every existing caller shows it without knowing it exists.
+
+    ``headline`` is the same idea for the opposite problem. The message is
+    deliberately long — a provider's raw body is sometimes the only diagnostic
+    there is — but some surfaces cannot take a long one: a fixed-width column,
+    and a conversation transcript that is replayed to the model and restored by
+    ``--resume``. Those need the one-line form, and
+    ``str(exc).split("\\n")[0]`` is parsing back what was formatted in, which is
+    the defect shape this project has fixed three times. So each site that
+    *composes* a message also states its headline.
+
+    It defaults to the message because most messages are already a single line
+    — a transport error, a quota sentence — and for those the two are genuinely
+    the same string. Passing it is only required where the message grew a body.
     """
 
-    def __init__(self, message: str, status: int | None = None) -> None:
+    def __init__(
+        self, message: str, status: int | None = None, headline: str = ""
+    ) -> None:
         super().__init__(message)
         self.status = status
+        self.headline = headline or message
+
+
+def headline_of(exc: Exception) -> str:
+    """The one-line form of a failure, whatever kind of failure it is.
+
+    ``LLMError`` carries a headline; ``MissingApiKey`` and a bare transport
+    error are already one line and are their own. Callers that print into a
+    fixed-width column or store a line in a transcript ask here rather than
+    knowing which exception types have the attribute.
+    """
+    headline = getattr(exc, "headline", "")
+    return headline if isinstance(headline, str) and headline else str(exc)
+
+
+class _Unexpected(ValueError):
+    """A 2xx whose body is not the shape the API promises.
+
+    A ``ValueError`` so the retry loop's existing ``except`` still catches it,
+    but carrying its own headline: the message has to hold 300 characters of
+    body to be diagnostic at all, and the loop must not pair that body's
+    headline with a *later* attempt's failure.
+    """
+
+    def __init__(self, message: str, headline: str) -> None:
+        super().__init__(message)
+        self.headline = headline
 
 
 class QuotaExhausted(LLMError):
@@ -490,6 +532,31 @@ def describe_failure(response: httpx.Response, model: str) -> str:
     prints it into a fixed-width column where a newline destroys the alignment;
     and ``safe_print`` may be writing to a cp437 console. So the first line is
     self-contained and anything further is detail below it.
+
+    ── THE SPLIT IS AVAILABLE, NOT JUST INTENDED ────────────────────────────
+    "The first line is self-contained" was true of the string and unreachable
+    by its consumers: they had ``str(exc)`` and nothing else, so every surface
+    treated the whole thing as one atom. ``brief --explain`` worked around that
+    by flattening the newline away, and ``agent.Outcome.stopped_because`` did
+    not work around it at all — 300 characters of provider JSON became an
+    assistant turn in the user's saved transcript. ``failure_headline`` is the
+    accessor that was missing; this function is now built on it, so there is
+    still one place that decides what the headline says.
+    """
+    headline = failure_headline(response, model)
+    body = response.text[:300].strip()
+    if not body:
+        return headline
+    # Kept, never replaced — see the HTML case above.
+    return f"{headline}\n  the provider said: {body}"
+
+
+def failure_headline(response: httpx.Response, model: str) -> str:
+    """The self-contained first line, on its own.
+
+    Split out of ``describe_failure`` rather than duplicated beside it: two
+    functions composing the same sentence is how the headline and the message
+    would come to disagree about what the failure was.
     """
     status = response.status_code
     headline = f"HTTP {status}"
@@ -515,13 +582,31 @@ def describe_failure(response: httpx.Response, model: str) -> str:
         # happened to pick.
         stated = _stated_message(response)
         if stated:
-            headline += f": {stated}"
+            headline += f": {_one_sentence(stated)}"
 
-    body = response.text[:300].strip()
-    if not body:
-        return headline
-    # Kept, never replaced — see the HTML case above.
-    return f"{headline}\n  the provider said: {body}"
+    return headline
+
+
+#: How much of a provider's own ``error.message`` the headline will carry.
+#:
+#: The headline was unbounded, which quietly defeated the point of having one:
+#: ``error.message`` is whatever the provider put there, and a 503 arriving with
+#: 800 characters of repeated prose produced a 1,753-character "one-line"
+#: summary. The promise is a legible line, so there has to be a number behind it.
+MAX_STATED_CHARS = 160
+
+
+def _one_sentence(stated: str) -> str:
+    """A provider's message, flattened and cut to one legible line.
+
+    ``...`` rather than ``…`` deliberately: this is the string the headline
+    contract requires to be plain ASCII, because it reaches a cp437 console
+    through ``safe_print``. The full text is still in the body below.
+    """
+    flat = " ".join(stated.split())
+    if len(flat) <= MAX_STATED_CHARS:
+        return flat
+    return flat[:MAX_STATED_CHARS].rstrip() + "..."
 
 
 def _stated_message(response: httpx.Response) -> str:
@@ -639,8 +724,15 @@ def _request(
         if not fallback or fallback == model:
             # Enriched here rather than where it was raised, so the advice is
             # composed exactly once however the request gave up.
+            #
+            # `_explain` appends several lines of configuration advice, so the
+            # headline has to be carried across rather than recomputed from the
+            # result — this is precisely the site where the message stops being
+            # one line.
             raise LLMError(
-                _explain(str(primary), brain, model, primary.status), primary.status
+                _explain(str(primary), brain, model, primary.status),
+                primary.status,
+                headline=primary.headline,
             ) from primary
         try:
             return _request_one(messages, brain, fallback, extra)
@@ -654,8 +746,19 @@ def _request(
                 f"{model} failed ({primary}); fallback {fallback} also failed "
                 f"({secondary})"
             )
+            # The worst case for message length in the package: two full
+            # failures, each with its own 300-character body and its own
+            # newlines, interpolated inside parentheses, and then `_explain`
+            # appends to that. The headline is the same sentence built from the
+            # two headlines, which is how a reader finds out that both models
+            # failed without being handed both bodies to do it.
             raise LLMError(
-                _explain(combined, brain, model, primary.status), primary.status
+                _explain(combined, brain, model, primary.status),
+                primary.status,
+                headline=(
+                    f"{model} failed ({primary.headline}); fallback {fallback} "
+                    f"also failed ({secondary.headline})"
+                ),
             ) from secondary
 
 
@@ -697,11 +800,16 @@ def _request_one(
     # The status of the last HTTP response, so the caller can tell a permanent
     # failure from a retried one. None means it never got that far.
     last_status: int | None = None
+    # The one-line form of `last_exc`, stated beside it wherever the message
+    # grows a provider body. Empty means the message is already one line and
+    # `LLMError` should use it as-is.
+    last_headline = ""
     for attempt in range(MAX_ATTEMPTS):
         try:
             response = _post(url, headers=headers, json=payload, timeout=brain.timeout)
             if not response.is_success:
                 last_exc = Exception(describe_failure(response, model))
+                last_headline = failure_headline(response, model)
                 last_status = response.status_code
 
                 # Permanent failures are not worth a second look. A 403 on
@@ -771,9 +879,13 @@ def _request_one(
                 # reported worst: `str(KeyError('choices'))` is `"'choices'"`,
                 # which says nothing at all. The body is the only thing that
                 # explains it, so the body goes in the message.
-                raise ValueError(
+                raise _Unexpected(
                     f"HTTP {response.status_code} but no 'choices' in the "
-                    f"response: {response.text[:300]}"
+                    f"response: {response.text[:300]}",
+                    headline=(
+                        f"HTTP {response.status_code} but the response had no "
+                        "'choices'"
+                    ),
                 )
 
             choice = body["choices"][0]
@@ -787,7 +899,12 @@ def _request_one(
             # say. Both are worth another go, then we give up so the caller can
             # fall back to the raw per-source list.
             last_exc = exc
+            # Read off the exception rather than left standing from a previous
+            # attempt: a 2xx with no "choices" on attempt two followed by a
+            # timeout on attempt three would otherwise report the timeout under
+            # the earlier attempt's headline.
+            last_headline = getattr(exc, "headline", "")
             if attempt < MAX_ATTEMPTS - 1:
                 time.sleep(min(2.0**attempt, MAX_BACKOFF_SECONDS))
 
-    raise LLMError(str(last_exc), last_status)
+    raise LLMError(str(last_exc), last_status, headline=last_headline)

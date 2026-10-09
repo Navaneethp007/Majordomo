@@ -51,6 +51,7 @@ from majordomo.session import (  # noqa: F401
     estimate_tokens,
     find_session,
     latest_transcript,
+    load_directory,
     load_turns,
     match_count,
     needs_compaction,
@@ -74,7 +75,7 @@ HELP = """\
   /read PATH  hand it a file — text, PDF or Word — to talk about
   /remember [FACT] keep a fact now, or propose some from this conversation
   /build NAME scaffold a repo from this conversation and open Claude Code
-  /agent TASK put the agent to work here — it asks before writing or running
+  /agent TASK put the agent to work — it asks where, then before each change
   /voice      dictate your next message — Ctrl+N does this any time
   /help       this
   /exit       leave (also Ctrl+D)"""
@@ -680,6 +681,65 @@ def agent_briefing(session: Session, budget: int = AGENT_BRIEFING_CHARS, skip: s
     return text.strip()
 
 
+#: How many times a mistyped project directory is worth re-asking for.
+#:
+#: A typo should not cost you the task you just typed, and a loop with no bound
+#: is a loop. Headless never reaches the second attempt — ``Terminal.ask``
+#: returns "" there, which accepts the default on the first pass.
+MAX_DIRECTORY_ATTEMPTS = 3
+
+
+def project_directory(
+    session: Session, terminal: Terminal = HEADLESS
+) -> str | None:
+    """Where the agent should work. Asked once per conversation, then remembered.
+
+    Returns the directory, or ``None`` if it could not be settled — in which
+    case the caller must not run the agent.
+
+    Idempotent on purpose. ``run_agent`` is the single funnel and calls this, so
+    `/agent` is covered; the two *offers* call it earlier, before their y/N,
+    because both print the directory and a line printed before the question is
+    answered would otherwise be a guess. Once ``session.directory`` is set the
+    second call is a read.
+
+    Validated the way ``cli.cmd_do`` validates ``-C``, including the policy
+    stated in its comment: a single ``is_dir`` covers both "nothing there" and
+    "that is a file", and the project root is the one path that is never created
+    on your behalf — ``write_file`` makes parent directories, so a typo here
+    would otherwise populate a whole bogus tree instead of failing.
+
+    ``expanduser`` is the one difference, and it is needed here where it is not
+    needed there: ``cmd_do`` receives a path a shell has already expanded, and
+    a prompt inside the REPL does not, so ``~/soundscape`` typed here is
+    literally a directory called ``~``.
+    """
+    if session.directory:
+        return session.directory
+
+    here = str(Path.cwd())
+    for _attempt in range(MAX_DIRECTORY_ATTEMPTS):
+        try:
+            answer = terminal.ask(f"  Where should the agent work? [{here}] ").strip()
+        except KeyboardInterrupt:
+            terminal.write("")
+            return None
+        # Nothing typed accepts the default, which is also what headless does —
+        # so a caller that passes no terminal behaves exactly as it did before
+        # there was a question to answer.
+        target = Path(answer).expanduser() if answer else Path(here)
+        if target.is_dir():
+            session.directory = str(target.resolve())
+            # Saved with the conversation, so `--resume` comes back to the same
+            # project rather than to wherever `mj` happened to start.
+            save(session)
+            return session.directory
+        terminal.write(f"  no directory at {target}")
+
+    terminal.write("[the agent needs a directory to work in - not run]\n")
+    return None
+
+
 def run_agent(
     session: Session,
     config: Config,
@@ -701,10 +761,20 @@ def run_agent(
     from majordomo import agent, render as render_mod
     from majordomo.llm import MissingApiKey
 
+    # Asked here because this is the single funnel — `/agent`, the hand-off
+    # offer and the plan offer all arrive through it, so one question covers
+    # three entry points and they cannot disagree about the answer. The offers
+    # call this first so the directory they *print* is the one that will be
+    # used; by the time it is reached again here it is a read.
+    root = project_directory(session, terminal)
+    if root is None:
+        return
+
     try:
         outcome = agent.run(
             task,
             config,
+            root=root,
             confirm=terminal.confirm,
             write=terminal.write,
             # The whole point of the change: `/agent` used to hand over the task
@@ -769,6 +839,14 @@ def run_agent(
     # as two separate problems.
     if outcome.stopped_because and outcome.stopped_because not in report:
         terminal.write(f"[stopped: {outcome.stopped_because}]")
+    # On screen only, and after the headline rather than instead of it. A
+    # provider's raw body is sometimes the only diagnostic there is — a
+    # reverse-proxy 429 answers with HTML — so it is worth showing once. What it
+    # is not worth is a permanent place in the transcript, where it would be
+    # replayed to the model, restored by `--resume`, and handed to `/build` and
+    # the memory proposer. Nothing stores this line.
+    if outcome.stopped_detail:
+        terminal.write(f"  {outcome.stopped_detail}")
 
 
 def _restate_last_answer(session: Session, content: str) -> None:
@@ -834,6 +912,20 @@ def _offer_agent(session, config, reply, asked_for, terminal: Terminal = HEADLES
     # different things are speaking.
     terminal.write(f"\nmj  › {render_mod.render(body)}\n")
     _restate_last_answer(session, body)
+
+    # After the reply is on screen and stored, before the y/N. This path printed
+    # no directory at all, which is the worse of the two: `_offer_plan` at least
+    # guessed out loud, while "Run it? [y/N]" on a reply you never asked to be
+    # actionable looked like it had nowhere in particular to go.
+    #
+    # Deliberately not part of `body`. That string is the stored turn, and where
+    # this process happens to be running is a fact about the process, not
+    # something said in the conversation — the same line `run_agent` draws for
+    # the compaction notice.
+    root = project_directory(session, terminal)
+    if root is None:
+        return True
+    terminal.write(f"  (the agent will work in {root})")
 
     try:
         go = terminal.yes("  Run it? [y/N] ")
@@ -1112,11 +1204,21 @@ def _handle_command(line: str, session: Session, config: Config, terminal: Termi
             terminal.write("usage: /build <name>")
             return False
         try:
-            scaffold.from_chat(
+            built = scaffold.from_chat(
                 argument, session.transcript(), config, write=terminal.write
             )
         except scaffold.ScaffoldError as exc:
             terminal.write(f"[{exc}]")
+            return False
+        # `from_chat` has always returned the path and this has always dropped
+        # it, so scaffolding a project and then handing the agent a task in it
+        # asked where to work about a directory we had just created. Nothing
+        # else in the package knew it either — `scaffold.root` is the *parent*
+        # of new projects, and `launch` uses the path as a cwd and forgets it.
+        if built is not None:
+            session.directory = str(built)
+            save(session)
+            terminal.write(f"[the agent will work in {built}]")
         return False
 
     terminal.write(f"unknown command {command}. /help for the list.")
@@ -1246,15 +1348,18 @@ def _offer_plan(session, config, plan: str, terminal: Terminal = HEADLESS) -> No
     reply, because a ``NEEDS_AGENT:`` hand-off *is* the whole reply. A plan is a
     complete answer that happens to be runnable, and it has already been shown.
 
-    The working directory is named, and that is not decoration. ``run_agent``
-    passes no ``root``, so the agent works in the cwd of the ``mj`` process —
-    arbitrary when launched from the tray or a shortcut. Typing a task, you
-    plausibly know where you are; being offered one keystroke to approve
-    "refactor src/parser.py" against who-knows-where is a different thing.
+    The working directory is named, and that is not decoration: being offered
+    one keystroke to approve "refactor src/parser.py" against who-knows-where
+    is not the same as typing a task where you already are. It used to print
+    ``Path('.').resolve()`` — its own second guess at the directory, beside
+    ``agent.run``'s — and now asks for the one that will actually be used,
+    before the question rather than after it.
     """
-    from pathlib import Path
+    root = project_directory(session, terminal)
+    if root is None:
+        return
 
-    terminal.write(f"  (the agent would work in {Path('.').resolve()})")
+    terminal.write(f"  (the agent will work in {root})")
     try:
         go = terminal.yes("  Run this plan? [y/N] ")
     except KeyboardInterrupt:

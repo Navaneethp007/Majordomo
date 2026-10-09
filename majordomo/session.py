@@ -121,6 +121,20 @@ class Session:
     #: so reporting it never rebuilds the prefix — rebuilding is what breaks the
     #: byte-identical guarantee this whole module is arranged around.
     context_summary: str = ""
+    #: Where the agent works for this conversation. Empty means "not asked yet".
+    #:
+    #: Here for the same reason ``context_summary`` is: a fact about the
+    #: conversation that is not a turn, and that nothing should have to
+    #: reconstruct. ``run_agent`` passed no ``root``, so the agent worked in the
+    #: cwd of the ``mj`` process — arbitrary when launched from the tray, and
+    #: ``_offer_plan``'s docstring has carried that as an open complaint:
+    #: being offered one keystroke to approve "refactor src/parser.py" against
+    #: who-knows-where is not the same as typing a task where you already are.
+    #:
+    #: Unlike its neighbours here, this one *is* persisted — see ``save``. The
+    #: others describe the process; this describes the work, and the whole point
+    #: is that resuming a conversation returns you to its project.
+    directory: str = ""
 
     def messages(self) -> list[dict]:
         """The full request body: frozen prefix, then every turn in order."""
@@ -371,6 +385,23 @@ def send(session: Session, text: str, config: Config, kind: str = "") -> str:
 # ---------------------------------------------------------------------------
 
 
+#: The key a header line carries. One line, at the top, holding facts about the
+#: conversation rather than something said in it.
+#:
+#: The format was one JSON object per ``Turn`` and nothing else. This is an
+#: addition rather than a format change in any way a reader has to care about,
+#: because ``load_turns`` already skips every line it does not recognise — it
+#: requires ``role`` to be user or assistant — so a transcript written by this
+#: version still loads in one written before it. That silent-skip is the same
+#: property the ``Turn.kind`` upgrade was careful to preserve.
+#:
+#: Deliberately **not** a ``Turn``. Smuggling the directory in as one would put
+#: it in ``messages()`` and in ``transcript()``, which feed the model, `/build`'s
+#: brief and the memory proposer — so the agent's working directory would become
+#: something the model reads as conversation.
+HEADER_KEY = "session"
+
+
 def save(session: Session) -> None:
     """Write the transcript. Never raises — a chat is worth more than a log."""
     if session.path is None:
@@ -378,10 +409,42 @@ def save(session: Session) -> None:
     try:
         session.path.parent.mkdir(parents=True, exist_ok=True)
         with open(session.path, "w", encoding="utf-8") as fh:
+            if session.directory:
+                header = {HEADER_KEY: {"directory": session.directory}}
+                fh.write(json.dumps(header, ensure_ascii=False) + "\n")
             for turn in session.log:
                 fh.write(json.dumps(turn.to_json(), ensure_ascii=False) + "\n")
     except OSError:
         pass
+
+
+def load_directory(path: Path | str) -> str:
+    """The project directory a saved conversation was working in, if it said.
+
+    Separate from ``load_turns`` rather than returned alongside it: that
+    function has one job and a dozen callers, and every one of them wants a
+    list of turns. Never raises, and returns ``""`` for every transcript
+    written before the header existed.
+    """
+    target = Path(path)
+    if not target.is_file():
+        return ""
+    try:
+        with open(target, encoding="utf-8") as fh:
+            first = fh.readline()
+    except OSError:
+        return ""
+    try:
+        decoded = json.loads(first.strip().lstrip("﻿"))
+    except ValueError:
+        return ""
+    if not isinstance(decoded, dict):
+        return ""
+    header = decoded.get(HEADER_KEY)
+    if not isinstance(header, dict):
+        return ""
+    directory = header.get("directory")
+    return directory if isinstance(directory, str) else ""
 
 
 def load_turns(path: Path | str) -> list[Turn]:
@@ -541,6 +604,10 @@ def new_session(
         log=list(turns),
         path=path,
         context_summary=ctx.summary(),
+        # Resuming returns to the project, not to wherever `mj` was launched
+        # from. Empty for a new conversation and for any transcript written
+        # before the header existed, which is the "not asked yet" state.
+        directory=load_directory(path),
     )
 
     # A resumed conversation arrives at full length, because the file is the
@@ -566,6 +633,11 @@ def clear(session: Session) -> None:
     session.compactions = 0
     session.compaction_failed = False
     session.path = _new_transcript_path()
+    # `directory` is deliberately **kept**, where ``switch_to`` replaces it.
+    # `/help` describes this as "a fresh conversation, keeping the same loaded
+    # context", and which project you are working in is loaded context. Clearing
+    # is about the turns; switching is about which conversation you are in, and
+    # that is a different question with a different answer.
 
 
 def pick_conversation(write, stream=None) -> Path | None:
@@ -630,6 +702,12 @@ def switch_to(session: Session, transcript: Path) -> int:
     session.compactions = 0
     session.compaction_failed = False
     session.path = transcript
+    # Read from the conversation being switched *to*, and assigned
+    # unconditionally so an older transcript's empty value clears the one being
+    # left. Leaving it would point the agent at the previous conversation's
+    # project while you read a different one — which is worse than not knowing,
+    # because the directory is then stated confidently and wrong.
+    session.directory = load_directory(transcript)
     return len(turns)
 
 

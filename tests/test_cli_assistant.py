@@ -714,6 +714,25 @@ def test_ask_keeps_the_prose_that_came_with_a_leaked_block(capsys):
     assert "tool_call" not in out
 
 
+def test_do_sends_the_providers_own_words_to_stderr(capsys, tmp_path):
+    """The chat path shows the detail on screen and stores nothing; here it goes
+    to stderr, because this is the scripted path and a script redirecting
+    stderr to a log is exactly the reader who wants the provider's body."""
+    from majordomo import agent
+
+    outcome = agent.Outcome(
+        stopped_because="the model call failed: HTTP 503: upstream is busy",
+        stopped_detail='  the provider said: {"error":{"code":503}}',
+    )
+    with mock.patch("majordomo.agent.run", return_value=outcome):
+        run("do", "anything", "-C", str(tmp_path))
+
+    captured = capsys.readouterr()
+    assert "upstream is busy" in captured.err
+    assert '{"error":{"code":503}}' in captured.err
+    assert '{"error"' not in captured.out        # never on the answer surface
+
+
 def test_do_prints_what_the_agent_found_when_it_stops_early(capsys, tmp_path):
     """Printing only `answer` discarded work the tool had already done — a
     command was run, its output captured, and then a failure reported instead."""

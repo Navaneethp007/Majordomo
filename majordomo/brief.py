@@ -35,12 +35,16 @@ class BriefResult:
         """
         lines = ["Routing:"]
         for report in self.reports:
-            # Collapsed to one line. `llm.describe_failure` returns a headline
-            # plus the provider's raw body on a second line, and its own
-            # docstring names this column as the hazard — then a newline reached
-            # it anyway and wrapped to column 0, orphaning the rest of the
-            # sentence. The detail is still in the error itself; this is the
-            # fixed-width summary.
+            # `llm.describe_failure` returns a headline plus the provider's raw
+            # body on a second line, and its own docstring names this column as
+            # the hazard — then a newline reached it anyway and wrapped to
+            # column 0, orphaning the rest of the sentence. The composing site
+            # in `coordinator` now asks for `llm.headline_of`, so what arrives
+            # here is one line by construction.
+            #
+            # The flatten stays regardless. A fixed-width column cannot be
+            # correct only as long as every one of its upstreams remembers; this
+            # is the column's own guarantee, and it costs a `split`.
             reason = " ".join(report.route_reason.split())
             lines.append(f"  {report.source:<10} {report.path:<10} {reason}")
         if self.briefing.note:

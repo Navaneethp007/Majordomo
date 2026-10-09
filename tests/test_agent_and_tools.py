@@ -360,6 +360,44 @@ def test_a_model_failure_keeps_what_was_done(project):
     assert "503" in outcome.stopped_because
 
 
+def test_the_stop_reason_is_one_line_and_the_body_goes_beside_it(project):
+    """`stopped_because` held two quite different things and every consumer
+    formatted both identically: an authored sentence, and an unbounded
+    interpolation of a provider failure. One of those consumers writes an
+    assistant turn into the saved transcript.
+
+    The headline is read off a field the raising site set — not
+    `str(exc).split("\\n")[0]`, which is a second encoding of where the split
+    is and silently returns the whole thing the first time a message is
+    composed some new way.
+    """
+    failure = LLMError(
+        'HTTP 429: rate limited on a/b\n  the provider said: {"error":{"x":"'
+        + "y" * 300,
+        429,
+        headline="HTTP 429: rate limited on a/b",
+    )
+
+    with mock.patch("majordomo.llm.complete_with_tools", replies(failure)):
+        outcome = agent.run("read it", CFG, root=project, write=lambda *_: None)
+
+    assert outcome.stopped_because == "the model call failed: HTTP 429: rate limited on a/b"
+    assert "\n" not in outcome.stopped_because
+    assert "yyyyy" in outcome.stopped_detail        # kept, just not in the headline
+
+
+def test_a_failure_that_is_already_one_line_gets_no_detail(project):
+    """Otherwise the detail is a second copy of the reason, and every surface
+    that prints both says the same thing twice."""
+    with mock.patch(
+        "majordomo.llm.complete_with_tools", replies(LLMError("connection reset"))
+    ):
+        outcome = agent.run("read it", CFG, root=project, write=lambda *_: None)
+
+    assert "connection reset" in outcome.stopped_because
+    assert outcome.stopped_detail == ""
+
+
 def test_an_unknown_tool_is_reported_to_the_model(project):
     with mock.patch(
         "majordomo.llm.complete_with_tools",
@@ -752,6 +790,235 @@ def test_within_accepts_inside_and_refuses_outside(project):
     assert tools.within(project, project / "sub" / "deep.py")
     assert not tools.within(project, project.parent / "PRIVATE.txt")
     assert not tools.within(project, project.parent)
+
+
+# ---------------------------------------------------------------------------
+# One bad entry out of a million is not a failed walk
+# ---------------------------------------------------------------------------
+#
+# `os.walk` calls `scandir` per directory and hands an OSError from it to
+# `onerror`. Patching `scandir` therefore exercises the real walk and the real
+# callback, where patching `os.walk` would only test a stand-in. It is also the
+# one technique that runs on CI: a junction or a permission-denied directory
+# needs elevation on Windows and does not exist on Linux, which is how this
+# whole class of defect went unnoticed.
+
+
+@pytest.fixture
+def scandir_failing_on(monkeypatch):
+    """Make `scandir` fail for one directory, by name, with a given error.
+
+    The error *class* is load-bearing here, which is why it is a parameter —
+    see the two tests below. `os.walk` is the only consumer that needs
+    patching: pathlib binds `scandir` onto its accessor at class-definition
+    time, so patching `os.scandir` never reached `rglob` at all.
+    """
+
+    def arrange(name, error):
+        real = os.scandir
+
+        def failing(path, *args, **kwargs):
+            if Path(path).name == name:
+                raise error
+            return real(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "scandir", failing)
+
+    return arrange
+
+
+def test_a_vanishing_directory_does_not_kill_the_whole_listing(
+    project, scandir_failing_on
+):
+    """The live bug, and it was `sorted`, not `rglob`.
+
+    `sorted(target.rglob(...))` materialises the generator, so one unreadable
+    entry anywhere below the root raised out of the *entire* listing:
+    `ERROR: list_files failed: [WinError 3] The system cannot find the path
+    specified: …\\npm-cache\\…`. That string is `agent.py`'s defensive
+    catch-all, not an answer, and a home directory has a stale cache entry in
+    it somewhere.
+
+    Measured: with this error, `sorted(rglob("*"))` raises and `_walk` returns
+    the rest of the tree plus a count. A `try` around the loop *body* could not
+    have fixed it, because the raise comes from the iterator.
+    """
+    scandir_failing_on("sub", FileNotFoundError(2, "The system cannot find the path"))
+
+    out = tools.list_files(project, directory=".")
+
+    assert "app.py" in out                      # the rest of the tree survives
+    assert "1 entry could not be read" in out   # and the gap is admitted
+
+
+def test_a_refused_directory_is_no_longer_passed_over_in_silence(
+    project, scandir_failing_on
+):
+    """The other half, and it is the opposite failure.
+
+    `rglob` *swallows* `PermissionError` — pathlib catches it internally — so
+    this case never crashed. It did something quieter and arguably worse:
+    returned a listing that was missing a subtree, with nothing anywhere saying
+    so. The model then reasons about a project it has been shown an incomplete
+    picture of.
+
+    `os.walk`'s default `onerror` reproduces exactly that behaviour, which is
+    why a counting callback is passed rather than left at the default.
+    """
+    scandir_failing_on("sub", PermissionError(13, "Access is denied"))
+
+    out = tools.list_files(project, directory=".")
+
+    assert "deep.py" not in out              # it genuinely cannot be read
+    assert "1 entry could not be read" in out    # but that is now stated
+
+
+def test_grep_also_survives_an_unreadable_directory(project, scandir_failing_on):
+    """The sibling. `list_files` and `grep` had already drifted once — only one
+    of them guarded `is_dir` — so a walk fix applied to one is the next defect.
+    """
+    scandir_failing_on("sub", FileNotFoundError(2, "The system cannot find the path"))
+
+    out = tools.grep(project, pattern="VALUE")
+
+    assert "app.py:2:" in out
+    assert "1 entry could not be read" in out
+
+
+@pytest.fixture
+def watched_scandir(monkeypatch):
+    """Record every directory the walk actually opens."""
+    visited: list[str] = []
+    real = os.scandir
+
+    def watching(path, *args, **kwargs):
+        visited.append(str(path))
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "scandir", watching)
+    return visited
+
+
+def test_the_noise_directories_are_never_descended_into(project, watched_scandir):
+    """`_NOISE` said "never worth walking" and nothing acted on it: the filter
+    ran on paths `rglob` had *already* yielded, so the walk crossed
+    `node_modules` in full and only then discarded it. That is how a listing
+    reached an npm cache at all.
+
+    Asserted on the directories opened, not on the output — the old code
+    produced the same output while doing all the work.
+    """
+    noise = project / "node_modules" / "left-pad"
+    noise.mkdir(parents=True)
+    (noise / "index.js").write_text("module.exports = 1\n", encoding="utf-8")
+
+    out = tools.list_files(project, directory=".")
+
+    assert "index.js" not in out
+    assert not any("left-pad" in opened for opened in watched_scandir)
+    assert any("sub" in opened for opened in watched_scandir)   # the real one still is
+
+
+def test_grep_prunes_the_same_directories(project, watched_scandir):
+    noise = project / "node_modules" / "left-pad"
+    noise.mkdir(parents=True)
+    (noise / "index.js").write_text("VALUE = 1\n", encoding="utf-8")
+
+    out = tools.grep(project, pattern="VALUE")
+
+    assert "app.py:2:" in out
+    assert "index.js" not in out
+    assert not any("left-pad" in opened for opened in watched_scandir)
+
+
+def test_a_walk_stops_at_the_ceiling_and_says_so(project, monkeypatch):
+    """Surviving a bad entry is not enough on its own. A home directory holds
+    1.1 million files and took 124 seconds to cross even pruned — a dead agent
+    turn rather than an answer. This is a limit on the *walk*; `_truncate` is a
+    limit on the *output*, and either can bite without the other.
+    """
+    monkeypatch.setattr(tools, "MAX_WALK_FILES", 3)
+    for n in range(10):
+        (project / f"f{n}.txt").write_text("x", encoding="utf-8")
+
+    out = tools.list_files(project, directory=".")
+
+    assert "stopped after looking at" in out
+
+
+def test_the_notice_survives_a_truncated_listing(project, monkeypatch):
+    """Appended after `_truncate`, so the part of the answer that explains the
+    answer cannot be the part that gets cut."""
+    monkeypatch.setattr(tools, "MAX_RESULT_CHARS", 80)
+    monkeypatch.setattr(tools, "MAX_WALK_FILES", 3)
+    for n in range(20):
+        (project / f"a_rather_long_file_name_{n}.txt").write_text("x", encoding="utf-8")
+
+    out = tools.list_files(project, directory=".")
+
+    assert "stopped after looking at" in out
+
+
+def test_grep_refuses_a_file_as_the_directory(project):
+    """The asymmetry itself: `list_files` has had this guard all along. Without
+    it, grep walked nothing and reported "(no matches)", which reads as "your
+    pattern is wrong" rather than "that is not a directory".
+    """
+    assert "ERROR: no directory" in tools.grep(
+        project, pattern="VALUE", directory="app.py"
+    )
+
+
+def test_a_symlink_is_listed_under_the_name_that_was_asked_for(project):
+    """`relative_to` ran on the unresolved path while `within` resolved, so the
+    two disagreed. Resolving both — the obvious repair — reports a link under
+    its *target's* name, which is not the name the model can then read.
+    """
+    link = project / "alias.py"
+    try:
+        link.symlink_to(project / "app.py")
+    except (OSError, NotImplementedError):
+        pytest.skip("creating a symlink needs privilege on this platform")
+
+    out = tools.list_files(project, directory=".", pattern="alias.py")
+
+    assert "alias.py" in out
+    assert "app.py" not in out
+
+
+def test_a_symlink_out_of_the_project_is_still_refused(with_neighbour):
+    """The route `os.walk` does *not* close. Directory links it declines to
+    follow; a file link is just an entry, so `within` is what catches this and
+    it has to run on every path a walk yields.
+    """
+    link = with_neighbour / "innocuous.txt"
+    try:
+        link.symlink_to(with_neighbour.parent / "PRIVATE.txt")
+    except (OSError, NotImplementedError):
+        pytest.skip("creating a symlink needs privilege on this platform")
+
+    assert "innocuous" not in tools.list_files(with_neighbour, directory=".")
+    assert "abc123" not in tools.grep(with_neighbour, pattern="SECRET_TOKEN")
+
+
+def test_a_home_directory_root_is_the_configuration_this_runs_in(tmp_path):
+    """Every other confinement test parametrises the root as a project fixture.
+    The default root is the cwd of the `mj` process, which is a home directory
+    often enough that `is_sensitive` exists for it — so the combination of a
+    huge tree, a credential in it, and an ungated tool needs its own case.
+    """
+    (tmp_path / ".env").write_text("OPENROUTER_API_KEY=sk-real\n", encoding="utf-8")
+    (tmp_path / ".ssh").mkdir()
+    (tmp_path / ".ssh" / "id_rsa").write_text("PRIVATE KEY\n", encoding="utf-8")
+    (tmp_path / "soundscape").mkdir()
+    (tmp_path / "soundscape" / "engine.py").write_text("RATE = 48000\n", encoding="utf-8")
+
+    listed = tools.list_files(tmp_path, directory=".")
+    searched = tools.grep(tmp_path, pattern=".")
+
+    assert "soundscape/engine.py" in listed
+    assert ".env" not in listed and "id_rsa" not in listed
+    assert "sk-real" not in searched and "PRIVATE KEY" not in searched
 
 
 # ---------------------------------------------------------------------------

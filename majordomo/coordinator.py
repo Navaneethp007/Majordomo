@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from majordomo import prompts, router
 from majordomo.config import Config
-from majordomo.llm import LLMError, MissingApiKey, complete
+from majordomo.llm import LLMError, MissingApiKey, complete, headline_of
 from majordomo.models import Briefing, NeedsYouItem, SourceReport
 
 #: Characters per chunk when reducing an oversized source. Comfortably inside a
@@ -160,7 +160,7 @@ def route_report(report: SourceReport, config: Config) -> SourceReport:
             items=report.items,
             context_items=report.context_items,
             path="error",
-            route_reason=f"model failed ({exc}); fell back to raw text"
+            route_reason=f"model failed ({headline_of(exc)}); fell back to raw text"
             + (" and truncated it" if truncated else ""),
         )
 
@@ -226,7 +226,7 @@ def fuse(reports: list[SourceReport], config: Config) -> Briefing:
             briefing_text=_raw_briefing(reports),
             needs_you=needs_you,
             context=context,
-            note=f"fuser failed ({exc}); fell back to the raw per-source list",
+            note=f"fuser failed ({headline_of(exc)}); fell back to the raw per-source list",
         )
 
     if not text:

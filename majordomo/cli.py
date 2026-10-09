@@ -734,7 +734,20 @@ def cmd_do(args) -> None:
     # how a script notices — but only when the report has not already said
     # it. With nothing to salvage the report *is* the stop message, and
     # printing it twice reads as two separate problems.
-    if outcome.stopped_because and outcome.stopped_because not in report:
+    # The detail goes to stderr here where chat shows it on screen only: this
+    # is the scripted path, and a script redirecting stderr to a log is exactly
+    # the reader who wants the provider's own words.
+    #
+    # It brings its headline with it even when the report already carried one.
+    # The two streams are read separately — that is the whole reason for the
+    # split — so a body on stderr with nothing naming the failure is the same
+    # orphaning `brief --explain` once produced from the same string. The
+    # "said once" rule is about repeating a line that adds nothing; this one
+    # adds the provider's own words.
+    if outcome.stopped_detail:
+        print(f"\nstopped: {outcome.stopped_because}", file=sys.stderr)
+        print(f"  {outcome.stopped_detail}", file=sys.stderr)
+    elif outcome.stopped_because and outcome.stopped_because not in report:
         print(f"\nstopped: {outcome.stopped_because}", file=sys.stderr)
 
     declined = [s for s in outcome.steps if not s.approved]

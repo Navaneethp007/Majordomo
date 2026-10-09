@@ -55,6 +55,7 @@ and act on, which is almost always what you want.
 """
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 from dataclasses import dataclass
@@ -1121,9 +1122,151 @@ def _truncate(text: str) -> str:
 _NOISE = frozenset({".git", "__pycache__", ".pytest_cache", "node_modules",
                     ".venv", "venv", ".mypy_cache", "dist", "build"})
 
+#: How many files one walk looks at before it stops and says so.
+#:
+#: Surviving a bad entry is not enough on its own to make the walk usable. A
+#: home directory holds 1,133,642 files and takes 124 seconds to cross even with
+#: ``_NOISE`` pruned — a dead agent turn rather than an answer. 20,000 is
+#: generous for a project (this repository is 77) and crosses in 1.4 seconds.
+#:
+#: This is a limit on the *walk*; ``MAX_RESULT_CHARS`` is a limit on the
+#: *output*. Either can bite without the other, which is why there are two.
+MAX_WALK_FILES = 20_000
 
-def _worth_reading(path: Path) -> bool:
-    return not any(part in _NOISE for part in path.parts)
+#: Appended when the ceiling was reached. Named for the same reason as
+#: ``TRUNCATION_NOTICE``: a caller asks whether a walk was cut short rather than
+#: inferring it from the number of results.
+WALK_CEILING_NOTICE = (
+    f"… stopped after looking at {MAX_WALK_FILES:,} files. "
+    "Narrow it to a subdirectory, or use a tighter pattern."
+)
+
+
+@dataclass(frozen=True)
+class Walk:
+    """What a walk found, and what it could not read.
+
+    ``skipped`` is the distinction ``memory.read_all_detailed`` draws and this
+    module did not: one unreadable entry out of a million is a different event
+    from a failed walk, and reporting neither is how a listing came back short
+    with nothing to say for itself.
+    """
+
+    files: list[Path]
+    skipped: int = 0
+    stopped_early: bool = False
+
+    def notes(self) -> list[str]:
+        """The lines a tool appends after its own output.
+
+        Appended *after* ``_truncate`` by every caller, so a long result cannot
+        swallow the one part of the answer that explains itself.
+        """
+        notes = []
+        if self.skipped == 1:
+            notes.append("(1 entry could not be read)")
+        elif self.skipped:
+            notes.append(f"({self.skipped} entries could not be read)")
+        if self.stopped_early:
+            notes.append(WALK_CEILING_NOTICE)
+        return notes
+
+
+def _walk(base: Path, target: Path, pattern: str = "") -> Walk:
+    """Every file at or below ``target`` matching ``pattern``, confined to ``base``.
+
+    Replaces ``sorted(target.rglob(...))``, which had three faults.
+
+    - **``sorted`` materialises the generator**, so one unreadable entry
+      anywhere below ``target`` raised out of the entire listing. A home
+      directory has a stale npm cache in it somewhere, which is why the
+      cheapest, ungated tool in the set was unusable there. Note that a ``try``
+      around the loop *body* cannot fix this: the raise comes from the iterator.
+    - **``rglob`` cannot prune**, so ``_NOISE`` was applied to paths it had
+      *already* yielded and the walk descended through ``node_modules`` in full.
+      The set's own comment said "never worth walking" and nothing acted on it.
+    - **Nothing bounded it.**
+
+    ``os.walk``'s ``onerror`` is the seam for the first: a callback turns a fatal
+    raise into a count. Leaving it at the default swallows the error silently,
+    which is the other wrong answer.
+
+    One walk, both callers. ``list_files`` and ``grep`` had already drifted —
+    only one of them guarded ``is_dir`` — and a rule applied to one sibling and
+    not the other is how every path defect in this module started.
+
+    Confinement is unchanged and still checked per yield: ``within`` resolves
+    each path and fails closed, ``is_sensitive`` reads its name. Two differences
+    worth knowing:
+
+    - ``os.walk`` does not follow directory symlinks where ``rglob`` did, so one
+      route out of the tree closes. The cost is that a symlinked subdirectory
+      *inside* the project is no longer listed.
+    - Pruning replaces the old ``_worth_reading`` filter, so pointing this
+      deliberately *at* ``node_modules/foo`` now lists it instead of returning
+      nothing. Asking for a directory by name is a different act from walking
+      into it, and only the second is noise.
+    """
+    pattern = (pattern or "*").strip() or "*"
+    # `Path.match` anchors from the right, which is exactly the `**/` that
+    # `rglob` prepends — so the recursion is already implied, and leaving a
+    # literal `**/` on would make `**/*.py` miss files at the top level.
+    while pattern.startswith("**/"):
+        pattern = pattern[3:]
+
+    skipped = 0
+
+    def note_failure(_exc: OSError) -> None:
+        nonlocal skipped
+        skipped += 1
+
+    found: list[Path] = []
+    seen = 0
+    stopped_early = False
+    for directory, subdirectories, names in os.walk(target, onerror=note_failure):
+        # In place, and before descending.
+        subdirectories[:] = [d for d in subdirectories if d not in _NOISE]
+        here = Path(directory)
+        for name in names:
+            seen += 1
+            if seen > MAX_WALK_FILES:
+                stopped_early = True
+                break
+            path = here / name
+            # Cheapest first: both of these are string work, and they discard
+            # most candidates before anything touches the filesystem.
+            if not path.match(pattern) or is_sensitive(path):
+                continue
+            # `within` resolves, which walks every component of the path — 20,000
+            # of those is twelve seconds. It is only ever *needed* for a link:
+            # `base` is resolved, `os.walk` does not follow directory symlinks,
+            # so anything else `names` holds is beneath `base` by construction.
+            # One `lstat` replaces the resolve in the common case.
+            if path.is_symlink():
+                # A link points wherever it likes, including out of the tree,
+                # at a directory, or at nothing at all. All three are checked
+                # here and nowhere else.
+                if not path.is_file() or not within(base, path):
+                    continue
+            found.append(path)
+        if stopped_early:
+            break
+
+    return Walk(files=sorted(found), skipped=skipped, stopped_early=stopped_early)
+
+
+def _relative(base: Path, path: Path) -> str:
+    """``path`` as the model should see it: relative to the project, forward slashes.
+
+    ``base`` is resolved and ``os.walk`` does not leave the tree, so every path
+    ``_walk`` yields is literally beneath ``base`` and this cannot raise — the
+    ``ValueError`` that the old ``rglob`` version was exposed to is gone with the
+    walk rather than caught.
+
+    Deliberately the *unresolved* path. Resolving first would report a symlink
+    under its target's name, which is not the name the model asked about.
+    """
+    return str(path.relative_to(base)).replace("\\", "/")
 
 
 #: Formats recognised by their first bytes, mapped to what to call them.
@@ -1263,18 +1406,13 @@ def list_files(root: Path, directory: str = ".", pattern: str = "", **_ignored) 
         return f"ERROR: no directory at {directory}"
 
     base = Path(root).resolve()
-    found: list[str] = []
-    for path in sorted(target.rglob(pattern or "*")):
-        if not path.is_file():
-            continue
-        # The glob came from the model, and rglob follows links out of the tree.
-        if not within(base, path) or is_sensitive(path):
-            continue
-        if not _worth_reading(path):
-            continue
-        found.append(str(path.relative_to(base)).replace("\\", "/"))
+    walk = _walk(base, target, pattern)
 
-    return _truncate("\n".join(found)) if found else "(nothing matched)"
+    found = [_relative(base, path) for path in walk.files]
+    body = _truncate("\n".join(found)) if found else "(nothing matched)"
+    # After `_truncate`, so a long listing cannot swallow the part that says the
+    # listing is incomplete.
+    return "\n".join([body, *walk.notes()])
 
 
 def grep(
@@ -1288,19 +1426,21 @@ def grep(
         target = resolve(root, directory or ".")
     except Refused as exc:
         return f"ERROR: {exc}"
+    # The sibling guard `list_files` had and this did not. Without it a file
+    # passed as `directory` walked nothing and reported "(no matches)", which
+    # reads as "your pattern is wrong" rather than "that is not a directory".
+    if not target.is_dir():
+        return f"ERROR: no directory at {directory}"
 
     base = Path(root).resolve()
+    # grep prints matching *lines*, so confining the directory is not enough on
+    # its own: a "../*" glob, or a symlink pointing out, would print a file's
+    # contents one line at a time from outside the project. `_walk` checks every
+    # path it yields.
+    walk = _walk(base, target, glob)
+
     hits: list[str] = []
-    # Filtered before sorting: sorting first means ordering every path in
-    # node_modules before discarding it.
-    for path in sorted(p for p in target.rglob(glob or "*") if _worth_reading(p)):
-        if not path.is_file():
-            continue
-        # grep prints matching *lines*, so confining the directory is not
-        # enough on its own: a "../*" glob, or a junction rglob followed, would
-        # print a file's contents one line at a time from outside the project.
-        if not within(base, path) or is_sensitive(path):
-            continue
+    for path in walk.files:
         # Same reason as read_file, one step worse: grep prints matching
         # *lines*, so a binary file contributes mangled bytes that look like
         # findings.
@@ -1315,12 +1455,13 @@ def grep(
         if describe_binary(path, head=raw[:_SNIFF_BYTES]):
             continue
         lines = _decode(raw).splitlines()
-        rel = str(path.relative_to(base)).replace("\\", "/")
+        rel = _relative(base, path)
         for number, line in enumerate(lines, 1):
             if regex.search(line):
                 hits.append(f"{rel}:{number}: {line.strip()[:200]}")
 
-    return _truncate("\n".join(hits)) if hits else "(no matches)"
+    body = _truncate("\n".join(hits)) if hits else "(no matches)"
+    return "\n".join([body, *walk.notes()])
 
 
 #: The type of a tool argument as it actually arrives.

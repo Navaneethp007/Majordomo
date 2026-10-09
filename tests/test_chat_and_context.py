@@ -715,7 +715,12 @@ def fake_terminal(said=None, answer=""):
     said = [] if said is None else said
     return chat.Terminal(
         write=said.append,
-        ask=lambda _question: answer,
+        # One canned answer, except for the one question it would be wrong for.
+        # The agent offers ask where to work before they ask whether to run, and
+        # "y" is not a directory — so a single lambda sent the approval to the
+        # wrong prompt and then declined to run anything. "" is what Enter
+        # sends, and it accepts the default.
+        ask=lambda question: "" if "agent work" in question else answer,
         confirm=lambda _name, _arguments: answer.lower() in ("y", "yes"),
     )
 
@@ -772,6 +777,71 @@ def test_an_agent_that_stopped_early_is_still_recorded(tmp_path):
 
     assert "24-step limit" in written
     assert "24-step limit" in chat.load_turns(session.path)[-1].content
+
+
+# ---------------------------------------------------------------------------
+# The headline is recorded; the provider's body is not
+#
+# With no answer and nothing to salvage, `agent_report`'s third branch makes
+# `stopped_because` the *entire* body of the report — and that report is stored
+# as an assistant turn. So 300 characters of provider JSON became permanent:
+# replayed to the model on the next turn, restored by `--resume`, and handed to
+# `/build`'s brief and the memory proposer.
+# ---------------------------------------------------------------------------
+
+
+def test_the_providers_raw_body_stays_out_of_the_saved_transcript(tmp_path):
+    from majordomo import agent as agent_mod
+
+    session = chat.Session(system="SYS", path=tmp_path / "c.jsonl")
+    outcome = agent_mod.Outcome(
+        stopped_because="the model call failed: HTTP 429: rate limited on a/b",
+        stopped_detail='  the provider said: {"error":{"metadata":{"raw":"' + "x" * 300,
+    )
+
+    with mock.patch("majordomo.agent.run", return_value=outcome):
+        _, written = handle("/agent fix the audio engine", session)
+
+    recorded = chat.load_turns(session.path)[-1].content
+    assert "rate limited on a/b" in recorded       # you can still tell what happened
+    assert "xxxxx" not in recorded                 # without the body coming too
+    assert '{"error"' not in recorded
+    # And it is kept out of the replayed context as well, not only off disk.
+    assert all("xxxxx" not in turn.content for turn in session.turns)
+
+
+def test_the_detail_is_still_shown_once_on_screen(tmp_path):
+    """Dropped from the record, not from the run. A reverse-proxy 429 answers
+    with HTML, so the provider's own words are sometimes the only diagnostic
+    there is — `describe_failure`'s contract is that it only ever adds."""
+    from majordomo import agent as agent_mod
+
+    session = chat.Session(system="SYS", path=tmp_path / "c.jsonl")
+    outcome = agent_mod.Outcome(
+        stopped_because="the model call failed: HTTP 429: rate limited",
+        stopped_detail="  the provider said: <html><title>429 Too Many Requests",
+    )
+
+    with mock.patch("majordomo.agent.run", return_value=outcome):
+        _, written = handle("/agent anything", session)
+
+    assert "429 Too Many Requests" in written
+    assert written.count("429 Too Many Requests") == 1
+
+
+def test_a_stop_with_no_detail_reads_exactly_as_it_did(tmp_path):
+    """The turn cap is an authored sentence with no long form. Adding a second
+    field must not add a blank line or a stray indent to the common case."""
+    from majordomo import agent as agent_mod
+
+    session = chat.Session(system="SYS", path=tmp_path / "c.jsonl")
+    outcome = agent_mod.Outcome(stopped_because="reached the 24-step limit")
+
+    with mock.patch("majordomo.agent.run", return_value=outcome):
+        _, written = handle("/agent loop forever", session)
+
+    assert outcome.stopped_detail == ""
+    assert "\n  \n" not in written and not written.rstrip("\n").endswith("  ")
 
 
 # ---------------------------------------------------------------------------
@@ -2269,9 +2339,272 @@ def test_one_shot_never_sees_the_plan_instruction():
     assert prompts.PLAN_OPEN in prompts.build_chat_system_prompt("ctx")
 
 
+# ---------------------------------------------------------------------------
+# Where the agent works
+#
+# `run_agent` passed no `root`, so the agent worked in the cwd of the `mj`
+# process — arbitrary when launched from the tray. The symptom was not an error:
+# the agent spent its first turns discovering a project it had been pointed
+# away from, and `_offer_plan` printed its own second guess at the directory
+# beside `agent.run`'s.
+# ---------------------------------------------------------------------------
+
+
+def test_the_agent_is_given_the_directory_that_was_asked_for(tmp_path):
+    from majordomo import agent as agent_mod
+
+    project = tmp_path / "soundscape"
+    project.mkdir()
+    session = chat.Session(system="SYS", path=tmp_path / "c.jsonl")
+    terminal = chat.Terminal(write=lambda _t: None, ask=_answering("", str(project)))
+
+    with mock.patch(
+        "majordomo.agent.run", return_value=agent_mod.Outcome(answer="done")
+    ) as ran:
+        chat.run_agent(session, CFG, "fix the audio engine", terminal)
+
+    assert ran.call_args.kwargs["root"] == str(project.resolve())
+
+
+def test_both_offers_name_the_directory_they_will_use(tmp_path):
+    """The two-copies regression. `_offer_plan` printed `Path('.').resolve()` —
+    its own guess, beside `agent.run`'s — and `_offer_agent` printed nothing at
+    all, which is worse on the path that looks like one keystroke."""
+    project = tmp_path / "soundscape"
+    project.mkdir()
+
+    plan_said: list[str] = []
+    chat._offer_plan(
+        chat.Session(system="SYS"),
+        CFG,
+        "1. do it",
+        chat.Terminal(write=plan_said.append, ask=_answering("n", str(project))),
+    )
+
+    offer_said: list[str] = []
+    chat._offer_agent(
+        chat.Session(system="SYS"),
+        CFG,
+        "NEEDS_AGENT: refactor the parser",
+        "refactor it",
+        chat.Terminal(write=offer_said.append, ask=_answering("n", str(project))),
+    )
+
+    assert str(project.resolve()) in "\n".join(plan_said)
+    assert str(project.resolve()) in "\n".join(offer_said)
+
+
+def test_the_offer_keeps_the_directory_out_of_the_stored_turn(tmp_path):
+    """Where this process happens to be running is a fact about the process,
+    not something said in the conversation — the same line `run_agent` draws
+    for its compaction notice."""
+    project = tmp_path / "soundscape"
+    project.mkdir()
+    session = chat.Session(system="SYS")
+
+    chat._offer_agent(
+        session,
+        CFG,
+        "NEEDS_AGENT: refactor the parser",
+        "refactor it",
+        chat.Terminal(write=lambda _t: None, ask=_answering("n", str(project))),
+    )
+
+    assert all("soundscape" not in turn.content for turn in session.turns)
+
+
+def test_it_is_asked_once_for_the_whole_conversation(tmp_path):
+    """"Remembered for the session" is the decision, and it has to be a real
+    one: being asked again on every hand-off is the friction the question was
+    supposed to remove."""
+    from majordomo import agent as agent_mod
+
+    asked = []
+    project = tmp_path / "soundscape"
+    project.mkdir()
+
+    def ask(question):
+        asked.append(question)
+        return str(project) if "agent work" in question else ""
+
+    session = chat.Session(system="SYS", path=tmp_path / "c.jsonl")
+    terminal = chat.Terminal(write=lambda _t: None, ask=ask)
+
+    with mock.patch(
+        "majordomo.agent.run", return_value=agent_mod.Outcome(answer="done")
+    ):
+        chat.run_agent(session, CFG, "first task", terminal)
+        chat.run_agent(session, CFG, "second task", terminal)
+
+    assert len([q for q in asked if "agent work" in q]) == 1
+
+
+def test_pressing_enter_accepts_the_current_directory(tmp_path):
+    """Which is also what a headless caller gets, so a caller that passes no
+    terminal behaves exactly as it did before there was a question."""
+    session = chat.Session(system="SYS", path=tmp_path / "c.jsonl")
+
+    assert chat.project_directory(session, chat.HEADLESS) == str(Path.cwd())
+
+
+def test_a_typo_is_refused_and_asked_again(tmp_path):
+    """Mirrors `cmd_do`'s `-C` validation, including its policy: `write_file`
+    creates parent directories, so an unvalidated typo would quietly populate a
+    whole bogus tree instead of failing. A typo must not cost the task you just
+    typed either, so it re-asks rather than giving up."""
+    answers = iter([str(tmp_path / "typo"), str(tmp_path)])
+    said = []
+    session = chat.Session(system="SYS", path=tmp_path / "c.jsonl")
+    terminal = chat.Terminal(write=said.append, ask=lambda _q: next(answers))
+
+    assert chat.project_directory(session, terminal) == str(tmp_path.resolve())
+    assert "no directory at" in "\n".join(said)
+
+
+def test_a_file_is_not_a_project_root(tmp_path):
+    """One `is_dir` covers both "nothing there" and "that is a file", which is
+    why `cmd_do` has two tests and one check."""
+    a_file = tmp_path / "notes.txt"
+    a_file.write_text("hello", encoding="utf-8")
+    session = chat.Session(system="SYS", path=tmp_path / "c.jsonl")
+    terminal = chat.Terminal(write=lambda _t: None, ask=lambda _q: str(a_file))
+
+    assert chat.project_directory(session, terminal) is None
+
+
+def test_a_tilde_is_expanded_because_a_prompt_is_not_a_shell(tmp_path, monkeypatch):
+    """The one difference from `cmd_do`, and it is needed here where it is not
+    needed there: argparse receives a path a shell has already expanded, and a
+    prompt inside the REPL does not. Without this, `~/soundscape` is literally
+    a directory called `~`."""
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))      # Windows
+    monkeypatch.setenv("HOME", str(tmp_path))             # everywhere else
+    (tmp_path / "soundscape").mkdir()
+    session = chat.Session(system="SYS", path=tmp_path / "c.jsonl")
+    terminal = chat.Terminal(write=lambda _t: None, ask=lambda _q: "~/soundscape")
+
+    settled = chat.project_directory(session, terminal)
+
+    assert settled == str((tmp_path / "soundscape").resolve())
+    assert "~" not in settled
+
+
+def test_declining_the_directory_runs_nothing(tmp_path):
+    """The agent cannot be run without one, and guessing is the behaviour being
+    removed."""
+    from majordomo import agent as agent_mod
+
+    session = chat.Session(system="SYS", path=tmp_path / "c.jsonl")
+    terminal = chat.Terminal(write=lambda _t: None, ask=lambda _q: str(tmp_path / "nope"))
+
+    with mock.patch("majordomo.agent.run") as ran:
+        chat.run_agent(session, CFG, "do it", terminal)
+
+    ran.assert_not_called()
+
+
+def test_build_sets_the_directory_it_just_created(tmp_path):
+    """`from_chat` has always returned the path and `/build` always dropped it,
+    so scaffolding a project and then handing the agent a task in it asked
+    where to work about a directory we had just made."""
+    built = tmp_path / "soundscape2"
+    built.mkdir()
+    session = chat.Session(system="SYS", path=tmp_path / "c.jsonl")
+
+    with mock.patch("majordomo.scaffold.from_chat", return_value=built):
+        handle("/build soundscape2", session)
+
+    assert session.directory == str(built)
+
+
+def test_the_directory_comes_back_with_the_conversation(tmp_path):
+    """Saved with the transcript, so `--resume` returns to the project rather
+    than to wherever `mj` happened to start."""
+    project = tmp_path / "soundscape"
+    project.mkdir()
+    path = tmp_path / "c.jsonl"
+    session = chat.Session(system="SYS", path=path, directory=str(project))
+    session.log = [chat.Turn(role="user", content="hello", at="x")]
+
+    chat.save(session)
+
+    assert chat.load_directory(path) == str(project)
+    assert [t.content for t in chat.load_turns(path)] == ["hello"]
+
+
+def test_a_transcript_written_before_the_header_still_loads(tmp_path):
+    """The format was one JSON object per turn. `load_turns` already skips every
+    line it does not recognise, which is what makes the header an addition
+    rather than a change — the same property the `Turn.kind` upgrade preserved.
+    """
+    path = tmp_path / "old.jsonl"
+    path.write_text(
+        '{"role": "user", "content": "hello", "at": "x"}\n'
+        '{"role": "assistant", "content": "hi", "at": "x"}\n',
+        encoding="utf-8",
+    )
+
+    assert chat.load_directory(path) == ""
+    assert len(chat.load_turns(path)) == 2
+
+
+def test_the_header_is_not_read_back_as_a_turn(tmp_path):
+    """It must not reach `messages()` or `transcript()` — those feed the model,
+    `/build`'s brief and the memory proposer, so a working directory smuggled in
+    as a turn becomes something the model reads as conversation."""
+    path = tmp_path / "c.jsonl"
+    session = chat.Session(system="SYS", path=path, directory=str(tmp_path))
+    session.log = [chat.Turn(role="user", content="hello", at="x")]
+
+    chat.save(session)
+
+    assert len(chat.load_turns(path)) == 1
+    assert str(tmp_path) not in chat.load_turns(path)[0].content
+
+
+def test_resuming_another_conversation_does_not_inherit_the_project(tmp_path):
+    """The leak to close before it opens. Staying pointed at the previous
+    conversation's project while reading a different one is worse than not
+    knowing, because the directory is then stated confidently and wrong."""
+    other = tmp_path / "other.jsonl"
+    other.write_text('{"role": "user", "content": "hi", "at": "x"}\n', encoding="utf-8")
+    session = chat.Session(
+        system="SYS", path=tmp_path / "c.jsonl", directory=str(tmp_path / "first")
+    )
+
+    chat.switch_to(session, other)
+
+    assert session.directory == ""
+
+
+def test_clearing_keeps_the_project(tmp_path):
+    """`/help` calls `/clear` "a fresh conversation, keeping the same loaded
+    context", and which project you are working in is loaded context. Clearing
+    is about the turns."""
+    session = chat.Session(
+        system="SYS", path=tmp_path / "c.jsonl", directory=str(tmp_path)
+    )
+
+    chat.clear(session)
+
+    assert session.directory == str(tmp_path)
+    assert session.turns == []
+
+
+def _answering(answer: str, directory: str = ""):
+    """One canned answer, except for "where should the agent work?".
+
+    Both agent offers ask that before they ask whether to run, so a plain
+    `lambda _q: "y"` handed the approval to the directory prompt — which is not
+    a directory, so nothing ran. The default here is "", which is what pressing
+    Enter sends and accepts the cwd.
+    """
+    return lambda question: directory if "agent work" in question else answer
+
+
 def test_accepting_a_plan_hands_the_plan_text_to_the_agent():
     session = chat.Session(system="SYS")
-    terminal = chat.Terminal(write=lambda _t: None, ask=lambda _q: "y")
+    terminal = chat.Terminal(write=lambda _t: None, ask=_answering("y"))
 
     with mock.patch("majordomo.chat.run_agent") as ran:
         chat._offer_plan(session, CFG, "1. rename it\n2. update callers", terminal)
@@ -2283,7 +2616,7 @@ def test_the_stored_turn_is_a_label_not_forty_lines():
     """A whole plan there lands in the transcript, in `/build`'s brief and in
     the memory proposer's input as well as on screen."""
     session = chat.Session(system="SYS")
-    terminal = chat.Terminal(write=lambda _t: None, ask=lambda _q: "y")
+    terminal = chat.Terminal(write=lambda _t: None, ask=_answering("y"))
 
     with mock.patch("majordomo.agent.run", return_value=agent_mod.Outcome(answer="done")):
         chat._offer_plan(session, CFG, "1. a\n2. b\n3. c", terminal)
@@ -2292,15 +2625,19 @@ def test_the_stored_turn_is_a_label_not_forty_lines():
     assert "1. a" not in asked.content
 
 
-def test_the_offer_says_where_it_would_run():
-    """`run_agent` passes no `root`, so the agent works in the cwd of the `mj`
-    process — arbitrary under the tray or a shortcut."""
+def test_the_offer_says_where_it_will_run(tmp_path):
+    """And it is now the directory that will actually be used, not a second
+    guess at it. This printed `Path('.').resolve()` while `agent.run` resolved
+    its own default separately — two copies of "where the agent works", which
+    is how they come to disagree."""
     said = []
-    terminal = chat.Terminal(write=said.append, ask=lambda _q: "n")
+    terminal = chat.Terminal(write=said.append, ask=lambda q: str(tmp_path) if "agent work" in q else "n")
+    session = chat.Session(system="SYS")
 
-    chat._offer_plan(chat.Session(system="SYS"), CFG, "1. do it", terminal)
+    chat._offer_plan(session, CFG, "1. do it", terminal)
 
-    assert str(Path(".").resolve()) in "\n".join(said)
+    assert str(tmp_path.resolve()) in "\n".join(said)
+    assert session.directory == str(tmp_path.resolve())
 
 
 def test_declining_a_plan_leaves_it_in_the_conversation():
@@ -2406,7 +2743,12 @@ def _repl_once(reply: str, answer: str = "n"):
     said = []
     terminal = chat.Terminal(
         write=said.append,
-        ask=lambda _q: answer,
+        # Answered by question, because there are two of them now: the offers
+        # ask where the agent should work before they ask whether to run. One
+        # canned answer for both would have fed "y" to the directory prompt,
+        # which is not a directory. "" is what a user pressing Enter sends, and
+        # it accepts the default.
+        ask=lambda q: "" if "agent work" in q else answer,
         confirm=lambda _n, _a: False,
     )
     lines = iter(["do something", "/exit"])

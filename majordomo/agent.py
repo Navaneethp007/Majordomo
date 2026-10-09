@@ -225,7 +225,22 @@ class Outcome:
     answer: str = ""
     steps: list[Step] = field(default_factory=list)
     #: Set when the loop stopped for a reason other than the model finishing.
+    #:
+    #: One line, always. Two quite different things used to land here: an
+    #: authored sentence ("reached the 24-step limit…") and an unbounded
+    #: interpolation of a provider's failure, which can be a 300-character JSON
+    #: body — or two of them, when the fallback model failed as well. Every
+    #: consumer formatted both identically, and one of those consumers writes an
+    #: assistant turn into the saved transcript, so the body was replayed to the
+    #: model, restored by ``--resume``, and fed to ``/build`` and the memory
+    #: proposer.
     stopped_because: str = ""
+    #: The long form of ``stopped_because``, when there is one.
+    #:
+    #: Beside the payload rather than inside it — ``coordinator``'s note
+    #: pattern, for the same reason it exists there: the detail is worth having
+    #: and the short surface cannot hold it. Printed once; never stored.
+    stopped_detail: str = ""
     #: How many times the history was folded into notes.
     compactions: int = 0
     #: A fold was needed and could not be done.
@@ -547,7 +562,14 @@ def run(
         try:
             reply = complete_with_tools(messages, config.brain, model, schemas)
         except LLMError as exc:
-            outcome.stopped_because = f"the model call failed: {exc}"
+            outcome.stopped_because = f"the model call failed: {exc.headline}"
+            # `exc.headline` is a field the raising site set, not
+            # `str(exc).split("\n")[0]`. The difference matters: a headline that
+            # is parsed back out of the message is a second encoding of where
+            # the split is, and it silently returns the whole thing the moment a
+            # message is composed in some new way.
+            detail = str(exc)
+            outcome.stopped_detail = detail if detail != exc.headline else ""
             return outcome
 
         if not reply.tool_calls:
