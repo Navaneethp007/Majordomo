@@ -25,7 +25,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from majordomo import tools
+from majordomo import limits, tools
 from majordomo.config import Config
 
 # Re-exported; see `markers` for the registry of what each one owes.
@@ -416,7 +416,10 @@ def compact(messages: list[dict], config: Config, notes: str = "") -> str | None
     if not work:
         raise NothingToFold
 
-    budget = max(config.brain.agent_compact_threshold_tokens // 2, 1)
+    # Half of the number the loop triggers on, from the same resolver — see the
+    # note at that comparison. Halved rather than whole because compacting down
+    # to exactly the limit means compacting again on the very next step.
+    budget = max(limits.agent_threshold(config) // 2, 1)
     keep = _keepable(work, budget)
     if len(work) <= keep:
         # Over the threshold and nothing foldable — the bulk is the seed, or one
@@ -490,6 +493,10 @@ def run(
     # Falls back to the chat model, which is what this used before the roles
     # were split — so an unset agent_model behaves exactly as it always did.
     model = config.brain.agent_model or config.brain.chat_model
+    # Resolved here, before the loop, so a registry lookup lands at startup
+    # rather than between two steps of a task the user is watching. The value is
+    # read again on every step; by then it is a dict hit.
+    limits.agent_threshold(config)
     schemas = tools.schemas()
     # One user message, not two. Two consecutive `user` turns is a shape the
     # OpenAI API tolerates and several local chat templates reject outright —
@@ -497,7 +504,20 @@ def run(
     # The boundary would buy nothing anyway: both halves are the user's, so the
     # fence and the system prompt do the separating, exactly as `wrap_document`
     # argues. The task goes last, where recency works in its favour.
-    seed_head = f"Project directory: {project}\n\n"
+    # The shell is stated, not left to be deduced. Nothing told the model the
+    # platform, so it inferred one from the backslashes in the directory above —
+    # which worked with one model and had the next reach for `tail`, answered by
+    # "'tail' is not recognized as an internal or external command".
+    #
+    # `tools.shell_name()` rather than a second guess here, because that module
+    # is the one that runs the command: a stated shell that disagrees with the
+    # real one is worse than the silence this replaces. The config value
+    # overrides it for someone who wants a different one described.
+    shell = config.brain.agent_shell or tools.shell_name()
+    seed_head = (
+        f"Project directory: {project}\n"
+        f"run_command runs: {shell} - use its syntax, and no other shell's\n\n"
+    )
     if background:
         seed_head += f"{BACKGROUND_OPEN}\n{background}\n{BACKGROUND_CLOSE}\n\n"
     seed_head += task
@@ -534,10 +554,15 @@ def run(
         # history is only going to be over the threshold on every remaining
         # step, and retrying would spend a model call each time to fail the same
         # way. One attempt, then carry on expensively and say so.
+        # `limits.agent_threshold` rather than the config field, because `0`
+        # there means "derive it from the model's context window". This is the
+        # hottest read of it in the package — once per step, up to `max_turns` —
+        # which is why `limits` memoises per process rather than treating that
+        # as an optimisation. `run` warms it once on entry so the first step
+        # does not pay for a lookup mid-task.
         if (
             not outcome.compaction_failed
-            and estimate_message_tokens(messages)
-            > config.brain.agent_compact_threshold_tokens
+            and estimate_message_tokens(messages) > limits.agent_threshold(config)
         ):
             try:
                 folded = compact(messages, config, notes)
@@ -574,6 +599,39 @@ def run(
 
         if not reply.tool_calls:
             outcome.answer = reply.text.strip()
+            if not outcome.answer:
+                # What you saw twice in one SoundScape session: nine tool calls,
+                # then `[no summary — the last thing it got back]` and a dump of
+                # babel.config.js. The work had happened; the model just never
+                # wrote it up, and nothing said so.
+                #
+                # The cause is the reply budget, and reasoning shares it. On a
+                # trivial task this model spent 206 of 347 completion tokens
+                # thinking — so with enough context to deliberate over, the
+                # whole allowance can go before a word of the answer is written.
+                #
+                # The reasoning text is *not* shown instead. It is the model
+                # muttering to itself — "Let me analyze what this does:" and
+                # then trailing off — and presenting that as a report would make
+                # an unfinished thought look like a deliberate answer.
+                # "Budget" was the first wording and it was read as money: the
+                # first person to see it asked whether their daily limit was
+                # gone. It is not — this is the per-reply length cap, it resets
+                # on the next request, and nothing has been used up. So the
+                # sentence says what to do instead of naming a limit.
+                outcome.stopped_because = (
+                    "the model ran out of reply length before writing a summary"
+                    " - nothing is used up, just ask it to carry on"
+                    if reply.truncated
+                    else "the model returned an empty answer - try again"
+                )
+            elif reply.truncated:
+                # A partial answer is still the answer, so it is kept — but a
+                # severed one must not read as a finished one.
+                outcome.stopped_because = (
+                    "the answer was cut off at the reply length limit"
+                    " - ask for the rest"
+                )
             return outcome
 
         # Any prose alongside tool calls is the model narrating its plan. Worth

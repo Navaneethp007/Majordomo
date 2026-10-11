@@ -11,6 +11,7 @@ Every knob has a default, so Majordomo runs with no config file at all.
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,16 @@ from majordomo.paths import default_config_path
 
 class ConfigFileNotFound(Exception):
     """Raised when an explicitly-supplied config path does not exist."""
+
+
+class NoSuchSetting(Exception):
+    """A dotted key that is not a settable scalar in ``DEFAULTS``.
+
+    Typed so ``cli`` can print it and exit rather than writing a key nothing
+    reads. A config that silently accepts ``brain.agent_resoning`` is worse than
+    one that refuses it: ``build`` ignores unknown keys by design, so the typo
+    would look like it worked and change nothing.
+    """
 
 
 # ---------------------------------------------------------------------------
@@ -76,7 +87,23 @@ DEFAULTS: dict[str, Any] = {
         # and the agent runs many turns, so its latency compounds where chat's
         # does not. Empty means "use chat_model", which is what it did before
         # this existed.
-        "agent_model": "poolside/laguna-s-2.1:free",
+        #
+        # Was `poolside/laguna-s-2.1:free` until 2026-10-10. OpenRouter's model
+        # registry carries an `expiration_date` per model and gave that one
+        # 2026-10-31, so this is a move made before the deadline rather than
+        # after the outage — the same reason `fallback_model` exists at all.
+        #
+        # Chosen because it is the only free tool-calling model built for this
+        # role rather than adapted to it: "Cohere's first agentic coding model",
+        # 30B total with 3B active. 256,000 context against the 262,144 it
+        # replaces, so the compaction threshold below needed no change to make
+        # the swap — 18% of the window became 19%.
+        #
+        # The alternative, if tool calls come back malformed, is
+        # `nvidia/nemotron-3-super-120b-a12b:free` (120B/12B active, 262,144).
+        # It is second rather than first because `fallback_model` is already
+        # NVIDIA, and a primary and a fallback from one provider fail together.
+        "agent_model": "cohere/north-mini-code:free",
         # Tried once, for any role, when its own model fails a retryable way.
         #
         # This exists because free tiers move underneath you. On 2026-09-08
@@ -88,15 +115,64 @@ DEFAULTS: dict[str, Any] = {
         # Set to "" to disable. A fallback equal to the primary is skipped.
         "fallback_model": "nvidia/nemotron-3-ultra-550b-a55b:free",
         # When a chat's total context passes this, fold the oldest turns into a
-        # summary and keep the recent ones verbatim. The working set is expected
-        # around 20k; this is the alarm, not the target.
-        "chat_compact_threshold_tokens": 32_000,
-        # The same alarm for `mj do` and `/agent`, which needs its own number.
-        # A chat turn is a sentence; an agent turn can be an 8,000-character
-        # file. So the agent's floor is higher and it climbs far faster — one
-        # knob serving both would be too low to be useful for one and too high
-        # to fire for the other.
-        "agent_compact_threshold_tokens": 48_000,
+        # summary and keep the recent ones verbatim. This is the alarm, not the
+        # target.
+        #
+        # `0` means "derive it from the model's context window" — see
+        # `majordomo.limits`, which owns the arithmetic and the fallback. These
+        # were 32_000 and 48_000, chosen for models that no longer exist: a
+        # context window is a fact about the model, so a constant here goes
+        # stale in silence every time a model changes. Any non-zero value is
+        # obeyed verbatim and costs no lookup.
+        "chat_compact_threshold_tokens": 0,
+        # The same alarm for `mj do` and `/agent`, which needs its own number:
+        # a chat turn is a sentence, an agent turn can be an 8,000-character
+        # file, and one knob serving both would be too low to be useful for one
+        # and too high to fire for the other.
+        #
+        # `limits` keeps them apart with a reserve each — and the agent's is the
+        # larger, so from the same window it resolves *lower* than chat's. That
+        # inverts the two constants this replaced (48,000 against 32,000), which
+        # is the point: an agent step must leave room for a reply, eight tool
+        # schemas and however many tool results the model asked for, so it has
+        # to fold sooner rather than later.
+        "agent_compact_threshold_tokens": 0,
+        # Let the agent's model think before it answers. Off, and that is a
+        # measured decision rather than a preference.
+        #
+        # Every model configured here is reasoning-capable, and the reasoning
+        # text comes out of the same `max_tokens` the answer does — majordomo
+        # then discards it, because nothing reads it. Measured against
+        # `cohere/north-mini-code:free` at a 600-token budget:
+        #
+        #     no parameter          717 reasoning tokens,     0 chars of answer
+        #     reasoning effort low  764 reasoning tokens,     0 chars  <- ignored
+        #     reasoning max_tokens  698 reasoning tokens,     0 chars  <- ignored
+        #     reasoning disabled      0 reasoning tokens, 2,541 chars
+        #
+        # So it spends the whole budget thinking, ignores every attempt to cap
+        # how much, and writing nothing down is the result. It happened twice in
+        # one real session: nine tool calls, then no summary at all.
+        #
+        # True puts it back, and there is a real argument for that — reasoning is
+        # plausibly what makes a model good at choosing tools. If the agent's
+        # tool choices get worse, this is the line to change.
+        "agent_reasoning": False,
+        # The shell the agent is told `run_command` uses. Empty means "ask the
+        # machine" — `tools.shell_name()`, which reads COMSPEC on Windows and
+        # answers `/bin/sh` on POSIX.
+        #
+        # Nothing used to tell the model the platform at all. It inferred one
+        # from the backslashes in `Project directory: C:\Users\...`, which
+        # worked with one model and had the next reach for `tail` — "'tail' is
+        # not recognized as an internal or external command".
+        #
+        # Set it when the detected answer is not the one you want described:
+        # `powershell` if you would rather the agent wrote PowerShell, `bash` on
+        # a machine where that is what a shell means. It changes what the model
+        # is *told*, not what runs — so a value that disagrees with the real
+        # shell is worse than leaving this empty.
+        "agent_shell": "",
         "timeout": 120.0,
         "temperature": 0.3,
     },
@@ -317,10 +393,18 @@ class BrainConfig:
     temperature: float
     # Defaulted so every existing construction of BrainConfig keeps working.
     chat_model: str = "dots-studio/dots-3-note-preview:free"
-    agent_model: str = "poolside/laguna-s-2.1:free"
+    agent_model: str = "cohere/north-mini-code:free"
     fallback_model: str = "nvidia/nemotron-3-ultra-550b-a55b:free"
-    chat_compact_threshold_tokens: int = 32_000
-    agent_compact_threshold_tokens: int = 48_000
+    # 0 means "ask the model how big its context window is". Resolved by
+    # `majordomo.limits`, which also holds the fallback for when it cannot be
+    # asked — so the real numbers live in exactly one place instead of three.
+    chat_compact_threshold_tokens: int = 0
+    agent_compact_threshold_tokens: int = 0
+    # Off because reasoning spends the reply budget and majordomo discards it.
+    # The measurements are in `DEFAULTS`.
+    agent_reasoning: bool = False
+    # Empty means `tools.shell_name()` — what `shell=True` really invokes.
+    agent_shell: str = ""
 
 
 @dataclass(frozen=True)
@@ -477,6 +561,310 @@ def resolve_api_key(env_name: str) -> str | None:
     return os.environ.get(env_name) or None
 
 
+# ---------------------------------------------------------------------------
+# Changing one value, without losing the file around it
+# ---------------------------------------------------------------------------
+#
+# Every setting here was editable only by opening the YAML in an editor, and the
+# cost of that showed up concretely: the agent's model was changed in `DEFAULTS`
+# and the change never reached a user whose `config.yml` pinned it — so they ran
+# a model that was weeks from being withdrawn, and the only clue was a number in
+# `mj config` that nobody had reason to read.
+
+
+def settable() -> dict[str, Any]:
+    """Every dotted key that can be set, mapped to its default.
+
+    Derived from ``DEFAULTS`` rather than listed, for the reason this package
+    keeps rediscovering: a second list is a second thing to forget. Scalars
+    only — a list or a nested block cannot be replaced one line at a time, and
+    pretending otherwise would corrupt the file it was asked to edit.
+    """
+    found: dict[str, Any] = {}
+
+    def walk(prefix: str, node: dict) -> None:
+        for key, value in node.items():
+            dotted = f"{prefix}{key}"
+            if isinstance(value, dict):
+                walk(f"{dotted}.", value)
+            elif isinstance(value, (str, int, float, bool)) or value is None:
+                found[dotted] = value
+
+    walk("", DEFAULTS)
+    return found
+
+
+def _coerce_like(default: Any, raw: str) -> Any:
+    """``raw`` as the same kind of thing as ``default``.
+
+    A bool is the one that needs saying: ``bool("false")`` is ``True``, so a
+    naive cast would turn "off" into "on" — and the setting most likely to be
+    typed by hand here is a bool.
+    """
+    text = raw.strip()
+    if isinstance(default, bool):
+        if text.lower() in ("true", "yes", "on", "1"):
+            return True
+        if text.lower() in ("false", "no", "off", "0"):
+            return False
+        raise NoSuchSetting(f"{raw!r} is not a true/false value")
+    if isinstance(default, int) and not isinstance(default, bool):
+        try:
+            return int(text)
+        except ValueError:
+            raise NoSuchSetting(f"{raw!r} is not a whole number") from None
+    if isinstance(default, float):
+        try:
+            return float(text)
+        except ValueError:
+            raise NoSuchSetting(f"{raw!r} is not a number") from None
+    return text
+
+
+def _as_yaml_line(key: str, value: Any) -> str:
+    """``key: value`` as YAML, quoted by the YAML library rather than by hand.
+
+    This wrote strings bare, and bare is not a format — it is the absence of
+    one. Measured, with a config holding two other settings:
+
+    - ``*ref`` became an undefined alias and the file **stopped parsing**. Every
+      other setting then silently reverted to its default, because
+      ``load_data`` swallows a ``YAMLError`` and merges over ``DEFAULTS`` — so
+      the models, the key variable names and the voice configuration all quietly
+      stopped being read, and ``--set`` was what did it.
+    - ``vendor/m # free`` was truncated at the comment.
+    - ``yes`` and ``null`` were retyped to a bool and a None.
+    - ``[a, b]`` became a list.
+    - ``a\\nbrain:\\n  chat_model: evil/model`` **succeeded**: it injected a
+      whole second ``brain:`` block that parsed, and the injected value won.
+      That is a config-injection primitive, not merely corruption.
+
+    Asking ``yaml.safe_dump`` is the fix rather than escaping a list of
+    metacharacters, which would mean getting that list exactly right forever.
+    """
+    if value is None:
+        value = ""
+    dumped = yaml.safe_dump(
+        {key: value}, default_flow_style=False, allow_unicode=True, width=10**6
+    )
+    return dumped.strip()
+
+
+def _single_line(rendered: str, dotted: str, raw: str) -> str:
+    """``rendered``, or a refusal if it is not one line.
+
+    A value containing a newline dumps to a YAML block scalar, which cannot be
+    spliced in as one line — and splicing it anyway is how arbitrary YAML gets
+    into the file. Refused here, at the point where it is known, rather than
+    left for the round-trip check to catch after the damage is on disk.
+    """
+    if "\n" in rendered.strip():
+        raise NoSuchSetting(
+            f"{raw!r} cannot be written to {dotted}: a config value has to fit "
+            "on one line"
+        )
+    return rendered
+
+
+def set_in_file(path: Path | str, dotted: str, raw: str) -> tuple[Any, Any]:
+    """Change one setting in a config file. Returns ``(before, after)``.
+
+    **Line-based, not a parse-and-dump.** ``yaml.safe_dump`` would round-trip
+    the data and throw away every comment in the file — and in this file the
+    comments *are* the documentation: what each model role optimises for, why
+    the reasoning default is what it is, the measurements behind it. A command
+    that silently deleted all of that in exchange for setting one value would
+    be a bad trade even when it worked.
+
+    So the matching line is replaced in place and everything else is left byte
+    for byte, the way ``firstrun._write_env`` appends to ``.env`` without
+    touching what is already there.
+
+    Raises:
+        NoSuchSetting: the key is not a scalar in ``DEFAULTS``, or the value
+            cannot be read as the right kind of thing. Refused rather than
+            written, because ``build`` ignores unknown keys — so a typo would
+            look like it had worked and change nothing.
+    """
+    known = settable()
+    if dotted not in known:
+        raise NoSuchSetting(f"no setting called {dotted!r}")
+    if "." not in dotted:
+        raise NoSuchSetting(f"{dotted!r} is not inside a section")
+
+    section, _, key = dotted.rpartition(".")
+    value = _coerce_like(known[dotted], raw)
+
+    target = Path(path)
+    existed = target.is_file()
+    original = target.read_text(encoding="utf-8") if existed else ""
+    before = getattr(_section_of(build(load_data(original)), section), key, None)
+
+    rendered = _single_line(
+        f"{_indent_for(section)}{_as_yaml_line(key, value)}", dotted, raw
+    )
+    updated = _replace_line(original.splitlines(), section, key, rendered)
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("\n".join(updated) + "\n", encoding="utf-8")
+
+    # ── THE ROUND TRIP ───────────────────────────────────────────────────────
+    # The file is read back and the value compared to the one asked for. This
+    # function already re-read in order to *report* `after`; it simply never
+    # checked it, and that gap was the whole bug: a bare scalar could rewrite
+    # the file into something that parsed as a different thing, or into
+    # something that did not parse at all.
+    #
+    # Verification rather than a blocklist, for the reason
+    # `_refuse_sensitive_argument` settled on the same discipline: a list of
+    # metacharacters is a list you have to keep correct forever, while "did the
+    # file come back saying what I asked" is one question that covers every
+    # case including the ones nobody has thought of yet.
+    #
+# Parsed *strictly*. `load_data` swallows a YAMLError and merges over DEFAULTS,
+    # so a broken file would look like "the value reverted" rather than "the file
+    # is broken" — the same answer, but the wrong sentence.
+    #
+    # Compared at the **YAML** layer, not against the built `Config`. That
+    # distinction was found by this check firing on a correct write:
+    # `scaffold.root` goes through `expanduser` in `build`, and `Path` normalises
+    # the separators, so `/tmp/projects` legitimately comes back as
+    # `\tmp\projects`. "Did the file store what I asked" is a question about the
+    # file; what `build` then makes of it is a separate and intended layer.
+    try:
+        reread = yaml.safe_load(target.read_text(encoding="utf-8")) or {}
+        if not isinstance(reread, dict):
+            raise yaml.YAMLError("the file is no longer a mapping")
+        stored = _raw_at(reread, section, key)
+        intact = stored == value
+        after = getattr(
+            _section_of(build(_deep_merge(DEFAULTS, reread)), section), key, None
+        )
+    except yaml.YAMLError:
+        after, intact = None, False
+
+    if not intact:
+        # Put it back. A command for making one small change must not be the
+        # reason a config stops working.
+        if existed:
+            target.write_text(original, encoding="utf-8")
+        else:
+            target.unlink(missing_ok=True)
+        raise NoSuchSetting(
+            f"{raw!r} cannot be stored in {dotted} — the file was left unchanged"
+        )
+
+    return before, after
+
+
+def load_data(raw: str) -> dict[str, Any]:
+    """A config file's text as the merged dict ``build`` wants. Never raises."""
+    try:
+        loaded = yaml.safe_load(raw) or {}
+    except yaml.YAMLError:
+        loaded = {}
+    return _deep_merge(DEFAULTS, loaded if isinstance(loaded, dict) else {})
+
+
+def _raw_at(data: dict, section: str, key: str) -> Any:
+    """The value a parsed config file holds at ``section.key``, before ``build``.
+
+    What the round-trip check compares against. Looking at the built ``Config``
+    instead conflates two questions — "did the file store what I asked" and
+    "what does ``build`` make of it" — and the second has intended answers that
+    differ from the first, such as ``expanduser`` on ``scaffold.root``.
+    """
+    node: Any = data
+    for part in (*section.split("."), key):
+        if not isinstance(node, dict):
+            return None
+        node = node.get(part)
+    return node
+
+
+def _section_of(config: "Config", section: str) -> Any:
+    """The dataclass a dotted section names, e.g. ``sources.github``."""
+    node: Any = config
+    for part in section.split("."):
+        node = getattr(node, part, None)
+    return node
+
+
+def _indent_for(section: str) -> str:
+    """Two spaces per level of nesting, matching the example file."""
+    return "  " * len(section.split("."))
+
+
+def _block_end(lines: list[str], start: int, limit: int, indent: str) -> int:
+    """Where a block opened at ``indent`` stops.
+
+    At the first line that is neither blank nor indented deeper than its own
+    header. Comments count as part of the block when they are indented with it,
+    which is how this file is written — a comment at column zero genuinely does
+    end a top-level section.
+    """
+    for n in range(start, limit):
+        line = lines[n]
+        if not line.strip():
+            continue
+        if not line.startswith(indent + "  "):
+            return n
+    return limit
+
+
+def _replace_line(
+    lines: list[str], section: str, key: str, rendered: str
+) -> list[str]:
+    """``lines`` with ``key`` under ``section`` set to ``rendered``.
+
+    ``section`` can be nested — ``sources.github`` — and that is where the
+    first version of this was wrong twice. It looked only at the first
+    component, so ``sources.github.enabled`` wrote ``enabled`` directly under
+    ``sources:``; and searching the whole of ``sources:`` for a bare ``enabled:``
+    would have matched **gmail's** when asked for github's. Both are silent: the
+    file stays valid YAML and means something else.
+
+    So each component is walked in turn, narrowing the span to that block, and a
+    missing component is created with everything below it.
+
+    A commented-out ``# agent_reasoning: false`` never matches. That is
+    documentation, and overwriting it would lose the note *and* leave the real
+    setting unset.
+    """
+    parts = section.split(".")
+    start, end = 0, len(lines)
+
+    for depth, part in enumerate(parts):
+        indent = "  " * depth
+        header = f"{indent}{part}:"
+        found = next(
+            (n for n in range(start, end) if lines[n].rstrip() == header), None
+        )
+        if found is None:
+            # This level and every level below it have to be written. Inserted
+            # at the end of the enclosing block, so it lands below whatever
+            # comment explains that block rather than splitting it.
+            at = end
+            while at > start and not lines[at - 1].strip():
+                at -= 1
+            block = [f"{'  ' * d}{p}:" for d, p in enumerate(parts[depth:], depth)]
+            block.append(rendered)
+            spacer = [""] if depth == 0 and at > 0 and lines[at - 1].strip() else []
+            return lines[:at] + spacer + block + lines[at:]
+        start = found + 1
+        end = _block_end(lines, start, end, indent)
+
+    pattern = re.compile(rf"^{_indent_for(section)}{re.escape(key)}\s*:")
+    for n in range(start, end):
+        if pattern.match(lines[n]):
+            return lines[:n] + [rendered] + lines[n + 1 :]
+
+    at = end
+    while at > start and not lines[at - 1].strip():
+        at -= 1
+    return lines[:at] + [rendered] + lines[at:]
+
+
 def _deep_merge(base: dict[str, Any], over: dict[str, Any]) -> dict[str, Any]:
     """Recursively merge ``over`` onto ``base``, leaving both untouched."""
     merged = dict(base)
@@ -570,6 +958,10 @@ def build(data: dict[str, Any]) -> Config:
                     d_brain["agent_compact_threshold_tokens"],
                 )
             ),
+            agent_reasoning=bool(
+                brain.get("agent_reasoning", d_brain["agent_reasoning"])
+            ),
+            agent_shell=str(brain.get("agent_shell", d_brain["agent_shell"])),
             timeout=float(brain.get("timeout", d_brain["timeout"])),
             temperature=float(brain.get("temperature", d_brain["temperature"])),
         ),

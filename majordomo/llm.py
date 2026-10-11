@@ -30,6 +30,7 @@ import httpx
 from dataclasses import dataclass
 
 from majordomo import config as config_mod
+from majordomo import limits
 from majordomo.config import BrainConfig
 
 
@@ -380,6 +381,99 @@ class Reply:
     text: str
     tool_calls: list[ToolCall]
     raw: dict
+    #: The provider's own ``finish_reason``. ``"length"`` means it was cut off.
+    #:
+    #: Carried as a field because nothing could otherwise tell a finished reply
+    #: from a severed one: a truncated answer arrives looking exactly like a
+    #: complete one, gets stored, and is replayed to the model as though the
+    #: model had chosen to stop there. Measured on a real transcript — a reply
+    #: ending ``const COOLDOWN_MS = 30000; //``, cut mid-comment, which nothing
+    #: reported and the next message carried on past.
+    finish_reason: str = ""
+
+    @property
+    def truncated(self) -> bool:
+        """Did the provider stop this because it ran out of budget?
+
+        A named question rather than ``reply.finish_reason == "length"`` at each
+        caller — the same reason ``tools.was_truncated`` exists. There are other
+        finish reasons (``stop``, ``tool_calls``, ``content_filter``) and only
+        this one means the text is incomplete.
+        """
+        return self.finish_reason == "length"
+
+
+@dataclass(frozen=True)
+class Completion:
+    """A prose answer, with whether it is all of one.
+
+    The ``_detailed`` sibling pattern already used twice here —
+    ``memory.read_all_detailed`` and ``state.read_events_detailed`` — for the
+    same reason: nine callers want the string and nothing else, and one needs to
+    know whether the string is complete. Widening ``complete``'s return type
+    would have been nine edits to answer one question.
+    """
+
+    text: str
+    finish_reason: str = ""
+
+    @property
+    def truncated(self) -> bool:
+        return self.finish_reason == "length"
+
+
+def _finished_reply(
+    raw: dict,
+    messages: list[dict],
+    brain: BrainConfig,
+    model: str,
+    extra: dict,
+) -> dict:
+    """``raw``, or the same reply with its severed tail asked for and joined.
+
+    The agent's half of the continuation ``complete_detailed`` does for prose.
+    A truncated summary is the same defect there: nine tool calls' worth of work
+    and then half a sentence, or none.
+
+    **A reply carrying tool calls is never continued**, and that is the reason
+    this is a separate loop rather than a shared one. A severed
+    ``tool_calls[].function.arguments`` is a broken JSON blob, and stitching
+    prose onto it would produce a call that looks valid and is not — the agent
+    already has a path for a malformed blob, which is to hand it back and let
+    the model correct it. Only the prose case is safe to join.
+
+    Empty text stops it for the same reason as in ``complete_detailed``: there
+    is nothing to continue from, and the next budget would go the same way.
+    """
+    pieces: list[str] = []
+    conversation = messages
+
+    for _attempt in range(MAX_CONTINUATIONS):
+        message = raw.get("message") or {}
+        if message.get("tool_calls"):
+            # Either the first reply was a tool call — nothing to continue — or
+            # a continuation answered with one instead of the rest of the
+            # sentence. Both stop here; the agent loop takes the call next step.
+            break
+        content = message.get("content")
+        text = content if isinstance(content, str) else ""
+        if str(raw.get("finish_reason") or "") != "length" or not text:
+            break
+        pieces.append(text)
+        conversation = _carry_on(conversation, text)
+        raw = _request(conversation, brain, model, extra)
+
+    if not pieces:
+        return raw
+
+    # One reply out, carrying every piece and the last response's own
+    # `finish_reason` — so a stitch that ran out of continuations still reports
+    # itself as truncated. Any tool calls on that last response are kept: the
+    # prose is narration and the call is work, and the agent wants both.
+    final = raw.get("message") or {}
+    tail = final.get("content")
+    pieces.append(tail if isinstance(tail, str) else "")
+    return {**raw, "message": {**final, "content": "".join(pieces)}}
 
 
 def complete_with_tools(
@@ -393,8 +487,26 @@ def complete_with_tools(
     Shares the retry and fallback layers with ``complete`` — a busy pool is a
     busy pool whether or not tools are in the request.
     """
-    payload_extra = {"tools": tools} if tools else {}
+    payload_extra: dict = {"tools": tools} if tools else {}
+    if not brain.agent_reasoning:
+        # Measured, not preferred. At a 600-token budget this model spent 717
+        # tokens reasoning and wrote **zero** characters of answer — and
+        # `reasoning: {effort: "low"}` and `reasoning: {max_tokens: 100}` were
+        # both ignored, producing 764 and 698. Only disabling it worked, which
+        # turned 0 characters into 2,541.
+        #
+        # The text is discarded either way: nothing in this package reads
+        # `reasoning`, it is only counted by `agent.estimate_message_tokens`.
+        # So this is budget spent on output nobody sees, crowding out the output
+        # somebody asked for.
+        #
+        # `enabled: false` rather than `exclude: true` — exclude hides the text
+        # but still spends the tokens on producing it, which is the half of the
+        # problem that matters here.
+        payload_extra["reasoning"] = {"enabled": False}
+
     raw = _request(messages, brain, model, payload_extra)
+    raw = _finished_reply(raw, messages, brain, model, payload_extra)
 
     message = raw.get("message") or {}
     calls: list[ToolCall] = []
@@ -422,6 +534,7 @@ def complete_with_tools(
         text=content if isinstance(content, str) else "",
         tool_calls=calls,
         raw=message,
+        finish_reason=str(raw.get("finish_reason") or ""),
     )
 
 
@@ -443,14 +556,92 @@ def complete(messages: list[dict], brain: BrainConfig, model: str) -> str:
         MissingApiKey: the key env var named in config is empty.
         LLMError:      the primary and the fallback both failed.
     """
-    choice = _request(messages, brain, model, {})
-    content = (choice.get("message") or {}).get("content")
-    # Free-tier models return `content: null` on a filtered or empty completion.
-    # Returning that verbatim pushed an AttributeError up through callers that
-    # only guard against LLMError — a single null answer took down the whole
-    # briefing rather than degrading one source. Normalising here covers every
-    # caller at once.
-    return content if isinstance(content, str) else ""
+    return complete_detailed(messages, brain, model).text
+
+
+#: How many times a cut-off reply is asked to carry on before we give up.
+#:
+#: Bounded, because the failure it recovers from is "the model kept going" and
+#: an unbounded loop would answer that with more of the same. Each continuation
+#: re-sends the whole conversation, so this is also the cost ceiling.
+MAX_CONTINUATIONS = 2
+
+#: What we say to get the rest of a severed reply.
+#:
+#: "Do not repeat" earns its place: without it a model restarts the line, or the
+#: paragraph, and the joined text has the seam visible twice.
+CONTINUE_PROMPT = (
+    "Your previous message was cut off at its length limit. Continue it from "
+    "exactly where it stopped. Do not repeat anything you already wrote, and do "
+    "not start again or add a preamble."
+)
+
+
+def _carry_on(conversation: list[dict], text: str) -> list[dict]:
+    """The conversation again, with the severed half and a request for the rest.
+
+    One helper for both completion paths. The two loops that call it stay
+    separate — their stop conditions genuinely differ, because a tool call must
+    never be stitched — but the *shape* of the follow-up is one fact, and two
+    copies of it would drift the way every other sibling pair here has.
+    """
+    return conversation + [
+        {"role": "assistant", "content": text},
+        {"role": "user", "content": CONTINUE_PROMPT},
+    ]
+
+
+def complete_detailed(
+    messages: list[dict], brain: BrainConfig, model: str
+) -> Completion:
+    """``complete``, plus whether the answer is all of one — and it stitches.
+
+    The two are one function because two of them would eventually disagree
+    about what a completion is. ``complete`` is the wrapper, for the eight
+    callers that only want the text.
+
+    ── CONTINUATION ─────────────────────────────────────────────────────────
+    A reply the provider cut at ``max_tokens`` used to be returned as-is and
+    reported as finished. One real conversation ended mid-comment at
+    ``const COOLDOWN_MS = 30000; //`` and nothing said so. Rather than only
+    *announce* that, the rest is asked for: the partial text goes back as an
+    assistant turn, ``CONTINUE_PROMPT`` after it, and the pieces are joined.
+
+    Two conditions stop it, and the second is the important one:
+
+    - ``MAX_CONTINUATIONS``, so a model that will not stop cannot spend forever.
+    - **Empty text.** When the budget went on reasoning rather than prose there
+      is nothing to continue *from*, and asking again would spend the next
+      budget the same way. That case is answered by ``brain.agent_reasoning``,
+      not by this.
+
+    Joined with no separator, because the cut is mid-token — ``"30000; //"`` and
+    ``" Windows above…"`` are two halves of one line, not two lines.
+    """
+    conversation = list(messages)
+    pieces: list[str] = []
+    finish = ""
+
+    for _attempt in range(MAX_CONTINUATIONS + 1):
+        choice = _request(conversation, brain, model, {})
+        content = (choice.get("message") or {}).get("content")
+        # Free-tier models return `content: null` on a filtered or empty
+        # completion. Returning that verbatim pushed an AttributeError up
+        # through callers that only guard against LLMError — a single null
+        # answer took down the whole briefing rather than degrading one source.
+        # Normalising here covers every caller at once.
+        text = content if isinstance(content, str) else ""
+        finish = str(choice.get("finish_reason") or "")
+        pieces.append(text)
+
+        if finish != "length" or not text:
+            break
+        conversation = _carry_on(conversation, text)
+
+    # `finish` is the *last* one deliberately: if the final piece came back
+    # complete the whole thing is complete, and if it is still "length" then
+    # continuations ran out and the caller should still say so.
+    return Completion(text="".join(pieces), finish_reason=finish)
 
 
 def _roles_using(brain: BrainConfig, model: str) -> list[tuple[str, str, str]]:
@@ -792,7 +983,11 @@ def _request_one(
         "model": model,
         "messages": messages,
         "temperature": brain.temperature,
-        "max_tokens": 4096,
+        # From `limits`, where the compaction reserves are written as arithmetic
+        # on it. A reply budget and a history budget share one context window,
+        # so a literal here and a literal there would hand out the same room
+        # twice the first time either moved.
+        "max_tokens": limits.MAX_REPLY_TOKENS,
         **extra,
     }
 

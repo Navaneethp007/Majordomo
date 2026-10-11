@@ -726,9 +726,12 @@ def cmd_do(args) -> None:
     from majordomo import chat as chat_mod
     from majordomo import render as render_mod
 
+    # Not previewed, where `/agent` previews a salvaged result: there is no
+    # transcript here, so stdout is the only copy — and a script piping it
+    # wants the tool output, not a summary of it.
     report = chat_mod.agent_report(outcome)
     safe_print("")
-    safe_print(render_mod.render(report))
+    safe_print(render_mod.render(report.text))
 
     # On stderr as well, because the exit status is 0 either way and that is
     # how a script notices — but only when the report has not already said
@@ -747,7 +750,7 @@ def cmd_do(args) -> None:
     if outcome.stopped_detail:
         print(f"\nstopped: {outcome.stopped_because}", file=sys.stderr)
         print(f"  {outcome.stopped_detail}", file=sys.stderr)
-    elif outcome.stopped_because and outcome.stopped_because not in report:
+    elif outcome.stopped_because and outcome.stopped_because not in report.text:
         print(f"\nstopped: {outcome.stopped_because}", file=sys.stderr)
 
     declined = [s for s in outcome.steps if not s.approved]
@@ -790,6 +793,14 @@ def cmd_config(args) -> None:
         safe_print("Every value is commented. Nothing in it is required.")
         return
 
+    if getattr(args, "list_settings", False):
+        _print_settings()
+        return
+
+    if getattr(args, "set_value", None):
+        _apply_setting(target, args.set_value)
+        return
+
     config = _load_config(args)
     brain = config.brain
 
@@ -809,14 +820,54 @@ def cmd_config(args) -> None:
     # have been two chances to disagree about what a role is for.
     from majordomo.config import MODEL_ROLES
 
+    # Withdrawal dates, from the registry that publishes them. A model was
+    # swapped in the defaults three weeks before its date, a config pinned the
+    # old one, and nothing anywhere could have told the two apart — while the
+    # date sat in the registry the whole time.
+    from majordomo import limits as limits_mod
+
+    expiries = limits_mod.expiry_dates(brain.base_url)
+
     for role, field, purpose in MODEL_ROLES:
         model = getattr(brain, field, "") or ""
         if field == "agent_model" and not model:
-            model = f"{brain.chat_model}  (via chat)"
+            resolved, model = brain.chat_model, f"{brain.chat_model}  (via chat)"
         elif not model:
-            model = "(none)"
-        safe_print(f"    {role:<9} {model}")
+            resolved, model = "", "(none)"
+        else:
+            resolved = model
+        safe_print(f"    {role:<9} {model}{_expiry_note(expiries, resolved)}")
         safe_print(f"    {'':<9}   {purpose}")
+    # Shown because the default is "off" and that is surprising for a reasoning
+    # model — someone comparing majordomo's output to the same model in a
+    # browser would otherwise have no way to know why they differ.
+    # Resolved through `tools.shell_name`, the same call `agent.run` makes, so
+    # the report cannot name a different shell from the one the model is told.
+    from majordomo import tools as tools_mod
+
+    detected = tools_mod.shell_name()
+    shell = brain.agent_shell or detected
+    safe_print(f"    {'shell':<9} {shell}")
+    safe_print(
+        f"    {'':<9}   "
+        + (
+            f"what run_command runs, detected"
+            if not brain.agent_shell
+            else f"set in your config; the machine's own shell is {detected}"
+        )
+    )
+    safe_print(f"    {'thinking':<9} {'on' if brain.agent_reasoning else 'off'}")
+    safe_print(
+        f"    {'':<9}   "
+        + (
+            "the agent's model reasons before answering"
+            if brain.agent_reasoning
+            else "reasoning spends the reply budget and is discarded "
+            "(brain.agent_reasoning)"
+        )
+    )
+    _print_folding(config)
+    _print_quota(config)
     _print_voice(config)
 
     safe_print("")
@@ -901,6 +952,158 @@ def _print_voice(config) -> None:
     else:
         safe_print(f"               {voice.asr_base_url or 'asr_base_url NOT SET'}")
         safe_print(f"               model {voice.asr_model or 'NOT SET'}")
+
+
+def _expiry_note(expiries: dict, model: str) -> str:
+    """``  expires 31 Dec (81 days)`` for a model that has a date, else "".
+
+    Silent for a model with no date, which is most of them — a report that said
+    "expires: never" for every row would train you to stop reading the column
+    that matters. Loud only when the date is close, since that is the whole
+    point: the failure this prevents is noticing three weeks too late.
+    """
+    from majordomo import limits as limits_mod
+
+    date_text = expiries.get(model)
+    if not date_text:
+        return ""
+    days = limits_mod.days_until(date_text)
+    if days is None:
+        return f"   expires {date_text}"
+    when = date_text[:10]
+    if days < 0:
+        return f"   EXPIRED {when} — it may stop answering at any time"
+    if days <= 30:
+        return f"   EXPIRES in {days} days ({when})"
+    return f"   expires {when} ({days} days)"
+
+
+def _print_quota(config) -> None:
+    """How much of today's free allowance is left.
+
+    Printed because the limit is **one pool shared by every free model on the
+    account**, not a per-model quota — measured at ``used 51, limit 50`` with
+    two different models configured. An agent task is one request per step, so
+    a single task can spend a fifth of a day, and the only way to find that out
+    was to run out mid-sentence. Twice.
+
+    Costs nothing against the allowance it reports: ``/api/v1/key`` is
+    metadata, not a completion.
+
+    Silent when it cannot be read, rather than guessing. A paid account, a local
+    model and an unreachable network all land here, and none of them wants a
+    line about free-tier requests.
+    """
+    from majordomo import limits as limits_mod
+
+    free = limits_mod.free_requests(config)
+    if free is None:
+        return
+    remaining, limit = free
+    safe_print("")
+    note = "" if remaining else "  — wait for the reset, or add credits"
+    safe_print(f"  free today {remaining} of {limit} requests left{note}")
+    safe_print(
+        f"  {'':<10} shared by every :free model; one agent step is one request"
+    )
+
+
+def _print_settings() -> None:
+    """Every key ``--set`` accepts, with its default. From ``config.settable``."""
+    from majordomo.config import settable
+
+    safe_print("Settings `mj config --set KEY=VALUE` accepts:")
+    for dotted, default in sorted(settable().items()):
+        shown = (
+            "true"
+            if default is True
+            else "false"
+            if default is False
+            else f'"{default}"'
+            if default == ""
+            else default
+        )
+        safe_print(f"  {dotted:<44} {shown}")
+
+
+def _apply_setting(target: Path, assignment: str) -> None:
+    """``--set KEY=VALUE``: change one line and say what changed.
+
+    Editing the YAML by hand was the only way to change any of this, and the
+    cost was concrete: a user's `agent_model` stayed pinned to a model three
+    weeks from withdrawal while the default had already moved, and nothing in
+    the tool could have told them apart.
+
+    Reports before and after by **reading the file back** rather than by
+    trusting the write. That is the one check worth making here: a surgical
+    line edit that matched the wrong line, or no line, would otherwise report
+    success for a file that still says what it said.
+    """
+    from majordomo.config import NoSuchSetting, set_in_file
+
+    key, sep, raw = assignment.partition("=")
+    if not sep:
+        print(
+            f"error: --set wants KEY=VALUE, not {assignment!r}\n"
+            "  try: mj config --set brain.agent_reasoning=false",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    backup = None
+    if target.is_file():
+        # Beside the file it copies and named after it, as `firstrun` does —
+        # one surgical edit is cheap to undo only if the original still exists.
+        from datetime import datetime
+
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        backup = target.with_name(f"{target.stem}.{stamp}{target.suffix}.bak")
+        try:
+            backup.write_text(target.read_text(encoding="utf-8"), encoding="utf-8")
+        except OSError as exc:
+            print(f"error: could not back up {target}: {exc}", file=sys.stderr)
+            sys.exit(1)
+
+    try:
+        before, after = set_in_file(target, key.strip(), raw)
+    except NoSuchSetting as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        print("  `mj config --list` shows every setting.", file=sys.stderr)
+        sys.exit(1)
+    except OSError as exc:
+        print(f"error: could not write {target}: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    if before == after:
+        safe_print(f"{key.strip()} was already {after!r} — nothing changed.")
+        return
+    safe_print(f"{key.strip()}: {before!r} -> {after!r}")
+    safe_print(f"  written to {target}")
+    if backup is not None:
+        safe_print(f"  previous version kept as {backup.name}")
+
+
+def _print_folding(config) -> None:
+    """When each conversation folds its history, and why that number.
+
+    `mj config` reported every model and none of the limits applied to them,
+    which was survivable while the limits were constants a reader could find in
+    a file. They are derived now, so a number nobody can see would be a number
+    nobody can check.
+
+    Both values come from `limits`, the same functions the compaction code
+    calls. Recomputing them here from `brain` and a context window would let the
+    report disagree with the behaviour — the fault `_print_voice`'s docstring
+    names, and worse than printing nothing.
+    """
+    from majordomo import limits
+
+    safe_print("")
+    safe_print("  History folding:")
+    for label, role in (("chat", "chat"), ("agent", "agent")):
+        threshold, why = limits.describe(config, role)
+        safe_print(f"    {label:<9} {threshold:,} tokens")
+        safe_print(f"    {'':<9}   {why}")
 
 
 def _key_state(env_name: str, resolved: str | None) -> str:
@@ -1521,6 +1724,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_config.add_argument(
         "--force", action="store_true", help="overwrite an existing config file"
+    )
+    p_config.add_argument(
+        "--set",
+        metavar="KEY=VALUE",
+        dest="set_value",
+        help="change one setting, e.g. --set brain.agent_reasoning=false",
+    )
+    p_config.add_argument(
+        "--list",
+        action="store_true",
+        dest="list_settings",
+        help="every setting that --set accepts, with its default",
     )
     p_config.set_defaults(func=cmd_config)
 

@@ -61,18 +61,66 @@ brain:
   fuser_model: nvidia/nemotron-3-ultra-550b-a55b:free
   reducer_model: nvidia/nemotron-3-super-120b-a12b:free
   chat_model: dots-studio/dots-3-note-preview:free
-  agent_model: poolside/laguna-s-2.1:free
+  agent_model: cohere/north-mini-code:free
   fallback_model: nvidia/nemotron-3-ultra-550b-a55b:free
 
   # Fold the oldest turns of a conversation into a summary past this size,
-  # keeping recent ones verbatim. Lower it to see compaction happen.
-  chat_compact_threshold_tokens: 32000
+  # keeping recent ones verbatim.
+  #
+  # 0 means "work it out from the model's context window", which is what you
+  # want unless you have a reason: the window is a fact about the model, and a
+  # number written here stops being true the next time you change models. Set
+  # any other value and it is used exactly as written — lower it to see
+  # compaction happen.
+  #
+  # `mj config` shows what it resolved to, and whether that was derived, set
+  # here, or a fallback because the model registry could not be reached.
+  chat_compact_threshold_tokens: 0
 
-  # The same, for `mj do` and `/agent`. Higher because an agent turn can be a
-  # whole file rather than a sentence, and the agent re-sends its entire history
-  # on every step — so this is the number that decides whether a long task
-  # finishes or dies of its own transcript. Lower it to see compaction happen.
-  agent_compact_threshold_tokens: 48000
+  # The same, for `mj do` and `/agent`, and it needs its own number: the agent
+  # re-sends its entire history on every step, so this decides whether a long
+  # task finishes or dies of its own transcript.
+  #
+  # Derived from the same window, it comes out *lower* than chat's — the
+  # opposite of the two constants this replaced. That is the correction, not an
+  # accident: an agent step has to fit a reply, eight tool schemas and however
+  # many tool results the model asked for, where a chat turn fits a reply. More
+  # to leave room for means folding sooner.
+  agent_compact_threshold_tokens: 0
+
+  # Let the agent's model think before it answers.
+  #
+  # Off, and that is measured rather than preferred. Reasoning text comes out of
+  # the same reply budget the answer does, and majordomo discards it — nothing
+  # reads it. Against cohere/north-mini-code:free at a 600-token budget:
+  #
+  #     no parameter            717 reasoning tokens,     0 chars of answer
+  #     reasoning effort low    764 reasoning tokens,     0 chars   <- ignored
+  #     reasoning max_tokens    698 reasoning tokens,     0 chars   <- ignored
+  #     reasoning disabled        0 reasoning tokens, 2,541 chars
+  #
+  # It spends everything thinking, ignores every attempt to cap how much, and
+  # writes nothing down. That happened twice in one real session.
+  #
+  # Set it to true if the agent's tool choices or code get worse — reasoning is
+  # plausibly what a model uses to pick the right tool, and this is the trade.
+  agent_reasoning: false
+
+  # The shell the agent is *told* that run_command uses.
+  #
+  # Empty means ask the machine: COMSPEC on Windows (cmd.exe, not PowerShell),
+  # /bin/sh on everything else (not bash — so a bashism fails there too).
+  #
+  # Nothing used to tell the model the platform at all. It inferred one from the
+  # backslashes in "Project directory: C:\Users\..." — which worked with one
+  # model and had the next reach for `tail`, answered by "'tail' is not
+  # recognized as an internal or external command".
+  #
+  # Set it when the detected answer is not the one you want described, e.g.
+  # `powershell` if you would rather the agent wrote PowerShell. It changes what
+  # the model is told, not what runs — so a value that disagrees with the real
+  # shell is worse than leaving this empty.
+  agent_shell: ""
 
   timeout: 120.0
   # Low on purpose. Every role here reports facts; none of them is writing

@@ -437,7 +437,25 @@ def run(
         _offer_memories(session, config, terminal)
 
 
-def agent_report(outcome) -> str:
+@dataclass(frozen=True)
+class AgentReport:
+    """What the agent has to show for itself, and whether it wrote it.
+
+    ``text`` is the whole of it, which is what gets stored. ``salvaged`` says
+    the agent never wrote a summary and this is raw tool output standing in —
+    the one case worth shortening before it reaches a screen, because a command
+    whose stdout was a 200-line stylesheet buried the explanation underneath it.
+
+    A field rather than ``text.startswith("[no summary")``, which would be
+    reading a label back out of the string that formatted it in — the defect
+    shape this package has removed three times.
+    """
+
+    text: str
+    salvaged: bool = False
+
+
+def agent_report(outcome) -> AgentReport:
     """What the agent has to show for itself, as one piece of text.
 
     Built **before** anything is printed or stored, because those two must be
@@ -446,24 +464,31 @@ def agent_report(outcome) -> str:
     watched tool output appear while the transcript recorded "(the agent
     stopped: …)", and the next turn's context and ``--resume`` both lost it.
 
+    That invariant is about computing the report *once*; a caller may still
+    transform it on the way to a screen, which is what ``render.render`` has
+    always done. ``run_agent`` now also previews a salvaged result — see there
+    for why only that one, and only on the screen.
+
     Shared with ``cmd_do`` for the same reason ``run_agent`` is shared with
     ``/agent``: two renderings of one outcome drift.
     """
     from majordomo import agent
 
     if outcome.answer:
-        return outcome.answer
+        return AgentReport(outcome.answer)
 
     salvaged = agent.last_result(outcome)
     if salvaged:
         # Labelled. Printed bare, a pytest trace reads exactly like the agent's
         # own answer — and this is reached precisely when there is no answer to
         # confuse it with.
-        return f"[no summary — the last thing it got back]\n\n{salvaged}"
+        return AgentReport(
+            f"[no summary — the last thing it got back]\n\n{salvaged}", salvaged=True
+        )
 
     if outcome.stopped_because:
-        return f"(the agent stopped: {outcome.stopped_because})"
-    return "(the agent finished without saying anything)"
+        return AgentReport(f"(the agent stopped: {outcome.stopped_because})")
+    return AgentReport("(the agent finished without saying anything)")
 
 
 #: Marks a turn whose content the user pasted. See ``session.Turn.kind``.
@@ -800,7 +825,7 @@ def run_agent(
     asked = Turn(
         role="user", content=f"[I asked the agent to: {label or task}]", at=_now()
     )
-    answered = Turn(role="assistant", content=report, at=_now())
+    answered = Turn(role="assistant", content=report.text, at=_now())
     # Both lists: `turns` is the working context, `log` is what gets saved.
     # Appending to `turns` alone silently dropped these from the transcript.
     session.turns.extend((asked, answered))
@@ -817,7 +842,20 @@ def run_agent(
     # The order matters as much as the call: what is stored must stay raw
     # markdown. Storing the rendered string would put ANSI escapes in the
     # transcript and send them back to the model on the next turn.
-    terminal.write(f"\n{render_mod.render(report)}\n")
+    # A salvaged result is shortened *on the way to the screen only*, and
+    # nothing else is. Three reasons, all of which have to hold:
+    #
+    # - It is the one branch that is not prose the model wrote for you. A real
+    #   answer *is* the answer; cutting it would hide what you asked for.
+    # - It buries the explanation. A `run_command` whose stdout was a 200-line
+    #   stylesheet put `[stopped: ...]` below two screens of CSS, which is how
+    #   "the summary is missing" came to read as "here is your answer".
+    # - The full text is still in the record above, so nothing is lost — the
+    #   model is given all of it on the next turn and `--resume` restores it.
+    #   That last point is why `cmd_do` does *not* do this: it has no
+    #   transcript, so a preview there would be the only copy.
+    shown = _preview(report.text) if report.salvaged else report.text
+    terminal.write(f"\n{render_mod.render(shown)}\n")
     # Said, not swallowed. A fold that could not happen means every step after
     # it was larger than the last, and the eventual symptom — the provider
     # rejecting the request — reads as the model failing rather than as the
@@ -837,7 +875,7 @@ def run_agent(
     # Only when the report has not already carried it — with nothing to
     # salvage the report *is* the stop message, and saying it twice reads
     # as two separate problems.
-    if outcome.stopped_because and outcome.stopped_because not in report:
+    if outcome.stopped_because and outcome.stopped_because not in report.text:
         terminal.write(f"[stopped: {outcome.stopped_because}]")
     # On screen only, and after the headline rather than instead of it. A
     # provider's raw body is sometimes the only diagnostic there is — a

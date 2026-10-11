@@ -25,6 +25,13 @@ from majordomo.llm import LLMError, Reply, ToolCall
 CFG = config_module.build(config_module.DEFAULTS)
 
 
+def _config_with(**brain):
+    """CFG with one brain field changed. `BrainConfig` is frozen."""
+    from dataclasses import replace
+
+    return replace(CFG, brain=replace(CFG.brain, **brain))
+
+
 @pytest.fixture
 def project(tmp_path):
     (tmp_path / "app.py").write_text('"""An app."""\nVALUE = 1\n', encoding="utf-8")
@@ -358,6 +365,172 @@ def test_a_model_failure_keeps_what_was_done(project):
 
     assert len(outcome.steps) == 1              # the trail survives
     assert "503" in outcome.stopped_because
+
+
+# ---------------------------------------------------------------------------
+# An answer that was never written, and one that was cut off
+#
+# Seen twice in one real session: nine tool calls, then
+# `[no summary — the last thing it got back]` and a dump of babel.config.js.
+# The work had happened; the model never wrote it up and nothing said so.
+#
+# The cause is the reply budget, and reasoning shares it — on a trivial task the
+# agent model spent 206 of 347 completion tokens thinking.
+# ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# The shell is stated, not inferred from punctuation
+#
+# Nothing told the model the platform, so it deduced one from the backslashes in
+# `Project directory: C:\Users\...`. That worked with one model and had the next
+# reach for `tail` — "'tail' is not recognized as an internal or external
+# command" — on a Windows box.
+# ---------------------------------------------------------------------------
+
+
+def _seed_of(config, project):
+    seen = []
+
+    def capture(messages, *_a, **_kw):
+        seen.append(messages)
+        return Reply(text="done", tool_calls=[], raw={}, finish_reason="stop")
+
+    with mock.patch("majordomo.llm.complete_with_tools", capture):
+        agent.run("fix the parser", config, root=project, write=lambda *_: None)
+    return seen[0][1]["content"]
+
+
+def test_the_seed_names_the_shell(project):
+    seed = _seed_of(CFG, project)
+
+    assert f"run_command runs: {tools.shell_name()}" in seed
+    assert "fix the parser" in seed          # and the task still arrives
+
+
+def test_the_stated_shell_is_the_one_that_will_run(project):
+    """A stated shell that disagrees with the real one is worse than the
+    silence it replaces, so the agent asks the module that runs the command
+    rather than deciding for itself."""
+    with mock.patch("majordomo.tools.shell_name", return_value="fish"):
+        seed = _seed_of(CFG, project)
+
+    assert "run_command runs: fish" in seed
+
+
+def test_the_config_can_override_what_is_described(project):
+    config = _config_with(agent_shell="powershell")
+
+    seed = _seed_of(config, project)
+
+    assert "run_command runs: powershell" in seed
+
+
+def test_the_shell_is_part_of_the_seed_head_that_survives_a_fold(project):
+    """It is in the block `compact` rebuilds, not appended after it — so a long
+    task does not forget which shell it is on halfway through."""
+    seed = _seed_of(CFG, project)
+
+    assert seed.index("Project directory:") < seed.index("run_command runs:")
+    assert seed.index("run_command runs:") < seed.index("fix the parser")
+
+
+def test_shell_name_matches_what_subprocess_actually_uses():
+    """Measured rather than assumed, on whichever platform this runs.
+
+    `shell=True` uses COMSPEC on Windows — cmd.exe, not PowerShell — and
+    `/bin/sh` on POSIX, which is not bash.
+    """
+    import os
+    import subprocess
+
+    name = tools.shell_name()
+    if os.name == "nt":
+        assert name.lower() == "cmd.exe"
+        # A cmd builtin works; a PowerShell cmdlet does not.
+        assert subprocess.run(
+            "ver", shell=True, capture_output=True
+        ).returncode == 0
+    else:
+        assert name == "/bin/sh"
+
+
+def test_an_empty_answer_says_the_budget_ran_out(project):
+    """And does not show the reasoning instead. That text is the model muttering
+    to itself — "Let me analyze what this does:" and then trailing off — so
+    presenting it as the report would make an unfinished thought look like a
+    deliberate answer."""
+    cut = Reply(text="", tool_calls=[], raw={}, finish_reason="length")
+
+    with mock.patch("majordomo.llm.complete_with_tools", replies(cut)):
+        outcome = agent.run("build it", CFG, root=project, write=lambda *_: None)
+
+    assert outcome.answer == ""
+    assert "ran out of reply length" in outcome.stopped_because
+    # Says what to do, and says the thing a reader otherwise assumes: the
+    # first person to see "budget" asked whether their daily quota was gone.
+    assert "nothing is used up" in outcome.stopped_because
+
+
+def test_an_empty_answer_for_some_other_reason_is_reported_differently(project):
+    """`length` is the one finish reason that means "ran out of room". Claiming
+    it for a `stop` with empty content would be a confident wrong diagnosis."""
+    empty = Reply(text="", tool_calls=[], raw={}, finish_reason="stop")
+
+    with mock.patch("majordomo.llm.complete_with_tools", replies(empty)):
+        outcome = agent.run("build it", CFG, root=project, write=lambda *_: None)
+
+    assert outcome.stopped_because.startswith("the model returned an empty answer")
+
+
+def test_a_partial_answer_is_kept_and_flagged(project):
+    """A severed answer is still an answer, so it is not thrown away — but it
+    must not read as a finished one."""
+    cut = Reply(
+        text="Here is what I did: I created src/ml/mod",
+        tool_calls=[],
+        raw={},
+        finish_reason="length",
+    )
+
+    with mock.patch("majordomo.llm.complete_with_tools", replies(cut)):
+        outcome = agent.run("build it", CFG, root=project, write=lambda *_: None)
+
+    assert outcome.answer.startswith("Here is what I did")
+    assert "cut off" in outcome.stopped_because
+
+
+def test_a_finished_answer_reports_nothing(project):
+    """The common case must not grow a complaint."""
+    done = Reply(text="All done.", tool_calls=[], raw={}, finish_reason="stop")
+
+    with mock.patch("majordomo.llm.complete_with_tools", replies(done)):
+        outcome = agent.run("build it", CFG, root=project, write=lambda *_: None)
+
+    assert outcome.answer == "All done."
+    assert outcome.stopped_because == ""
+
+
+def test_the_dump_of_a_tool_result_is_now_explained(project):
+    """What actually went wrong on screen. `agent_report` prefers a salvaged
+    tool result over the stop reason, so the babel.config.js listing still
+    arrives — but `run_agent` prints the reason beside it, so it reads as "the
+    summary is missing" rather than as the agent's considered answer."""
+    from majordomo import chat as chat_mod
+
+    cut = Reply(text="", tool_calls=[], raw={}, finish_reason="length")
+
+    with mock.patch(
+        "majordomo.llm.complete_with_tools",
+        replies(tool_reply(call("read_file", path="app.py")), cut),
+    ):
+        outcome = agent.run("read it", CFG, root=project, write=lambda *_: None)
+
+    report = chat_mod.agent_report(outcome)
+    assert "no summary" in report.text                 # the salvaged result, as before
+    assert report.salvaged is True                     # so the screen gets a preview
+    assert outcome.stopped_because not in report.text  # so `run_agent` prints it
+    assert "ran out of reply length" in outcome.stopped_because
 
 
 def test_the_stop_reason_is_one_line_and_the_body_goes_beside_it(project):
@@ -2482,7 +2655,14 @@ def _history(groups=6, result_chars=4000):
     """A seed plus `groups` assistant turns, each with one sizeable result."""
     messages = [
         {"role": "system", "content": agent.SYSTEM},
-        {"role": "user", "content": "Project directory: /p\n\nfix the parser"},
+        {
+            "role": "user",
+            # The real shape, which carries the shell too — the model used to
+            # infer the platform from the backslashes in the path alone.
+            "content": "Project directory: /p\n"
+            "run_command runs: /bin/sh - use its syntax, and no other shell's\n"
+            "\nfix the parser",
+        },
     ]
     for n in range(groups):
         calls = [call("read_file", path=f"f{n}.py")]

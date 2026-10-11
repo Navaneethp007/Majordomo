@@ -78,6 +78,17 @@ TASK_SUMMARY_MARKER = "[Earlier in this task, summarised]"
 #: Folded notes as a chat turn. Written by ``session.compact``.
 SUMMARY_MARKER = "[Earlier in this conversation, summarised]"
 
+#: Appended by ``session.send`` when the provider reported ``finish_reason:
+#: "length"`` — the reply stopped because it ran out of budget, not because the
+#: model had finished.
+#:
+#: A sentence rather than a token on purpose: nothing parses it back, so it has
+#: no control flow to hijack. The *fact* lives in
+#: ``llm.Completion.finish_reason``, a field; this is only how it is said.
+CUT_OFF_NOTICE = (
+    "[cut off here - the reply reached its length limit. Ask for the rest.]"
+)
+
 #: ``Turn.kind`` for the turn ``session.compact`` writes.
 #:
 #: The marker string is for the *model* to read; this is how Python recognises
@@ -189,6 +200,19 @@ MARKERS: tuple[Marker, ...] = (
             "partitioning the seed, which destroyed the task whenever the "
             "literal appeared earlier in it; agent.run now holds the notes as "
             "a local, so this is a label for the model and nothing else."
+        ),
+    ),
+    Marker(
+        CUT_OFF_NOTICE,
+        WRITE_ONLY,
+        defanged=False,
+        exempt_because=(
+            "Written by session.send onto a reply the provider truncated, and "
+            "never matched again — `llm.Completion.finish_reason` is the field "
+            "that carries the fact, and this is only how it is said. A "
+            "conversation that quotes the sentence gets a turn that reads "
+            "oddly and changes no control flow, which is the whole reason it "
+            "is a sentence rather than a token."
         ),
     ),
     Marker(

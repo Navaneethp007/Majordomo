@@ -1142,6 +1142,337 @@ def test_an_empty_body_produces_one_clean_line():
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# A severed reply must not read as a finished one
+#
+# Nothing read `finish_reason`, so a truncated answer arrived looking exactly
+# like a complete one: stored, shown, and replayed to the model as though it had
+# chosen to stop there. Found in a real transcript — a 12,450-character reply
+# ending mid-comment at `const COOLDOWN_MS = 30000; //` — and reproduced against
+# the live model at two budget levels.
+# ---------------------------------------------------------------------------
+
+
+def _scripted(monkeypatch, *pairs):
+    """Reply with each ``(content, finish_reason)`` in turn, recording the asks.
+
+    Returns the list of message lists `_request` was handed, so a test can
+    assert on what the continuation actually sent rather than on its effect.
+    """
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-x")
+    sent: list[list[dict]] = []
+    script = list(pairs)
+
+    def request(messages, _brain, _model, _extra):
+        sent.append(list(messages))
+        content, finish = script[min(len(sent) - 1, len(script) - 1)]
+        return {"message": {"content": content}, "finish_reason": finish}
+
+    monkeypatch.setattr(llm, "_request", request)
+    return sent
+
+
+def test_a_cut_off_reply_is_continued_and_joined(monkeypatch):
+    """The `COOLDOWN_MS` case: announcing the cut is better than hiding it, and
+    getting the rest is better than announcing it."""
+    _scripted(
+        monkeypatch,
+        ("const COOLDOWN_MS = 30000; //", "length"),
+        (" Windows above threshold.", "stop"),
+    )
+
+    completion = llm.complete_detailed(MSG, NO_FALLBACK, "m")
+
+    # Joined with no separator: the cut is mid-token, so these are two halves
+    # of one line rather than two lines.
+    assert completion.text == "const COOLDOWN_MS = 30000; // Windows above threshold."
+    assert completion.truncated is False      # it is whole now
+
+
+def test_the_continuation_says_not_to_start_again(monkeypatch):
+    """Without that instruction a model restarts the line or the paragraph, and
+    the seam shows up twice in the joined text."""
+    sent = _scripted(monkeypatch, ("half", "length"), ("the rest", "stop"))
+
+    llm.complete_detailed(MSG, NO_FALLBACK, "m")
+
+    second = sent[1]
+    assert second[-2] == {"role": "assistant", "content": "half"}
+    assert second[-1]["content"] == llm.CONTINUE_PROMPT
+    assert "not repeat" in llm.CONTINUE_PROMPT
+
+
+def test_continuation_is_bounded(monkeypatch):
+    """The failure being recovered from is "the model kept going", so answering
+    it with an unbounded loop would be answering it with more of the same."""
+    sent = _scripted(monkeypatch, ("more", "length"))
+
+    completion = llm.complete_detailed(MSG, NO_FALLBACK, "m")
+
+    assert len(sent) == llm.MAX_CONTINUATIONS + 1
+    # Still truncated after giving up, so the caller can still say so.
+    assert completion.truncated is True
+    assert completion.text == "more" * (llm.MAX_CONTINUATIONS + 1)
+
+
+def test_an_empty_reply_is_not_continued(monkeypatch):
+    """The important stop condition. When the budget went on reasoning rather
+    than prose there is nothing to continue *from*, and asking again would
+    spend the next budget the same way — that case is `brain.agent_reasoning`'s
+    to fix, not this one's."""
+    sent = _scripted(monkeypatch, ("", "length"))
+
+    completion = llm.complete_detailed(MSG, NO_FALLBACK, "m")
+
+    assert len(sent) == 1
+    assert completion.text == ""
+    assert completion.truncated is True
+
+
+def test_a_finished_reply_asks_nothing_further(monkeypatch):
+    sent = _scripted(monkeypatch, ("a whole answer", "stop"))
+
+    llm.complete_detailed(MSG, NO_FALLBACK, "m")
+
+    assert len(sent) == 1
+
+
+def test_a_finished_completion_does_not(monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-x")
+    monkeypatch.setattr(
+        llm,
+        "_request",
+        lambda *_a, **_kw: {
+            "message": {"content": "a whole answer"},
+            "finish_reason": "stop",
+        },
+    )
+
+    assert llm.complete_detailed(MSG, NO_FALLBACK, "m").truncated is False
+
+
+def test_only_length_counts_as_truncated():
+    """`stop`, `tool_calls` and `content_filter` are also finish reasons, and
+    only one of them means the text is incomplete."""
+    for reason in ("stop", "tool_calls", "content_filter", ""):
+        assert llm.Completion("x", reason).truncated is False
+    assert llm.Completion("x", "length").truncated is True
+
+
+def test_complete_is_the_wrapper_so_the_two_cannot_disagree(monkeypatch):
+    """Two functions composing a completion would eventually differ about what
+    one is — including about the `content: null` normalisation below."""
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-x")
+    monkeypatch.setattr(
+        llm,
+        "_request",
+        lambda *_a, **_kw: {"message": {"content": "same"}, "finish_reason": "length"},
+    )
+
+    assert llm.complete(MSG, NO_FALLBACK, "m") == (
+        llm.complete_detailed(MSG, NO_FALLBACK, "m").text
+    )
+
+
+def test_a_null_content_is_still_normalised(monkeypatch):
+    """Free-tier models return `content: null` on a filtered completion, and
+    returning that verbatim pushed an AttributeError past every caller that
+    guards only against LLMError. The normalisation moved into
+    `complete_detailed`; it must not have been lost on the way."""
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-x")
+    monkeypatch.setattr(
+        llm, "_request", lambda *_a, **_kw: {"message": {"content": None}}
+    )
+
+    assert llm.complete_detailed(MSG, NO_FALLBACK, "m").text == ""
+    assert llm.complete(MSG, NO_FALLBACK, "m") == ""
+
+
+def test_a_tool_reply_carries_the_finish_reason_too(monkeypatch):
+    """The agent path needs it as much as the chat path: this is how an empty
+    summary is told apart from a summary that ran out of room to be written."""
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-x")
+    monkeypatch.setattr(
+        llm,
+        "_request",
+        lambda *_a, **_kw: {"message": {"content": ""}, "finish_reason": "length"},
+    )
+
+    reply = llm.complete_with_tools(MSG, NO_FALLBACK, "m", [])
+
+    assert reply.truncated is True
+    assert reply.text == ""
+
+
+def _tooled(monkeypatch, *responses):
+    """Script `_request` with whole raw responses, for the agent path."""
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-x")
+    sent: list[list[dict]] = []
+    script = list(responses)
+
+    def request(messages, _brain, _model, _extra):
+        sent.append(list(messages))
+        return script[min(len(sent) - 1, len(script) - 1)]
+
+    monkeypatch.setattr(llm, "_request", request)
+    return sent
+
+
+def _call(name="read_file"):
+    return {
+        "id": "c1",
+        "type": "function",
+        "function": {"name": name, "arguments": "{}"},
+    }
+
+
+def test_a_cut_off_summary_is_continued_too(monkeypatch):
+    """The agent's half. A truncated summary is the same defect there: nine tool
+    calls' worth of work and then half a sentence."""
+    _tooled(
+        monkeypatch,
+        {"message": {"content": "I created src/ml/mod"}, "finish_reason": "length"},
+        {"message": {"content": "el.ts and wired it up."}, "finish_reason": "stop"},
+    )
+
+    reply = llm.complete_with_tools(MSG, NO_FALLBACK, "m", [])
+
+    assert reply.text == "I created src/ml/model.ts and wired it up."
+    assert reply.truncated is False
+
+
+def test_a_reply_carrying_tool_calls_is_never_continued(monkeypatch):
+    """The reason the agent's loop is separate rather than shared. A severed
+    `tool_calls[].function.arguments` is a broken JSON blob, and stitching prose
+    onto it would make a call that looks valid and is not — the agent already
+    has a path for a malformed blob, which is to hand it back for correction.
+    """
+    sent = _tooled(
+        monkeypatch,
+        {
+            "message": {"content": "Let me look", "tool_calls": [_call()]},
+            "finish_reason": "length",
+        },
+    )
+
+    reply = llm.complete_with_tools(MSG, NO_FALLBACK, "m", [])
+
+    assert len(sent) == 1
+    assert len(reply.tool_calls) == 1
+    assert reply.text == "Let me look"
+
+
+def test_a_continuation_answered_with_a_tool_call_keeps_both(monkeypatch):
+    """The prose is narration and the call is work; the agent wants both, and
+    the call is left for its next step."""
+    _tooled(
+        monkeypatch,
+        {"message": {"content": "First I will"}, "finish_reason": "length"},
+        {
+            "message": {"content": " check the config.", "tool_calls": [_call()]},
+            "finish_reason": "tool_calls",
+        },
+    )
+
+    reply = llm.complete_with_tools(MSG, NO_FALLBACK, "m", [])
+
+    assert reply.text == "First I will check the config."
+    assert len(reply.tool_calls) == 1
+
+
+def test_an_empty_summary_is_not_continued_on_the_agent_path(monkeypatch):
+    """Same stop condition as the chat path, and the same reason: nothing to
+    continue from, and the next budget would go on reasoning too."""
+    sent = _tooled(
+        monkeypatch, {"message": {"content": ""}, "finish_reason": "length"}
+    )
+
+    reply = llm.complete_with_tools(MSG, NO_FALLBACK, "m", [])
+
+    assert len(sent) == 1
+    assert reply.text == ""
+    assert reply.truncated is True
+
+
+def test_the_agent_continuation_is_bounded_and_still_reports_truncation(monkeypatch):
+    sent = _tooled(
+        monkeypatch, {"message": {"content": "on and on"}, "finish_reason": "length"}
+    )
+
+    reply = llm.complete_with_tools(MSG, NO_FALLBACK, "m", [])
+
+    assert len(sent) == llm.MAX_CONTINUATIONS + 1
+    assert reply.truncated is True
+    assert reply.text == "on and on" * (llm.MAX_CONTINUATIONS + 1)
+
+
+def test_the_agent_path_turns_reasoning_off(monkeypatch):
+    """Measured, not preferred. At a 600-token budget this model spent 717
+    tokens reasoning and wrote zero characters of answer — and both
+    `reasoning: {effort: "low"}` and `reasoning: {max_tokens: 100}` were
+    ignored, producing 764 and 698. Only disabling it worked.
+
+    `enabled: false`, not `exclude: true`: exclude hides the text and still
+    spends the tokens making it, which is the half that matters.
+    """
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-x")
+    seen: dict = {}
+
+    def request(_messages, _brain, _model, extra):
+        seen.update(extra)
+        return {"message": {"content": "ok"}, "finish_reason": "stop"}
+
+    monkeypatch.setattr(llm, "_request", request)
+    llm.complete_with_tools(MSG, NO_FALLBACK, "m", [])
+
+    assert seen["reasoning"] == {"enabled": False}
+
+
+def test_reasoning_can_be_put_back(monkeypatch):
+    """There is a real argument for it — reasoning is plausibly what makes a
+    model good at choosing tools — so it is one config line, not a rewrite."""
+    from dataclasses import replace
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-x")
+    seen: dict = {}
+
+    def request(_messages, _brain, _model, extra):
+        seen.update(extra)
+        return {"message": {"content": "ok"}, "finish_reason": "stop"}
+
+    monkeypatch.setattr(llm, "_request", request)
+    llm.complete_with_tools(
+        MSG, replace(NO_FALLBACK, agent_reasoning=True), "m", []
+    )
+
+    assert "reasoning" not in seen
+
+
+def test_the_reply_budget_comes_from_limits(monkeypatch):
+    """Not a literal in the payload. The reply budget and the history budget
+    share one context window, so `limits` owns the number and writes its
+    reserves as arithmetic on it — two literals in two modules would hand out
+    the same room twice the first time either moved."""
+    from majordomo import limits
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-x")
+    sent = {}
+
+    def post(url, headers=None, json=None, timeout=None):
+        sent.update(json or {})
+        r = mock.MagicMock()
+        r.is_success = True
+        r.status_code = 200
+        r.headers = {}
+        r.json.return_value = {"choices": [{"message": {"content": "ok"}}]}
+        return r
+
+    monkeypatch.setattr(llm, "_post", post)
+    llm.complete(MSG, NO_FALLBACK, "m")
+
+    assert sent["max_tokens"] == limits.MAX_REPLY_TOKENS
+
+
 def test_the_headline_is_exactly_what_the_full_message_starts_with():
     """One source of truth. Two functions composing the same sentence is how
     the headline and the message come to disagree about what failed — so

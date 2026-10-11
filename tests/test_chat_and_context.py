@@ -27,6 +27,31 @@ CFG = config_module.build(config_module.DEFAULTS)
 NOW = datetime(2026, 9, 1, tzinfo=timezone.utc)
 
 
+def _completing(reply="An answer.", notes="notes", finish_reason="", raises=None):
+    """Patch both completion seams, saying which is which.
+
+    There are two now. `compact` calls `llm.complete` — the reducer model,
+    writing notes — and `send` calls `llm.complete_detailed`, because it needs
+    `finish_reason` to tell a reply the model finished from one the provider
+    severed. A single `side_effect` list used to cover both by call order, which
+    worked and quietly conflated two different roles; naming them means a test
+    that cares about the reply cannot accidentally be asserting on the summary.
+    """
+    from contextlib import ExitStack
+
+    from majordomo import llm
+
+    stack = ExitStack()
+    stack.enter_context(mock.patch("majordomo.llm.complete", return_value=notes))
+    detailed = (
+        {"side_effect": raises}
+        if raises is not None
+        else {"return_value": llm.Completion(reply, finish_reason)}
+    )
+    stack.enter_context(mock.patch("majordomo.llm.complete_detailed", **detailed))
+    return stack
+
+
 @pytest.fixture
 def populated():
     """Two memories and two activity events in the isolated home."""
@@ -211,7 +236,7 @@ def test_an_empty_summary_is_not_treated_as_a_fold():
 
 def test_send_appends_both_turns():
     session = chat.Session(system="SYS")
-    with mock.patch("majordomo.llm.complete", return_value="An answer."):
+    with _completing(reply="An answer."):
         assert chat.send(session, "A question.", CFG) == "An answer."
 
     assert [t.role for t in session.turns] == ["user", "assistant"]
@@ -223,16 +248,55 @@ def test_a_failed_send_removes_the_unanswered_turn():
     from majordomo.llm import LLMError
 
     session = chat.Session(system="SYS")
-    with mock.patch("majordomo.llm.complete", side_effect=LLMError("503")):
+    with _completing(raises=LLMError("503")):
         with pytest.raises(chat.ChatFailed):
             chat.send(session, "A question.", CFG)
 
     assert session.turns == []
 
 
-def test_an_empty_reply_is_labelled_rather_than_stored_blank():
+def test_a_cut_off_reply_says_so_on_screen_and_in_the_record():
+    """Both, because "what is stored is what you were shown" is the rule this
+    module is arranged around — and because the model sees this turn again next
+    time, where "I was cut off" is useful context rather than noise.
+
+    Not hypothetical: a 12,450-character reply in a real conversation ended
+    mid-comment at `const COOLDOWN_MS = 30000; //` and nothing mentioned it, so
+    the next message carried on as though the answer were complete.
+    """
     session = chat.Session(system="SYS")
-    with mock.patch("majordomo.llm.complete", return_value=None):
+
+    with _completing(reply="const COOLDOWN_MS = 30000; //", finish_reason="length"):
+        shown = chat.send(session, "write the debouncer", CFG)
+
+    assert markers.CUT_OFF_NOTICE in shown
+    assert session.turns[-1].content == shown      # shown and stored agree
+    assert session.log[-1].content == shown
+
+
+def test_a_finished_reply_is_left_alone():
+    session = chat.Session(system="SYS")
+
+    with _completing(reply="A complete answer.", finish_reason="stop"):
+        shown = chat.send(session, "q", CFG)
+
+    assert shown == "A complete answer."
+    assert markers.CUT_OFF_NOTICE not in shown
+
+
+def test_the_notice_is_plain_ascii():
+    """It goes through `safe_print` to a console that may be cp437, and through
+    `render.render`, which consumes backticks and asterisks."""
+    assert markers.CUT_OFF_NOTICE.isascii()
+    assert "`" not in markers.CUT_OFF_NOTICE
+    assert "**" not in markers.CUT_OFF_NOTICE
+
+
+def test_an_empty_reply_is_labelled_rather_than_stored_blank():
+    """`content: null` is normalised to "" by `complete_detailed` — see
+    `test_llm.py` — so what reaches here is the empty string."""
+    session = chat.Session(system="SYS")
+    with _completing(reply=""):
         assert chat.send(session, "q", CFG) == "(empty response)"
 
 
@@ -622,7 +686,7 @@ def test_a_failed_compaction_is_recorded_rather_than_discarded():
     config = small_threshold(10)
     session = chat.Session(system="SYS", turns=[])
 
-    with mock.patch("majordomo.llm.complete", side_effect=["", "reply"]):
+    with _completing(notes="", reply="reply"):
         chat.send(session, "x" * 400, config)
 
     assert session.compaction_failed is True
@@ -634,7 +698,7 @@ def test_a_successful_compaction_clears_the_flag():
                                                 sized("user", 50), sized("assistant", 50)])
     session.compaction_failed = True
 
-    with mock.patch("majordomo.llm.complete", side_effect=["notes", "reply"]):
+    with _completing(notes="notes", reply="reply"):
         chat.send(session, "next", config)
 
     assert session.compaction_failed is False
@@ -659,7 +723,7 @@ def test_compaction_does_not_destroy_the_saved_transcript(tmp_path):
     config = small_threshold(10)
     session = chat.Session(system="SYS", path=tmp_path / "c.jsonl")
 
-    with mock.patch("majordomo.llm.complete", side_effect=["reply one", "notes", "reply two"]):
+    with _completing(notes="notes", reply="reply two"):
         chat.send(session, "a very long pasted file " * 50, config)
         chat.save(session)
         chat.send(session, "and a follow-up", config)
@@ -788,6 +852,103 @@ def test_an_agent_that_stopped_early_is_still_recorded(tmp_path):
 # replayed to the model on the next turn, restored by `--resume`, and handed to
 # `/build`'s brief and the memory proposer.
 # ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# A salvaged tool result is previewed on screen and kept whole in the record
+#
+# A real run ended with no summary and a `run_command` whose stdout was a
+# 200-line stylesheet. `agent_report` prefers that over saying nothing — the
+# command had succeeded, so the work was real — but it put `[stopped: ...]`
+# below two screens of CSS, which is how "the summary is missing" came to read
+# as "here is your answer".
+# ---------------------------------------------------------------------------
+
+
+def _long_tool_result(lines=60) -> str:
+    from majordomo import agent as agent_module
+
+    body = "exit code 0\nstdout:\n" + "\n".join(
+        f"  marker{n}: 'value';" for n in range(lines)
+    )
+    return agent_module.Outcome(
+        steps=[agent_module.Step("run_command", {}, body)],
+        stopped_because="the model ran out of reply length before writing a summary",
+    )
+
+
+def test_a_salvaged_result_is_previewed_on_screen(tmp_path):
+    session = chat.Session(system="SYS", path=tmp_path / "c.jsonl")
+
+    with mock.patch("majordomo.agent.run", return_value=_long_tool_result()):
+        _, written = handle("/agent carry on", session)
+
+    assert "more lines" in written          # the `_preview` idiom, with a count
+    assert "marker0" in written             # you still see what it is
+    assert "marker59" not in written        # but not all sixty
+
+
+def test_the_record_keeps_the_whole_thing(tmp_path):
+    """Which is the answer to "does the model still get it?" — yes. The stored
+    turn is complete, so the next turn's context and `--resume` both have it.
+    During the run it never mattered anyway: `agent.run` puts the full
+    `step.result` in the `role: "tool"` message, so the agent model always saw
+    all of it. This only ever concerned what the *conversation* remembers.
+    """
+    session = chat.Session(system="SYS", path=tmp_path / "c.jsonl")
+
+    with mock.patch("majordomo.agent.run", return_value=_long_tool_result()):
+        handle("/agent carry on", session)
+
+    stored = chat.load_turns(session.path)[-1].content
+    assert "marker59" in stored
+    assert "more lines" not in stored
+    assert stored == session.turns[-1].content    # context and record agree
+
+
+def test_the_stop_reason_is_not_buried_under_the_dump(tmp_path):
+    """The actual complaint. Previously the explanation arrived after two
+    screens of stylesheet."""
+    session = chat.Session(system="SYS", path=tmp_path / "c.jsonl")
+
+    with mock.patch("majordomo.agent.run", return_value=_long_tool_result()):
+        _, written = handle("/agent carry on", session)
+
+    body, _, tail = written.rpartition("ran out of reply length")
+    assert tail is not None
+    assert body.count("\n") < 20           # the reason is near the top, not buried
+
+
+def test_a_real_answer_is_never_previewed(tmp_path):
+    """It is prose the model wrote for you. Cutting it would hide the answer —
+    which is the whole point of the `salvaged` field rather than a length test.
+    """
+    from majordomo import agent as agent_module
+
+    long_answer = "\n".join(f"step {n}: done" for n in range(60))
+    session = chat.Session(system="SYS", path=tmp_path / "c.jsonl")
+
+    with mock.patch(
+        "majordomo.agent.run",
+        return_value=agent_module.Outcome(answer=long_answer),
+    ):
+        _, written = handle("/agent carry on", session)
+
+    assert "step 59" in written
+    assert "more lines" not in written
+
+
+def test_salvaged_is_a_field_not_a_prefix_match():
+    """`text.startswith("[no summary")` would be reading a label back out of the
+    string that formatted it in — the shape `Turn.kind` exists to avoid. A user
+    whose answer happens to begin that way must not be previewed."""
+    from majordomo import agent as agent_module
+
+    report = chat.agent_report(
+        agent_module.Outcome(answer="[no summary - the last thing it got back]\n\nx")
+    )
+
+    assert report.salvaged is False
 
 
 def test_the_providers_raw_body_stays_out_of_the_saved_transcript(tmp_path):

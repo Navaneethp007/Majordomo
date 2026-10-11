@@ -47,6 +47,20 @@ def activity_fetched_path() -> Path:
     return majordomo_home() / "activity.fetched"
 
 
+def models_cache_path() -> Path:
+    """Context windows read from the provider's model registry.
+
+    A cache rather than configuration: the window is a fact about the model, so
+    the only reason to keep a copy is to avoid asking again on every run. Safe
+    to delete at any time — a missing file means one more HTTP request.
+
+    Under ``majordomo_home()`` like everything else, which also means the
+    autouse ``isolated_home`` fixture puts it in a temp directory for every
+    test without any of them having to know it exists.
+    """
+    return majordomo_home() / "models.json"
+
+
 def memory_dir() -> Path:
     """One file per remembered fact. See ``majordomo.memory``."""
     return majordomo_home() / "memory"

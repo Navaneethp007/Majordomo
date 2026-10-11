@@ -1544,6 +1544,29 @@ def edit_file(
     return f"Edited {path}"
 
 
+def shell_name() -> str:
+    """What ``run_command``'s ``shell=True`` actually invokes.
+
+    Owned here because this is the module that runs it — the agent states this
+    to the model, and a *stated* shell that differs from the real one is worse
+    than saying nothing, which is where this started: nothing told the model the
+    platform at all. It inferred one from the backslashes in
+    ``Project directory: C:\\Users\\...``, which worked with one model and had
+    the next reach for ``tail``.
+
+    Asked rather than assumed, because on both platforms the answer is not what
+    a reader expects:
+
+    - On Windows ``shell=True`` runs ``COMSPEC`` — **cmd.exe**, not PowerShell.
+      Measured: ``ver`` works, ``Get-Date`` is "not recognized".
+    - On POSIX it runs ``/bin/sh``, **not bash**. So a bashism fails there too,
+      and naming "bash" would invite exactly that.
+    """
+    if os.name == "nt":
+        return Path(os.environ.get("COMSPEC") or "cmd.exe").name
+    return "/bin/sh"
+
+
 def run_command(root: Path, command: FromModel = "", **_ignored) -> str:
     # Same guard as write_file and edit_file. A list here would reach
     # subprocess with shell=True and fail somewhere less legible.

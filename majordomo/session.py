@@ -52,7 +52,7 @@ from majordomo.config import Config
 
 # Re-exported; see `markers` for the registry of what each one owes.
 from majordomo import markers
-from majordomo.markers import SUMMARY_MARKER  # noqa: F401
+from majordomo.markers import CUT_OFF_NOTICE, SUMMARY_MARKER  # noqa: F401
 from majordomo.paths import chats_dir
 
 #: Turns kept verbatim when compacting. Enough that the immediate thread of the
@@ -197,7 +197,13 @@ def estimate_tokens(session: Session) -> int:
 
 
 def needs_compaction(session: Session, config: Config) -> bool:
-    return estimate_tokens(session) > config.brain.chat_compact_threshold_tokens
+    # Through `limits` rather than off the config field: `0` there means "derive
+    # it from the model's context window", and this is one of the two places
+    # that must not see the sentinel. Memoised per process, so reading it here
+    # once per message costs nothing after the first.
+    from majordomo import limits
+
+    return estimate_tokens(session) > limits.chat_threshold(config)
 
 
 def _recent_to_keep(session: Session, config: Config) -> int:
@@ -207,7 +213,13 @@ def _recent_to_keep(session: Session, config: Config) -> int:
     threshold. Half rather than all of it because compacting down to exactly the
     limit means compacting again on the very next message.
     """
-    budget = max(config.brain.chat_compact_threshold_tokens // 2, 1)
+    # The same number `needs_compaction` triggers on, halved. A limit has to be
+    # expressed in the units of its trigger: taking the derived value here and
+    # the raw field there would mean folding against one number and measuring
+    # against another.
+    from majordomo import limits
+
+    budget = max(limits.chat_threshold(config) // 2, 1)
     kept = 0
     used = 0
     for turn in reversed(session.turns):
@@ -347,7 +359,7 @@ def send(session: Session, text: str, config: Config, kind: str = "") -> str:
         kind: recorded on the turn, for content whose origin cannot be read back
             out of it. See ``Turn.kind``.
     """
-    from majordomo.llm import LLMError, MissingApiKey, complete
+    from majordomo.llm import LLMError, MissingApiKey, complete_detailed
 
     asked_at = _now()
     session.turns.append(Turn(role="user", content=text, at=asked_at, kind=kind))
@@ -360,7 +372,9 @@ def send(session: Session, text: str, config: Config, kind: str = "") -> str:
         session.compaction_failed = not compact(session, config)
 
     try:
-        reply = complete(session.messages(), config.brain, config.brain.chat_model)
+        completion = complete_detailed(
+            session.messages(), config.brain, config.brain.chat_model
+        )
     except (LLMError, MissingApiKey) as exc:
         # MissingApiKey is a bare Exception, not an LLMError. `cmd_do` and
         # `/agent` were both given guards; this — every ordinary message you
@@ -371,7 +385,18 @@ def send(session: Session, text: str, config: Config, kind: str = "") -> str:
         session.turns.pop()
         raise ChatFailed(str(exc)) from exc
 
-    cleaned = (reply or "").strip() or "(empty response)"
+    cleaned = (completion.text or "").strip() or "(empty response)"
+    if completion.truncated:
+        # Said, and stored, because "what is stored is what you were shown" is
+        # the rule this module is arranged around — and because the model sees
+        # this turn again next time, where "I was cut off" is useful context
+        # rather than noise.
+        #
+        # This is not hypothetical: a 12,450-character reply in a real
+        # conversation here ended mid-comment at `const COOLDOWN_MS = 30000; //`
+        # and nothing mentioned it, so the next message carried on as though
+        # the answer had been complete.
+        cleaned += f"\n\n{CUT_OFF_NOTICE}"
     answer = Turn(role="assistant", content=cleaned, at=_now())
     session.turns.append(answer)
     # Appended only now, so a failed call leaves nothing half-written.
@@ -582,7 +607,13 @@ def new_session(
     one continues the most recent.
     """
     from majordomo import context as context_mod
-    from majordomo import prompts
+    from majordomo import limits, prompts
+
+    # Resolved once, here, where a conversation begins. Every later read — once
+    # per message in `needs_compaction` — is a dict hit, so a registry lookup
+    # cannot land between two turns the user is waiting on. Warmed before the
+    # resume check below, which is itself a caller.
+    limits.chat_threshold(config)
 
     ctx = context_mod.build(config)
     system = prompts.build_chat_system_prompt(ctx.render())

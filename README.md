@@ -17,6 +17,10 @@ uv tool install majordomo-cli
 mj
 ```
 
+`pip install majordomo-cli` works the same way if you would rather. Either gives you
+the `mj` command; the distribution is `majordomo-cli` because `majordomo` is taken on
+PyPI and `mj` is refused as a project name.
+
 That is the whole thing. The first `mj` configures itself — a model to talk to, and
 optionally the Claude Code hooks and a spoken briefing on wake — and then drops you
 straight into the conversation. Every `mj` after that just opens it, with a line telling
@@ -66,9 +70,25 @@ briefing's rules, but it works end to end. See `api_key_env: ""` in the example 
 Every setting has a default, so there is nothing you must write:
 
 ```
-mj config           what is in force right now, and which model does what
-mj config --init    write an annotated ~/.majordomo/config.yml to edit
-mj setup            go through first-run setup again
+mj config                     what is in force right now, and why each value is that
+mj config --list              every setting you can change, with its default
+mj config --set KEY=VALUE     change one, without opening the file
+mj config --init              write an annotated ~/.majordomo/config.yml to edit
+mj setup                      go through first-run setup again
+```
+
+`--set` edits the line and leaves the rest of the file alone, comments included —
+and it refuses a key that does not exist rather than writing one nothing reads:
+
+```
+$ mj config --set brain.agent_reasoning=false
+brain.agent_reasoning: True -> False
+  written to ~/.majordomo/config.yml
+  previous version kept as config.20261011-134729.yml.bak
+
+$ mj config --set brain.agent_resoning=false
+error: no setting called 'brain.agent_resoning'
+  `mj config --list` shows every setting.
 ```
 
 API keys go in `~/.majordomo/.env`. The config file names environment *variables*, never
@@ -129,9 +149,70 @@ No endpoints found for dots-studio/dots-3-note-preview:free
   Edit ~/.majordomo/config.yml — `mj config` lists all six roles.
 ```
 
+Better than hearing about it afterwards: OpenRouter publishes a withdrawal date per
+model, and `mj config` shows it beside the role, so a model that is going says so
+while there is still time to move.
+
+```
+  Models, by role:
+    chat      dots-studio/dots-3-note-preview:free   expires 2026-12-31 (80 days)
+                mj ask, mj chat
+    agent     cohere/north-mini-code:free
+                mj do, /agent
+```
+
+Nothing is shown for a model with no date, which is most of them — a column saying
+"expires: never" on every row teaches you to stop reading it. Under 30 days it says
+`EXPIRES in 12 days`.
+
+The same place reports today's free allowance, because on a free tier it is **one pool
+shared by every `:free` model on the account**, not a per-model quota — and one agent
+step is one request, so a single task can spend a fifth of a day:
+
+```
+  free today 0 of 50 requests left  — wait for the reset, or add credits
+             shared by every :free model; one agent step is one request
+```
+
+Both are OpenRouter's own API, so neither appears if you point `base_url` somewhere
+else — and your model names are never sent to OpenRouter when you do.
+
 Setup does not ask you to pick models. Choosing between model ids is not a question
 anyone can answer in their first minute, and it is the same "know what you want before you
 arrive" problem the single front door removes.
+
+### Three settings worth knowing about
+
+```
+mj config --set brain.agent_reasoning=true     let the agent's model think first
+mj config --set brain.agent_shell=powershell   what the agent is told it runs
+mj config --set brain.chat_compact_threshold_tokens=64000
+```
+
+**`agent_reasoning` is off,** and that is measured rather than preferred. Reasoning text
+comes out of the same reply budget the answer does, and Majordomo discards it — nothing
+reads it. Against `cohere/north-mini-code:free` at a 600-token budget: thinking on spent
+717 tokens reasoning and wrote **0 characters** of answer; thinking off wrote 2,541. Both
+documented ways of asking a model to think *less* were ignored by the provider. Turn it
+back on if the agent's tool choices get worse — that is the trade.
+
+**`agent_shell` is detected,** and only needs setting if the detected answer is not the
+one you want described. It is `COMSPEC` on Windows — `cmd.exe`, not PowerShell — and
+`/bin/sh` elsewhere, which is not bash. It changes what the model is *told*, not what
+runs, so a value that disagrees with the real shell is worse than leaving it empty.
+
+**The compaction thresholds are `0`, meaning "work it out from the model's context
+window."** A context window is a fact about your model, so a number written down here
+stops being true the next time you change models. Any non-zero value is used exactly as
+written. `mj config` says which of the three you are getting:
+
+```
+  History folding:
+    chat      128,000 tokens
+                derived from a 512,000-token window
+    agent      60,000 tokens
+                set in your config
+```
 
 [majordomo/config.example.yml](majordomo/config.example.yml) explains every setting.
 
@@ -352,6 +433,8 @@ Setup offers the two that touch your machine. These are the manual equivalents:
 
 ```
 mj config                 what is configured, and which model does what
+  --list                  every setting you can change, with its default
+  --set KEY=VALUE         change one, keeping the rest of the file as it was
   --init                  write an annotated config file to edit
 mj mic                    measure your microphone, to tune voice input
 mj install-hooks          make Claude Code report session state
