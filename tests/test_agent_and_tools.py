@@ -162,6 +162,116 @@ def test_read_file_numbers_lines(project):
     assert "1  " in out and "An app." in out
 
 
+# ---------------------------------------------------------------------------
+# Reading part of a file, and why the parameter had to exist
+#
+# On 2026-10-12 two agent runs looped. `read_file` declared only `path`, while
+# the truncation notice said "Narrow the request — a line range, a tighter
+# pattern — to see more". The model obeyed, sent `line_range=[220, 280]`, the
+# argument fell into `**_ignored`, the whole file came back truncated
+# identically, and the model widened the range thirteen times until the turn
+# cap. The tool instructed the loop and then hid the evidence.
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def numbered(tmp_path):
+    """A 40-line file, so a window is distinguishable from the whole thing."""
+    (tmp_path / "f.ts").write_text(
+        "\n".join(f"line {n}" for n in range(1, 41)), encoding="utf-8"
+    )
+    return tmp_path
+
+
+def test_a_window_is_read_and_numbered_from_its_real_position(numbered):
+    """Never renumbered from 1. `edit_file` matches on exact text, so a model
+    reasoning about "line 3" of a window would mean a different line to
+    everyone else."""
+    out = tools.read_file(numbered, path="f.ts", from_line=20, to_line=24)
+
+    assert "   20  line 20" in out
+    assert "   24  line 24" in out
+    assert "line 19" not in out and "line 25" not in out
+    assert "(lines 20-24 of 40)" in out
+
+
+def test_the_shape_the_model_actually_sends_is_accepted(numbered):
+    """`line_range=[220, 280]` is what it sent thirteen times. Coerced for the
+    reason `_argv` strips a leading "git" — a model will send it about half the
+    time, and a two-element list of numbers has exactly one reading."""
+    aliased = tools.read_file(numbered, path="f.ts", line_range=[20, 24])
+    declared = tools.read_file(numbered, path="f.ts", from_line=20, to_line=24)
+
+    assert aliased == declared
+
+
+def test_the_alias_is_not_reported_as_ignored():
+    """It is honoured, so correcting it would be a correction of something that
+    worked — which is how a useful note becomes noise the model skips."""
+    assert tools.unknown_arguments("read_file", {"path": "x", "line_range": [1, 2]}) == []
+
+
+def test_a_window_past_the_end_says_so(numbered):
+    """The loop in one assertion. Widening a range used to return the same
+    bytes with nothing saying why."""
+    out = tools.read_file(numbered, path="f.ts", from_line=200, to_line=300)
+
+    assert "the file ends at 40" in out
+
+
+def test_an_open_ended_window_runs_to_the_end(numbered):
+    out = tools.read_file(numbered, path="f.ts", from_line=38)
+
+    assert "   40  line 40" in out
+    assert "line 37" not in out
+
+
+@pytest.mark.parametrize(
+    "kwargs, expected",
+    [
+        ({"from_line": "abc"}, "must be a line number"),
+        ({"from_line": 0}, "starts at 1"),
+        ({"from_line": 10, "to_line": 5}, "is before"),
+        ({"line_range": [1]}, "two numbers"),
+        ({"line_range": "20-24"}, "two numbers"),
+    ],
+)
+def test_a_bad_window_is_an_error_the_model_can_read(numbered, kwargs, expected):
+    """A string, never an exception — `tools.py`'s stated contract. And it names
+    the parameter, as `write_file` and `_argv` do."""
+    out = tools.read_file(numbered, path="f.ts", **kwargs)
+
+    assert out.startswith("ERROR")
+    assert expected in out
+
+
+def test_a_numeric_string_is_accepted(numbered):
+    """A model sends "20" as often as 20, and that has one reading."""
+    assert tools.read_file(numbered, path="f.ts", from_line="20", to_line="21") == (
+        tools.read_file(numbered, path="f.ts", from_line=20, to_line=21)
+    )
+
+
+def test_no_window_still_reads_the_whole_file(numbered):
+    out = tools.read_file(numbered, path="f.ts")
+
+    assert "    1  line 1" in out and "   40  line 40" in out
+    assert "(lines" not in out            # no slice note when nothing was sliced
+
+
+def test_a_document_says_it_has_no_lines_to_range_over(tmp_path):
+    """Extracted text is prose with no numbering, so honouring the window is
+    impossible — and quietly ignoring it hands back something that looks like
+    the slice that was asked for."""
+    from unittest import mock as _mock
+
+    (tmp_path / "paper.pdf").write_bytes(b"%PDF-1.4 fake")
+    with _mock.patch("majordomo.documents.can_extract", return_value=True):
+        out = tools.read_file(tmp_path, path="paper.pdf", from_line=5, to_line=9)
+
+    assert "no line numbers to range over" in out
+
+
 def test_read_file_reports_a_miss_rather_than_raising(project):
     assert "ERROR: no file" in tools.read_file(project, path="nope.py")
 
@@ -685,6 +795,64 @@ def test_the_loop_records_what_the_gate_decided(project):
 
 def test_every_tool_has_a_handler():
     assert set(tools.TOOLS) == set(tools.HANDLERS)
+
+
+def test_every_declared_parameter_is_one_the_handler_accepts():
+    """The cross-check that did not exist, and whose absence is why a schema
+    could diverge from its handler unnoticed.
+
+    `**_ignored` means a handler never complains about an argument it was
+    declared to take and does not use, so this is the only thing that can
+    notice. Checked against the signature rather than by calling, because
+    calling would need plausible values for eight tools.
+    """
+    import inspect
+
+    for name, tool in tools.TOOLS.items():
+        accepts = set(inspect.signature(tools.HANDLERS[name]).parameters)
+        for parameter in tools.declared(name):
+            assert parameter in accepts, f"{name} declares {parameter!r} and cannot take it"
+
+
+def test_an_argument_the_tool_does_not_take_is_named(project):
+    """The fix for the *class* of loop rather than for one parameter.
+
+    An unknown argument used to vanish into `**_ignored`, so the call looked
+    like it had worked. The model sent `line_range`, got the whole file, decided
+    its range was too narrow, and widened it thirteen times.
+    """
+    with mock.patch(
+        "majordomo.llm.complete_with_tools",
+        replies(tool_reply(call("read_file", path="app.py", offset=5)), final("ok")),
+    ):
+        outcome = agent.run("read it", CFG, root=project, write=lambda *_: None)
+
+    result = outcome.steps[0].result
+    assert "VALUE = 1" in result                      # the work still happened
+    assert "`offset` was ignored" in result           # and the model was told
+    assert "read_file takes: path, from_line, to_line" in result
+
+
+def test_the_names_offered_come_from_the_schema_not_the_signature():
+    """The schema is what the model was shown, so an answer about what it
+    should have sent has to be about the contract it was given. `read_file`
+    accepts `line_range` without declaring it, and must not advertise it."""
+    assert tools.declared("read_file") == ["path", "from_line", "to_line"]
+
+
+def test_a_failed_call_is_not_also_lectured_about_its_arguments(project):
+    """An ERROR already says what to fix. Appending a second complaint to it
+    buries the first."""
+    out = tools.read_file(project, path="nope.py")
+    assert out.startswith("ERROR")
+
+    with mock.patch(
+        "majordomo.llm.complete_with_tools",
+        replies(tool_reply(call("read_file", path="nope.py", offset=5)), final("ok")),
+    ):
+        outcome = agent.run("read it", CFG, root=project, write=lambda *_: None)
+
+    assert "ignored" not in outcome.steps[0].result
 
 
 def test_schemas_are_the_shape_the_api_wants():

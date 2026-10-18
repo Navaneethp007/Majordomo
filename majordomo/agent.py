@@ -721,4 +721,21 @@ def _run_one(call, project: Path, confirm, write) -> Step:
     except Exception as exc:  # pragma: no cover - defensive
         result = f"ERROR: {call.name} failed: {exc}"
 
+    # Said, not swallowed — and this is the fix for a *class* of failure rather
+    # than for one argument.
+    #
+    # Every handler ends in `**_ignored`, so an argument the tool does not take
+    # vanished without trace. On 2026-10-12 the model sent
+    # `read_file(line_range=[220, 280])`, got the whole file back because the
+    # argument was dropped, concluded its range had been too narrow, and widened
+    # it thirteen times until the turn cap. The call *looked* like it had worked.
+    #
+    # The schema is the source of truth rather than the signature, because the
+    # schema is what the model was shown — so this names exactly the contract it
+    # was given. `_ignored` stays as the mechanism; what changes is that the
+    # result now says what fell into it.
+    dropped = tools.unknown_arguments(call.name, call.arguments)
+    if dropped and not result.startswith("ERROR"):
+        result += f"\n({tools.describe_unknown(call.name, dropped)})"
+
     return Step(call.name, call.arguments, result, gated=gated)

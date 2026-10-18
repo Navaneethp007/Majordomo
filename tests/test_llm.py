@@ -906,6 +906,96 @@ def test_a_real_retry_after_header_beats_the_body():
     assert llm._worth_waiting(response) is True
 
 
+# ---------------------------------------------------------------------------
+# The reset stamp, wherever it is and whatever unit it is in
+#
+# `_reset_seconds` read `retry-after` from the headers but searched only the
+# *body* for `x-ratelimit-reset`. With the stamp in the headers — which is the
+# conventional location, and what this module's own incident note quotes — it
+# returned None and `_rate_limit_wait` fell back to 30 seconds while its
+# docstring claimed to use "the stamp it stated".
+# ---------------------------------------------------------------------------
+
+
+def test_a_stamp_in_a_real_header_is_read():
+    """OpenRouter puts it in the body, but the header is where the convention
+    puts it — so any other provider's limit hit the default silently."""
+    response = response_of(429, "{}", {"X-RateLimit-Reset": stamp_in(25)})
+
+    seconds = llm._reset_seconds(response)
+
+    assert seconds is not None and 20 < seconds <= 25
+
+
+def test_the_wait_now_really_comes_from_a_header_stamp():
+    """The reported symptom, as an assertion."""
+    response = response_of(429, "{}", {"X-RateLimit-Reset": stamp_in(25)})
+
+    assert llm._rate_limit_wait(response) != 30.0        # not the fallback
+    assert 25 <= llm._rate_limit_wait(response) <= 27
+
+
+@pytest.mark.parametrize(
+    "shape, raw",
+    [
+        ("epoch milliseconds, as OpenRouter sends", lambda s: str(int((time.time() + s) * 1000))),
+        ("epoch seconds, as GitHub sends", lambda s: str(int(time.time() + s))),
+        ("a plain delta, as others send", lambda s: str(s)),
+    ],
+)
+def test_every_unit_the_header_comes_in_is_understood(shape, raw):
+    """`X-RateLimit-Reset` has no agreed unit, and guessing wrong is not a near
+    miss: reading epoch *seconds* as milliseconds puts the reset in 1973, which
+    clamps to 0.0 and waits not at all — worse than having no stamp."""
+    response = response_of(429, "{}", {"X-RateLimit-Reset": raw(25)})
+
+    seconds = llm._reset_seconds(response)
+
+    assert seconds is not None, shape
+    assert 20 < seconds <= 26, f"{shape}: got {seconds}"
+
+
+def test_the_header_and_the_body_are_read_the_same_way():
+    """One interpretation for both locations — two would eventually disagree
+    about what a number means."""
+    ms = stamp_in(25)
+    from_header = llm._reset_seconds(response_of(429, "{}", {"X-RateLimit-Reset": ms}))
+    from_body = llm._reset_seconds(
+        response_of(429, '{"error":{"metadata":{"headers":{"X-RateLimit-Reset":"%s"}}}}' % ms)
+    )
+
+    assert from_header is not None and from_body is not None
+    assert abs(from_header - from_body) < 1.0
+
+
+def test_retry_after_still_beats_a_reset_header():
+    """A protocol answer over a convention."""
+    response = response_of(
+        429, "{}", {"retry-after": "7", "X-RateLimit-Reset": stamp_in(600)}
+    )
+
+    assert llm._reset_seconds(response) == 7.0
+
+
+def test_an_unreadable_header_falls_through_to_the_body():
+    """A header that says nothing usable must not shadow a body that does."""
+    response = response_of(
+        429,
+        '{"error":{"metadata":{"headers":{"X-RateLimit-Reset":"%s"}}}}' % stamp_in(25),
+        {"X-RateLimit-Reset": "tomorrow"},
+    )
+
+    seconds = llm._reset_seconds(response)
+
+    assert seconds is not None and 20 < seconds <= 25
+
+
+def test_a_past_header_stamp_still_means_the_limit_lifted():
+    assert llm._reset_seconds(
+        response_of(429, "{}", {"X-RateLimit-Reset": stamp_in(-3600)})
+    ) == 0.0
+
+
 @pytest.mark.parametrize(
     "key", ["X-RateLimit-Reset", "x-ratelimit-reset", "X-Ratelimit-Reset"]
 )
@@ -934,6 +1024,180 @@ def test_a_rename_that_still_reads_as_daily_is_caught():
 def test_one_models_pool_is_not_an_account_cap():
     """A model busy for ten minutes is a good reason to try the fallback."""
     assert llm._daily_limit(limited("provider busy", headers={"retry-after": "600"})) == ""
+
+
+# ---------------------------------------------------------------------------
+# The third flavour of 429: account-wide, and short
+#
+# The two axes above were "will waiting help?" (the reset distance) and "will
+# another model help?" (whose limit it is). Every case fitted one corner until
+# the per-minute free-tier limit, which answers **yes** to the first and **no**
+# to the second — it clears in seconds, and the pool is the account's, so the
+# fallback shares it exactly.
+#
+# Measured from a real 429 during an agent run on 2026-10-12. What it cost:
+# `_worth_waiting` called the 25-second reset waitable, `_retry_after` never
+# reads that stamp and caps at MAX_BACKOFF_SECONDS, so the call spent six
+# requests and three seconds of sleep — and each of those six counted against
+# the very allowance it was waiting out.
+# ---------------------------------------------------------------------------
+
+PER_MINUTE = "Rate limit exceeded: free-models-per-min. "
+
+
+def per_minute(reset_in: float | None = 25.0):
+    """The real 2026-10-12 body, including `limit_source`."""
+    import json as _json
+
+    metadata: dict = {"limit_source": "openrouter_free_tier_per_minute"}
+    if reset_in is not None:
+        metadata["headers"] = {
+            "X-RateLimit-Limit": "20",
+            "X-RateLimit-Remaining": "0",
+            "X-RateLimit-Reset": stamp_in(reset_in),
+        }
+    return response_of(
+        429,
+        _json.dumps({"error": {"message": PER_MINUTE, "code": 429, "metadata": metadata}}),
+    )
+
+
+def test_a_per_minute_limit_is_recognised():
+    assert llm._per_minute(per_minute()) is True
+
+
+def test_a_daily_cap_is_not_a_per_minute_limit():
+    """`per-day` does not substring-match `per-min`, and must not start to."""
+    assert llm._per_minute(limited(ACCOUNT_CAP, reset_in=6 * 3600)) is False
+
+
+def test_a_busy_pool_is_not_a_per_minute_limit():
+    assert llm._per_minute(limited("provider busy", reset_in=5)) is False
+
+
+def test_the_wait_comes_from_the_stated_reset_not_from_backoff():
+    """`_retry_after` answers a different question — how long to *guess* when
+    nothing said — and is capped at MAX_BACKOFF_SECONDS for that reason. Here
+    the provider named the reset, so it is not a guess."""
+    wait = llm._rate_limit_wait(per_minute(reset_in=25))
+
+    assert 25 <= wait <= 27                      # the stamp, plus a second
+    assert wait > llm.MAX_BACKOFF_SECONDS        # which backoff could never give
+
+
+def test_the_wait_is_bounded_by_what_a_minute_is():
+    """A per-minute window cannot be more than a minute away, so a stamp that
+    says otherwise is not the limit we think it is."""
+    assert llm._rate_limit_wait(per_minute(reset_in=9999)) == llm.MAX_RATE_LIMIT_WAIT
+
+
+def test_a_per_minute_limit_with_no_stamp_still_waits():
+    """Half a window is the least-wrong answer available."""
+    assert llm._rate_limit_wait(per_minute(reset_in=None)) == 30.0
+
+
+def test_it_waits_once_then_succeeds_when_the_window_rolls(monkeypatch):
+    """The real case. One wait instead of four, and the task survives."""
+    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+    slept: list[float] = []
+    calls: list[str] = []
+    with_fallback = replace(BRAIN, fallback_model="some/other-model:free")
+
+    def post(url, headers=None, json=None, timeout=None):
+        calls.append(json["model"])
+        if len(calls) == 1:
+            return per_minute()
+        return response_of(
+            200, '{"choices":[{"message":{"content":"done"},"finish_reason":"stop"}]}'
+        )
+
+    monkeypatch.setattr(llm, "_post", post)
+    monkeypatch.setattr(llm.time, "sleep", slept.append)
+
+    assert llm.complete(MSG, with_fallback, "m") == "done"
+    assert len(calls) == 2
+    assert [round(s) for s in slept] == [26]
+
+
+def test_it_never_tries_the_fallback(monkeypatch):
+    """The pool is the account's, so a second model is exactly as limited and
+    trying it spends a request to learn nothing. Same reasoning as a daily cap,
+    different remedy."""
+    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+    calls: list[str] = []
+    with_fallback = replace(BRAIN, fallback_model="some/other-model:free")
+
+    def post(url, headers=None, json=None, timeout=None):
+        calls.append(json["model"])
+        return per_minute()
+
+    monkeypatch.setattr(llm, "_post", post)
+    monkeypatch.setattr(llm.time, "sleep", lambda _s: None)
+
+    with pytest.raises(llm.RateLimited):
+        llm.complete(MSG, with_fallback, "m")
+
+    assert set(calls) == {"m"}
+
+
+def test_it_waits_at_most_once_per_call(monkeypatch):
+    """The reset is authoritative: if waiting past it did not clear the limit,
+    waiting again will not either. Measured against a stub that always refuses —
+    one wait per *attempt* came to 52 seconds inside one agent step."""
+    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+    slept: list[float] = []
+    post = mock.Mock(return_value=per_minute())
+
+    monkeypatch.setattr(llm, "_post", post)
+    monkeypatch.setattr(llm.time, "sleep", slept.append)
+
+    with pytest.raises(llm.RateLimited):
+        llm.complete(MSG, NO_FALLBACK, "m")
+
+    assert len(slept) == 1
+    assert post.call_count == 2          # was MAX_ATTEMPTS * 2 = 6
+
+
+def test_the_message_says_it_is_the_account_and_when_it_clears(monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+    monkeypatch.setattr(llm, "_post", mock.Mock(return_value=per_minute()))
+    monkeypatch.setattr(llm.time, "sleep", lambda _s: None)
+
+    with pytest.raises(llm.RateLimited) as caught:
+        llm.complete(MSG, NO_FALLBACK, "m")
+
+    said = str(caught.value)
+    assert "per account, not per model" in said
+    assert "clears in about" in said
+    assert "HTTP 429" not in said        # the friendlier error, as for a cap
+
+
+def test_rate_limited_still_degrades_like_any_llm_error():
+    assert issubclass(llm.RateLimited, llm.LLMError)
+
+
+def test_a_per_minute_limit_wearing_a_200_is_caught_too(monkeypatch):
+    """The cap can arrive either way — the same reason `_daily_limit` is
+    checked in both branches."""
+    import json as _json
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+    body = _json.dumps(
+        {
+            "error": {
+                "message": PER_MINUTE,
+                "code": 429,
+                "metadata": {"limit_source": "openrouter_free_tier_per_minute"},
+            }
+        }
+    )
+    monkeypatch.setattr(
+        llm, "_post", mock.Mock(return_value=response_of(200, body))
+    )
+    monkeypatch.setattr(llm.time, "sleep", lambda _s: None)
+
+    with pytest.raises(llm.RateLimited):
+        llm.complete(MSG, NO_FALLBACK, "m")
 
 
 def test_a_near_reset_is_never_an_account_cap():

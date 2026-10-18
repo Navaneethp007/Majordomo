@@ -822,7 +822,19 @@ TOOLS: dict[str, Tool] = {
             "shell command. Read a file before editing it, so the edit matches "
             "what is actually there."
         ),
-        parameters=_obj(path={"type": "string", "description": "Path within the project"}),
+        parameters=_obj(
+            path={"type": "string", "description": "Path within the project"},
+            from_line={
+                "type": "integer",
+                "description": "First line to read, 1-based. Omit to start at the top.",
+                "_required": False,
+            },
+            to_line={
+                "type": "integer",
+                "description": "Last line to read, inclusive. Omit to read to the end.",
+                "_required": False,
+            },
+        ),
     ),
     "list_files": Tool(
         name="list_files",
@@ -967,6 +979,54 @@ def schemas() -> list[dict]:
     return [tool.schema() for tool in TOOLS.values()]
 
 
+def declared(name: str) -> list[str]:
+    """The parameters a tool's schema offers, in declaration order.
+
+    Read from the schema rather than from the handler's signature, because the
+    schema is what the *model* was shown. A handler may take more than it
+    advertises — ``read_file`` accepts ``line_range`` as an alias it does not
+    declare — and an answer about what the model should have sent has to be
+    about the contract it was given.
+    """
+    tool = TOOLS.get(name)
+    if tool is None:
+        return []
+    properties = tool.parameters.get("properties")
+    return list(properties) if isinstance(properties, dict) else []
+
+
+def unknown_arguments(name: str, arguments: FromModel) -> list[str]:
+    """Which of these arguments the tool neither declares nor quietly accepts.
+
+    The aliases are excluded deliberately. ``read_file`` honours ``line_range``
+    without declaring it, so reporting it as unknown would be a correction of
+    something that worked — which is how a helpful note becomes noise the model
+    learns to skip.
+    """
+    if not isinstance(arguments, dict):
+        return []
+    accepted = set(declared(name)) | _ALIASES.get(name, set())
+    return [key for key in arguments if key not in accepted]
+
+
+def describe_unknown(name: str, dropped: list[str]) -> str:
+    """One line naming what was ignored and what the tool does take."""
+    takes = ", ".join(declared(name)) or "nothing"
+    which = ", ".join(f"`{key}`" for key in dropped)
+    was = "was" if len(dropped) == 1 else "were"
+    return f"{which} {was} ignored — {name} takes: {takes}"
+
+
+#: Arguments a handler honours without advertising them.
+#:
+#: One entry, and it earns its place: the model sends ``line_range`` for
+#: ``read_file`` whether or not anything says it may, so the handler coerces it
+#: the way ``_argv`` strips a leading ``"git"``. Undeclared because the schema
+#: should teach one spelling, not two — but accepted, because being strict about
+#: it is what produced the thirteen-step loop in the first place.
+_ALIASES: dict[str, set[str]] = {"read_file": {"line_range"}}
+
+
 # ---------------------------------------------------------------------------
 # Confinement
 # ---------------------------------------------------------------------------
@@ -1104,13 +1164,27 @@ def was_truncated(text: str) -> bool:
 
 
 def _truncate(text: str) -> str:
+    """``text``, cut at ``MAX_RESULT_CHARS`` and told so.
+
+    The notice names **no parameters**, and that is the fix for a measured loop
+    rather than a style preference. It used to say "Narrow the request — a line
+    range, a tighter pattern — to see more", which is vocabulary borrowed from
+    two particular tools and wrong for most of the five callers: `list_files`
+    has neither, an extracted document has no lines, and `git` had to append
+    its own correction because "a line range" means nothing to a model looking
+    at a diff.
+
+    Worse, `read_file` had no line range at all. So the notice instructed the
+    model to send `line_range`, nothing accepted it, the whole file came back
+    identically, and the model widened the range thirteen times until the turn
+    cap — on 2026-10-12, twice in one session.
+
+    A tool that knows a narrower way in says so itself, after this, using
+    ``was_truncated`` — the pattern ``git`` already established.
+    """
     if len(text) <= MAX_RESULT_CHARS:
         return text
-    return (
-        text[:MAX_RESULT_CHARS]
-        + f"\n{TRUNCATION_NOTICE} "
-        "Narrow the request — a line range, a tighter pattern — to see more."
-    )
+    return text[:MAX_RESULT_CHARS] + f"\n{TRUNCATION_NOTICE}"
 
 
 # ---------------------------------------------------------------------------
@@ -1359,7 +1433,70 @@ def describe_binary(path: Path, head: bytes | None = None) -> str:
     return ""
 
 
-def read_file(root: Path, path: str = "", **_ignored) -> str:
+def _line_window(
+    from_line: FromModel, to_line: FromModel, line_range: FromModel
+) -> tuple[int, int] | str:
+    """The 1-based inclusive window to read, or an ERROR string.
+
+    ``(1, 0)`` means "no window given" — read the whole file.
+
+    ``line_range`` is accepted as an alias for the pair, because **the model
+    sends it**. Measured on 2026-10-12: asked for part of a 237-line file it
+    sent ``line_range=[220, 280]`` thirteen times, widening the range each time,
+    because the argument was being swallowed and the whole file kept coming
+    back. That is the same reasoning ``_argv`` gives for stripping a leading
+    literal ``"git"`` — a model will send it about half the time, and the
+    alternative is an error the user has to read. A two-element list of numbers
+    has exactly one sensible reading, which is the test that docstring sets for
+    when coercion is allowed.
+    """
+    if line_range is not None and (from_line is None and to_line is None):
+        if not isinstance(line_range, (list, tuple)) or len(line_range) != 2:
+            return (
+                "ERROR: `line_range` must be two numbers, [first, last] — or "
+                "send `from_line` and `to_line` instead"
+            )
+        from_line, to_line = line_range
+
+    window = []
+    for label, value, default in (
+        ("from_line", from_line, 1),
+        ("to_line", to_line, 0),
+    ):
+        if value is None:
+            window.append(default)
+            continue
+        # A model sends "220" as often as 220, and a numeric string has one
+        # reading. Anything else is named rather than guessed at.
+        try:
+            window.append(int(value))
+        except (TypeError, ValueError):
+            return (
+                f"ERROR: `{label}` must be a line number, not "
+                f"{type(value).__name__}"
+            )
+
+    first, last = window
+    if first < 1:
+        return "ERROR: `from_line` starts at 1, not 0"
+    if last and last < first:
+        return f"ERROR: `to_line` ({last}) is before `from_line` ({first})"
+    return first, last
+
+
+def read_file(
+    root: Path,
+    path: str = "",
+    from_line: FromModel = None,
+    to_line: FromModel = None,
+    line_range: FromModel = None,
+    **_ignored,
+) -> str:
+    window = _line_window(from_line, to_line, line_range)
+    if isinstance(window, str):
+        return window
+    first, last = window
+
     try:
         target = resolve(root, path)
     except Refused as exc:
@@ -1374,6 +1511,15 @@ def read_file(root: Path, path: str = "", **_ignored) -> str:
     from majordomo import documents
 
     if documents.can_extract(target):
+        if last or first > 1:
+            # Extracted text has no line numbers to range over — `extract`
+            # returns prose, not a numbered body. Saying so beats quietly
+            # ignoring the window and handing back something that looks like
+            # the slice that was asked for.
+            return (
+                f"ERROR: {path} is a document, so it has no line numbers to "
+                f"range over. Read it whole, or use grep to find a passage."
+            )
         try:
             return _truncate(documents.extract(target)) or "(no text)"
         except documents.ExtractionError as exc:
@@ -1391,10 +1537,41 @@ def read_file(root: Path, path: str = "", **_ignored) -> str:
     except OSError as exc:
         return f"ERROR: could not read {path}: {exc}"
 
+    lines = text.splitlines()
+    if not lines:
+        return "(empty file)"
+
+    # Numbered from the real position in the file, never from 1 — a slice whose
+    # numbers restart is worse than no numbers, because `edit_file` matches on
+    # exact text and a model reasoning about "line 12" of a window would be
+    # talking about a different line to everyone else.
+    end = min(last, len(lines)) if last else len(lines)
+    window_lines = lines[first - 1 : end]
     numbered = "\n".join(
-        f"{n:>5}  {line}" for n, line in enumerate(text.splitlines(), 1)
+        f"{n:>5}  {line}" for n, line in enumerate(window_lines, first)
     )
-    return _truncate(numbered) or "(empty file)"
+
+    if not window_lines:
+        # Past the end rather than empty. Stated, because the loop this whole
+        # parameter exists to stop was the model widening a range and getting
+        # the same thing back with nothing saying why.
+        return f"(no lines {first}-{last or 'end'} — the file ends at {len(lines)})"
+
+    out = _truncate(numbered) or "(empty file)"
+    if was_truncated(out):
+        # The hint `_truncate` used to give generically, now given by the tool
+        # that can actually honour it — and naming parameters that exist, which
+        # is the whole of the 2026-10-12 defect.
+        out += (
+            f"\n(The file has {len(lines)} lines. Ask for from_line and to_line "
+            f"to read a specific part.)"
+        )
+    if last or first > 1:
+        # Which slice this actually is, appended after `_truncate` so a long
+        # slice cannot swallow the part that says what it is — the ordering
+        # `list_files` uses for its walk notice.
+        out += f"\n(lines {first}-{end} of {len(lines)})"
+    return out
 
 
 def list_files(root: Path, directory: str = ".", pattern: str = "", **_ignored) -> str:
@@ -1410,6 +1587,13 @@ def list_files(root: Path, directory: str = ".", pattern: str = "", **_ignored) 
 
     found = [_relative(base, path) for path in walk.files]
     body = _truncate("\n".join(found)) if found else "(nothing matched)"
+    if was_truncated(body):
+        # Its own way in, now that `_truncate` names no parameters. "A line
+        # range" was never one of them for a listing.
+        body += (
+            "\n(Narrow it with `pattern`, e.g. '*.py', or point `directory` "
+            "at a subdirectory.)"
+        )
     # After `_truncate`, so a long listing cannot swallow the part that says the
     # listing is incomplete.
     return "\n".join([body, *walk.notes()])
@@ -1461,6 +1645,8 @@ def grep(
                 hits.append(f"{rel}:{number}: {line.strip()[:200]}")
 
     body = _truncate("\n".join(hits)) if hits else "(no matches)"
+    if was_truncated(body):
+        body += "\n(Narrow it with a tighter pattern, or `glob` to fewer files.)"
     return "\n".join([body, *walk.notes()])
 
 

@@ -95,6 +95,19 @@ class _Unexpected(ValueError):
         self.headline = headline
 
 
+class RateLimited(LLMError):
+    """The account's per-minute allowance is spent. Waiting is short and works.
+
+    A sibling of ``QuotaExhausted`` rather than the same thing, because the
+    answer differs in the one way that matters: a daily cap means stop, and this
+    means wait a few seconds. Both are account-wide, so both must get past the
+    fallback — a second model shares the same pool and fails identically.
+
+    An ``LLMError`` subclass so every existing caller still degrades rather than
+    crashing, and so ``agent.run`` reports it the way it reports anything else.
+    """
+
+
 class QuotaExhausted(LLMError):
     """The account's free allowance is spent. Waiting is the only remedy.
 
@@ -172,6 +185,39 @@ _ACCOUNT_WIDE_MARKERS = (
 #: limit. Two minutes sits far above the first and far below a daily reset.
 QUOTA_HORIZON_SECONDS = 120
 
+#: The per-minute free-tier limit, which is a **third** flavour of 429 and the
+#: one the two-axis model above has no slot for.
+#:
+#: The axes were "will waiting help?" (the reset distance) and "will another
+#: model help?" (whose limit it is). Every case fitted one corner until this
+#: one, which answers **yes** to the first and **no** to the second: it clears
+#: in seconds, and it is on the account, so the fallback shares it exactly.
+#:
+#: Measured on 2026-10-12 from a real 429 during an agent run:
+#:
+#:     "limit_source": "openrouter_free_tier_per_minute"
+#:     "X-RateLimit-Limit": "20", "X-RateLimit-Reset": "1791822000000"
+#:
+#: What it cost: `_worth_waiting` said 25 seconds was waitable, `_retry_after`
+#: never reads that stamp and caps at ``MAX_BACKOFF_SECONDS``, so the call spent
+#: **six requests and three seconds of sleep** against a 25-second window — and
+#: each of those six counted against the very allowance it was waiting out.
+#:
+#: ``limit_source`` is read here rather than matched as prose because the
+#: provider states it structurally, which the daily cap does not. The text
+#: marker is the fallback for when it does not.
+_PER_MINUTE_SOURCE = "openrouter_free_tier_per_minute"
+_PER_MINUTE_MARKERS = ("free-models-per-min", _PER_MINUTE_SOURCE, "per-minute")
+
+#: Longest we will wait for a per-minute limit to clear.
+#:
+#: Bounded by what the limit *is*: a per-minute window cannot be more than a
+#: minute away, so anything past this is not the limit we think it is and
+#: waiting would be guessing. Deliberately not ``MAX_BACKOFF_SECONDS`` — that
+#: caps *backoff*, which is a guess about an unknown reset, and this is a wait
+#: for a reset the provider stated.
+MAX_RATE_LIMIT_WAIT = 65.0
+
 #: The reset stamp, wherever it is written. OpenRouter sends no ``X-RateLimit-*``
 #: as real HTTP headers — confirmed against a live response — so the only copy
 #: is nested inside ``error.metadata.headers`` in the body, and it has to be
@@ -183,12 +229,69 @@ _PROVIDER_NAME = re.compile(r'"provider_name"\s*:\s*"([^"]+)"', re.IGNORECASE)
 _RESET_STAMP = re.compile(r'"x-ratelimit-reset"\s*:\s*"?(\d+)"?', re.IGNORECASE)
 
 
+#: Where the bands sit for reading a reset stamp. ``X-RateLimit-Reset`` has no
+#: agreed unit: OpenRouter sends epoch milliseconds, GitHub and Twitter send
+#: epoch seconds, and others send a plain delta. The values cannot collide for
+#: anything realistic — epoch seconds passed 1e9 in 2001 and epoch milliseconds
+#: passed 1e11 in 1973, while a rate-limit window of 1e9 seconds would be 32
+#: years — so the magnitude says which it is.
+#:
+#: Guessing wrong is not a near miss. Reading epoch *seconds* as milliseconds
+#: puts the reset in 1973, which clamps to 0.0 and waits **not at all** — worse
+#: than having no stamp, because no stamp falls back to half a window.
+_EPOCH_MILLIS_FROM = 1e11
+_EPOCH_SECONDS_FROM = 1e9
+
+
+def _seconds_away(raw: str) -> float | None:
+    """A reset stamp as seconds from now, whichever of the three shapes it is."""
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if value < 0:
+        return None
+
+    if value >= _EPOCH_MILLIS_FROM:
+        moment = value / 1000
+    elif value >= _EPOCH_SECONDS_FROM:
+        moment = value
+    else:
+        # Already a distance, not a point in time.
+        return value
+
+    try:
+        stamp = datetime.fromtimestamp(moment, timezone.utc)
+    except (ValueError, OSError, OverflowError):
+        return None
+    return max(0.0, (stamp - datetime.now(timezone.utc)).total_seconds())
+
+
 def _reset_seconds(response: httpx.Response) -> float | None:
     """How long until this limit clears, or None if nothing says.
 
-    Prefers the real ``retry-after`` header, which is a protocol answer, over
-    the reset stamp a provider buried in its JSON. A stamp already in the past
-    means the limit has lifted, which is not a reason to stop.
+    Three places are consulted, in descending order of how much of a promise
+    they are:
+
+    1. ``retry-after``, a real header and a protocol answer.
+    2. ``x-ratelimit-reset`` as a **real header**. This was missing, and the
+       gap was reported rather than guessed at: with the stamp in the headers
+       the function returned ``None`` and ``_rate_limit_wait`` fell back to 30
+       seconds while claiming to use "the stamp it stated". OpenRouter does not
+       send it this way — confirmed against a live response — but the header is
+       the *conventional* location, so any other provider's limit would have hit
+       the default silently.
+    3. ``x-ratelimit-reset`` nested in ``error.metadata.headers`` in the body,
+       which is the only place OpenRouter puts it, read out of the JSON text.
+       Case-insensitive, because the casing of a key inside a body is the
+       provider's whim rather than a protocol.
+
+    One interpretation for both locations, via ``_seconds_away`` — two would
+    eventually disagree about what a number means, and the body parser already
+    assumed milliseconds unconditionally.
+
+    A stamp already in the past means the limit has lifted, which is not a
+    reason to stop.
     """
     header = response.headers.get("retry-after")
     if header:
@@ -197,15 +300,50 @@ def _reset_seconds(response: httpx.Response) -> float | None:
         except ValueError:
             pass
 
+    stated = response.headers.get("x-ratelimit-reset")
+    if stated:
+        seconds = _seconds_away(stated)
+        if seconds is not None:
+            return seconds
+
     match = _RESET_STAMP.search(response.text[:4000])
     if match is None:
         return None
-    try:
-        # Milliseconds since the epoch, as OpenRouter sends it.
-        stamp = datetime.fromtimestamp(int(match.group(1)) / 1000, timezone.utc)
-    except (ValueError, OSError, OverflowError):
-        return None
-    return max(0.0, (stamp - datetime.now(timezone.utc)).total_seconds())
+    return _seconds_away(match.group(1))
+
+
+def _per_minute(response: httpx.Response) -> bool:
+    """Is this the account's per-minute free-tier limit?
+
+    Asked before ``_daily_limit``, because the two are told apart by *which*
+    limit the provider named and not by the reset distance — and the daily
+    predicate explicitly discards anything clearing within
+    ``QUOTA_HORIZON_SECONDS``, which this always does. Folding this into that
+    function would mean fighting the veto two of its tests exist to assert.
+    """
+    body = response.text[:4000].lower()
+    return any(marker in body for marker in _PER_MINUTE_MARKERS)
+
+
+def _rate_limit_wait(response: httpx.Response) -> float:
+    """How long to wait for a per-minute limit, from the stamp it stated.
+
+    Not ``_retry_after``. That function answers a different question — how long
+    to *guess* before trying again when nothing said — and is capped at
+    ``MAX_BACKOFF_SECONDS`` because an unbounded guess is how a briefing looks
+    hung. Here the provider named the reset, so this is not a guess, and the
+    cap is ``MAX_RATE_LIMIT_WAIT`` instead: bounded by what a per-minute window
+    can be rather than by how long a guess is worth.
+
+    A second is added because a stamp lands on the boundary itself, and arriving
+    exactly as it ticks over spends a request to be told to wait again.
+    """
+    seconds = _reset_seconds(response)
+    if seconds is None:
+        # Nothing said when. A per-minute window is at most a minute, so half
+        # of one is the least-wrong wait available.
+        return 30.0
+    return min(seconds + 1.0, MAX_RATE_LIMIT_WAIT)
 
 
 def _worth_waiting(response: httpx.Response) -> bool:
@@ -905,10 +1043,15 @@ def _request(
     """
     try:
         return _request_one(messages, brain, model, extra)
-    except QuotaExhausted:
+    except (QuotaExhausted, RateLimited):
         # The cap is on the account, so the fallback is exactly as exhausted as
         # the primary. Trying it spends nothing but time and turns one clear
         # sentence into two copies of it.
+        #
+        # `RateLimited` joins it for the same reason and not the same remedy:
+        # the per-minute pool is shared by every free model, so a fallback is
+        # already limited too — but the wait is seconds, so the sentence says
+        # when rather than saying stop.
         raise
     except LLMError as primary:
         fallback = (brain.fallback_model or "").strip()
@@ -927,7 +1070,7 @@ def _request(
             ) from primary
         try:
             return _request_one(messages, brain, fallback, extra)
-        except QuotaExhausted:
+        except (QuotaExhausted, RateLimited):
             # The fallback hitting an account-wide cap is the same clear sentence
             # the primary's would have been. Wrapping it in "X failed; fallback
             # also failed" buried it.
@@ -991,6 +1134,13 @@ def _request_one(
         **extra,
     }
 
+    # One per-minute wait per call, not one per attempt. The provider stated
+    # when the window rolls, so waiting past it is authoritative: if the limit
+    # is still there afterwards, something other than this window is wrong and
+    # a second 26-second pause only makes a failed step slower. Measured
+    # against a stub that always refuses: two waits came to 52 seconds inside
+    # one agent step.
+    waited_out_rate_limit = False
     last_exc: Exception | None = None
     # The status of the last HTTP response, so the caller can tell a permanent
     # failure from a retried one. None means it never got that far.
@@ -1025,6 +1175,27 @@ def _request_one(
                 if exhausted:
                     raise QuotaExhausted(exhausted)
 
+                # Asked before the generic wait, because the generic wait is
+                # what got this wrong: `_worth_waiting` called a 25-second
+                # reset waitable and then `_retry_after` could only deliver
+                # eight, so the call burned six requests sleeping three
+                # seconds — against the same allowance it was waiting out.
+                if _per_minute(response):
+                    delay = _rate_limit_wait(response)
+                    if not waited_out_rate_limit and attempt < MAX_ATTEMPTS - 1:
+                        waited_out_rate_limit = True
+                        time.sleep(delay)
+                        continue
+                    # Raised past the fallback for the reason a daily cap is:
+                    # the limit is on the account, so a second model is exactly
+                    # as limited and trying it spends a request to learn
+                    # nothing.
+                    raise RateLimited(
+                        f"Too many requests to free models in one minute "
+                        f"(the limit is per account, not per model). It clears "
+                        f"in about {delay:.0f}s."
+                    )
+
                 if not _worth_waiting(response):
                     # This limit lifts in minutes, not seconds, so retrying the
                     # same model here is waiting for nothing. The fallback is
@@ -1052,6 +1223,19 @@ def _request_one(
                 exhausted = _daily_limit(response)
                 if exhausted:
                     raise QuotaExhausted(exhausted)
+                # And the per-minute limit, for the same reason the comment
+                # above gives: the cap can arrive wearing either code.
+                if _per_minute(response):
+                    delay = _rate_limit_wait(response)
+                    if not waited_out_rate_limit and attempt < MAX_ATTEMPTS - 1:
+                        waited_out_rate_limit = True
+                        time.sleep(delay)
+                        continue
+                    raise RateLimited(
+                        f"Too many requests to free models in one minute "
+                        f"(the limit is per account, not per model). It clears "
+                        f"in about {delay:.0f}s."
+                    )
 
                 last_exc = Exception(
                     f"HTTP {response.status_code} carrying an error: {message}"
