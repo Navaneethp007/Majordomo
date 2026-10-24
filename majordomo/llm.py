@@ -21,9 +21,11 @@ them just adds latency to a certain failure.
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import httpx
 
@@ -67,6 +69,93 @@ class LLMError(Exception):
         super().__init__(message)
         self.status = status
         self.headline = headline or message
+
+
+#: Past this the failure log is trimmed to its most recent half.
+#:
+#: Bounded because nothing else prunes it and a provider having a bad hour can
+#: write a lot of bodies. Half rather than all, so a trim does not throw away
+#: the context around the failure that prompted someone to look.
+FAILURE_LOG_MAX_BYTES = 1_000_000
+
+#: How much of a provider's body is worth keeping. Generous next to the 300 the
+#: *message* carries, because this is the file someone opens precisely when the
+#: headline was not enough — the 2026-10-23 diagnosis needed the nested `raw`
+#: field, which sits past 300 characters.
+FAILURE_BODY_CHARS = 2_000
+
+
+def record_failure(
+    model: str,
+    status: int | None,
+    body: str,
+    *,
+    messages: list[dict] | None = None,
+    tools: bool = False,
+    path: Path | None = None,
+    now: datetime | None = None,
+) -> None:
+    """Append one failed model call to the failure log. **Never raises.**
+
+    Nothing on the model path recorded anything, and the cost was measured: a
+    400 that killed an agent task left no trace anywhere. The transcript had
+    none — a failed chat turn is rolled back, and the stop message deliberately
+    prints the provider's body without storing it — so diagnosing it took a
+    pasted terminal and six live requests to reproduce.
+
+    What is logged is chosen to answer the question that was actually hard:
+    *what did the provider object to?* The body carries the answer, and the
+    request **shape** rather than the request says whether the conversation was
+    the suspect, without putting the user's code and prompts in a second file.
+
+    Never raises, for the reason ``state``'s docstring gives about the hook: a
+    log is housekeeping, and housekeeping must not be the reason a call fails.
+    """
+    from majordomo import jsonlog
+    from majordomo.paths import failures_path
+
+    target = Path(path) if path is not None else failures_path()
+    record = {
+        "at": (now or datetime.now(timezone.utc)).isoformat(),
+        "model": model,
+        "status": status,
+        "body": body[:FAILURE_BODY_CHARS],
+        # The shape, not the content. Enough to tell "the conversation was too
+        # big" from "the conversation was malformed" from "the key is wrong".
+        "messages": len(messages) if messages is not None else None,
+        "chars": sum(len(json.dumps(m, default=str)) for m in messages)
+        if messages is not None
+        else None,
+        "tools": tools,
+    }
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        # `json.dumps` escapes every newline in the body, so one failure is
+        # always one line — the property `state.append_event` relies on and the
+        # reason a provider's multi-line JSON can live here at all.
+        with open(target, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+        if jsonlog.is_large(target, FAILURE_LOG_MAX_BYTES):
+            _trim_failures(target)
+    except OSError:
+        pass
+
+
+def _trim_failures(target: Path) -> None:
+    """Keep the newest half. Never raises.
+
+    Written beside the target then `os.replace`d, the idiom `jsonlog.rewrite`
+    states the reason for — atomic only within a filesystem, so the temporary
+    file cannot live in the system temp directory.
+    """
+    try:
+        lines = target.read_text(encoding="utf-8").splitlines(keepends=True)
+        keep = lines[len(lines) // 2 :]
+        temporary = target.with_suffix(target.suffix + ".trimming")
+        temporary.write_text("".join(keep), encoding="utf-8")
+        os.replace(temporary, target)
+    except OSError:
+        pass
 
 
 def headline_of(exc: Exception) -> str:
@@ -648,7 +737,8 @@ def complete_with_tools(
 
     message = raw.get("message") or {}
     calls: list[ToolCall] = []
-    for call in message.get("tool_calls") or []:
+    broken: set[int] = set()
+    for index, call in enumerate(message.get("tool_calls") or []):
         function = call.get("function") or {}
         try:
             arguments = json.loads(function.get("arguments") or "{}")
@@ -657,8 +747,10 @@ def complete_with_tools(
             # failure. Pass it through so the agent can hand back an error the
             # model can read and correct, rather than dying here.
             arguments = {"__malformed__": function.get("arguments")}
+            broken.add(index)
         if not isinstance(arguments, dict):
             arguments = {"__malformed__": arguments}
+            broken.add(index)
         calls.append(
             ToolCall(
                 id=str(call.get("id") or ""),
@@ -671,9 +763,61 @@ def complete_with_tools(
     return Reply(
         text=content if isinstance(content, str) else "",
         tool_calls=calls,
-        raw=message,
+        raw=_sendable(message, broken),
         finish_reason=str(raw.get("finish_reason") or ""),
     )
+
+
+def _sendable(message: dict, broken: set[int]) -> dict:
+    """``message``, with any unparseable tool arguments made valid to echo back.
+
+    ── WHAT THIS IS FOR ─────────────────────────────────────────────────────
+    A conversation that poisons itself. Measured on 2026-10-23: the agent wrote
+    a regex into a file, so the arguments string carried a raw backslash —
+
+        {"path": "src/x.ts", "content": "const re = /\\d+\\path/;"}
+
+    — which is not valid JSON. ``json.loads`` failed, the handler correctly got
+    ``__malformed__`` and answered "not valid JSON", and then ``agent.run``
+    appended ``reply.raw`` to ``messages`` **with the broken string still in
+    it**. Every request after that carried it, and both providers validate the
+    whole conversation:
+
+        Cohere: invalid tool call provided in messages[14].tool_calls[0]:
+                tool arguments must be a stringified JSON object
+        Nvidia: `messages[14].tool_calls[0].function.arguments` must be a valid
+                JSON object string: invalid escape at line 1 column 1708
+
+    400 is not retryable, so it broke to the fallback, which inherited the same
+    poisoned history and failed identically. One bad backslash killed the task
+    and every retry inside it — which is what "the fallback always fails" was.
+
+    ── WHY REPAIR RATHER THAN REBUILD ───────────────────────────────────────
+    ``Reply.raw``'s whole point is that the next request echoes the message back
+    *verbatim*, because reconstructing it loses provider-specific fields. So
+    this copies and replaces exactly one string per broken call and leaves
+    everything else — content, reasoning, refusal, index, whatever a provider
+    adds next — untouched.
+
+    ``"{}"`` rather than the original, because the only requirement on the echo
+    is that it parse: the arguments are already captured as ``__malformed__``
+    for the handler, and the tool result tells the model what was wrong. So the
+    model gets its correction *and* a conversation it can still send, which is
+    what the comment above has always said it wanted.
+    """
+    if not broken:
+        return message
+
+    original = message.get("tool_calls") or []
+    repaired = []
+    for index, call in enumerate(original):
+        if index not in broken:
+            repaired.append(call)
+            continue
+        function = dict(call.get("function") or {})
+        function["arguments"] = "{}"
+        repaired.append({**call, "function": function})
+    return {**message, "tool_calls": repaired}
 
 
 def complete(messages: list[dict], brain: BrainConfig, model: str) -> str:
@@ -1008,6 +1152,26 @@ def _explain(message: str, brain: BrainConfig, model: str, status: int | None) -
             f"  (`mj config` shows which variable is in use, and whether it is set.)"
         )
 
+    if status == 400:
+        # A 400 is the provider saying *this request* was wrong, which is a
+        # different failure from 404's "no such model" and 403's "not for you"
+        # — and the advice below is about the model id.
+        #
+        # They were lumped together, and it cost a real diagnosis: a malformed
+        # tool call in the history produced a 400, the advice said the id "was
+        # rejected and will keep being rejected ... usually a shipped default
+        # that has aged out", and the user went and checked whether the model
+        # was still free. It was. Confidently wrong advice is worse than none,
+        # because it spends the one thing advice has, which is being believed.
+        return (
+            f"{message}\n"
+            f"  The provider rejected the request itself, not the model — "
+            f"{model} is reachable.\n"
+            f"  A 400 here is usually something in the conversation it could "
+            f"not accept; the\n"
+            f"  provider's own message above says which part."
+        )
+
     lines = [
         f"  {model} was rejected and will keep being rejected — either the id or",
         "  this account's access to it. Free model ids come and go, so this is "
@@ -1156,6 +1320,17 @@ def _request_one(
                 last_exc = Exception(describe_failure(response, model))
                 last_headline = failure_headline(response, model)
                 last_status = response.status_code
+                # Recorded here, where every HTTP failure passes, rather than at
+                # each `raise` — there are five of those and they would drift.
+                # Before the branching below, so a failure is logged whatever
+                # the retry policy then decides to do about it.
+                record_failure(
+                    model,
+                    response.status_code,
+                    response.text,
+                    messages=messages,
+                    tools=bool(extra.get("tools")),
+                )
 
                 # Permanent failures are not worth a second look. A 403 on
                 # OpenRouter means the model is gated to partner apps

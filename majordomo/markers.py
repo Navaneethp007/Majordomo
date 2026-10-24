@@ -89,6 +89,37 @@ CUT_OFF_NOTICE = (
     "[cut off here - the reply reached its length limit. Ask for the rest.]"
 )
 
+#: What the hand-off offer *became*, written into the turn once it is answered.
+#:
+#: The offer used to be stored as it was shown — "That needs the agent, which
+#: can read and change files here." plus the indented task — which turned the
+#: conversation into a worked example of a hand-off **without the marker**.
+#: Measured on 2026-10-24 across 8 transcripts: 16 offer-shaped assistant turns,
+#: none carrying ``NEEDS_AGENT_MARKER``. The model imitated the shape, the
+#: imitation had no marker, ``classify_reply`` returned ``None``, and no offer
+#: fired. In one 84-turn conversation 3 of 7 offers were duds, all three after
+#: the examples had accumulated — the user said "go ahead" three times into a
+#: prompt that was never shown.
+#:
+#: Worse than imitable: it contradicted the instruction. ``prompts._NO_TOOLS``
+#: tells the model its *entire reply* must be the one marker line with "nothing
+#: after it", and the stored turn showed it that its own last hand-off was two
+#: paragraphs of prose instead.
+#:
+#: So the stored turn now records the outcome, in the past tense, and nothing in
+#: the history is shaped like a pending offer. Square brackets because that is
+#: already this package's mark for a fact about the process rather than
+#: something said — ``[I asked the agent to: …]``,
+#: ``[the user pasted N lines here]``.
+HANDED_OFF = "[Handed to the agent.]"
+DECLINED_HANDOFF = "[Not handed to the agent - /agent to run it.]"
+
+#: The sentence the offer puts on screen. One constant because there were two
+#: copies and they had already drifted: ``chat`` said "files here." and ``cli``
+#: said "files:". Harmless while neither was stored, and the reason this is
+#: shared now is that a stored sentence is what became load-bearing.
+OFFER_SENTENCE = "That needs the agent, which can read and change files here."
+
 #: ``Turn.kind`` for the turn ``session.compact`` writes.
 #:
 #: The marker string is for the *model* to read; this is how Python recognises
@@ -213,6 +244,30 @@ MARKERS: tuple[Marker, ...] = (
             "conversation that quotes the sentence gets a turn that reads "
             "oddly and changes no control flow, which is the whole reason it "
             "is a sentence rather than a token."
+        ),
+    ),
+    Marker(
+        HANDED_OFF,
+        WRITE_ONLY,
+        defanged=False,
+        exempt_because=(
+            "Written by chat._offer_agent once the offer is answered, and never "
+            "matched again — the hand-off itself is recorded by run_agent's "
+            "`[I asked the agent to: ...]` turn, and this is only how the "
+            "assistant turn says what happened. A conversation that quotes the "
+            "sentence gets a turn that reads oddly and changes no control flow, "
+            "which is the whole reason it is a sentence rather than a token."
+        ),
+    ),
+    Marker(
+        DECLINED_HANDOFF,
+        WRITE_ONLY,
+        defanged=False,
+        exempt_because=(
+            "Same as HANDED_OFF: written once, parsed never. It names `/agent` "
+            "because declining has to leave a real second chance rather than a "
+            "dead end, and that sentence is for the reader and the model to "
+            "see — not for anything to match on."
         ),
     ),
     Marker(

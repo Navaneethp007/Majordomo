@@ -1670,6 +1670,290 @@ def test_the_agent_continuation_is_bounded_and_still_reports_truncation(monkeypa
     assert reply.text == "on and on" * (llm.MAX_CONTINUATIONS + 1)
 
 
+# ---------------------------------------------------------------------------
+# A conversation that poisoned itself
+#
+# Measured on 2026-10-23. The agent wrote a regex into a file, so the arguments
+# string carried a raw backslash and was not valid JSON. `json.loads` failed,
+# the handler correctly got `__malformed__`, and then `agent.run` appended
+# `reply.raw` to `messages` with the broken string still in it. Every request
+# after that carried it, and both providers validate the whole conversation:
+#
+#   Cohere: invalid tool call provided in messages[14].tool_calls[0]:
+#           tool arguments must be a stringified JSON object
+#   Nvidia: `messages[14].tool_calls[0].function.arguments` must be a valid
+#           JSON object string: invalid escape at line 1 column 1708
+#
+# 400 is not retryable, so it broke to the fallback, which inherited the same
+# history and failed identically — which is what "the fallback always fails"
+# turned out to be.
+# ---------------------------------------------------------------------------
+
+#: The real shape: a raw backslash, as writing `/\d+/` into a file produces.
+BAD_ARGUMENTS = '{"path": "src/x.ts", "content": "const re = /\\d+\\path/;"}'
+
+
+def _tool_reply(arguments, **extra):
+    return {
+        "message": {
+            "role": "assistant",
+            "content": None,
+            "reasoning": "thinking",
+            "refusal": None,
+            "tool_calls": [
+                {
+                    "id": "c1",
+                    "type": "function",
+                    "index": 0,
+                    "function": {"name": "write_file", "arguments": arguments},
+                }
+            ],
+            **extra,
+        },
+        "finish_reason": "tool_calls",
+    }
+
+
+def test_the_arguments_json_really_is_invalid():
+    """The premise, asserted rather than assumed — if this ever starts parsing,
+    every test below is testing nothing."""
+    with pytest.raises(ValueError):
+        json.loads(BAD_ARGUMENTS)
+
+
+def test_an_unparseable_tool_call_is_made_sendable(monkeypatch):
+    """The echoed message has to parse, or the conversation cannot continue."""
+    monkeypatch.setattr(llm, "_request", lambda *_a, **_kw: _tool_reply(BAD_ARGUMENTS))
+
+    reply = llm.complete_with_tools(MSG, NO_FALLBACK, "m", [])
+
+    echoed = reply.raw["tool_calls"][0]["function"]["arguments"]
+    assert json.loads(echoed) == {}
+
+
+def test_the_handler_still_sees_what_the_model_actually_sent(monkeypatch):
+    """Repairing the echo must not cost the correction. The model only learns
+    what it did wrong because the tool result says so."""
+    monkeypatch.setattr(llm, "_request", lambda *_a, **_kw: _tool_reply(BAD_ARGUMENTS))
+
+    reply = llm.complete_with_tools(MSG, NO_FALLBACK, "m", [])
+
+    assert reply.tool_calls[0].arguments["__malformed__"] == BAD_ARGUMENTS
+
+
+def test_everything_else_in_the_message_is_left_alone(monkeypatch):
+    """`Reply.raw`'s whole point is that the next request echoes it back
+    verbatim, because reconstructing it loses provider-specific fields. So this
+    replaces one string and nothing else."""
+    monkeypatch.setattr(
+        llm,
+        "_request",
+        lambda *_a, **_kw: _tool_reply(BAD_ARGUMENTS, provider_extra="keep me"),
+    )
+
+    reply = llm.complete_with_tools(MSG, NO_FALLBACK, "m", [])
+
+    assert reply.raw["reasoning"] == "thinking"
+    assert reply.raw["refusal"] is None
+    assert reply.raw["provider_extra"] == "keep me"
+    call = reply.raw["tool_calls"][0]
+    assert call["id"] == "c1"            # the id pairs with the `tool` reply
+    assert call["type"] == "function"
+    assert call["index"] == 0
+    assert call["function"]["name"] == "write_file"
+
+
+def test_a_valid_tool_call_is_not_touched_at_all(monkeypatch):
+    """Identity, not an equal copy — the common path must not pay for this."""
+    good = _tool_reply('{"path": "a.ts", "content": "ok"}')
+    monkeypatch.setattr(llm, "_request", lambda *_a, **_kw: good)
+
+    reply = llm.complete_with_tools(MSG, NO_FALLBACK, "m", [])
+
+    assert reply.raw is good["message"]
+    assert reply.tool_calls[0].arguments == {"path": "a.ts", "content": "ok"}
+
+
+def test_only_the_broken_call_is_repaired(monkeypatch):
+    """One bad call among several must not cost the others their arguments."""
+    message = _tool_reply('{"path": "ok.ts", "content": "fine"}')
+    message["message"]["tool_calls"].append(
+        {
+            "id": "c2",
+            "type": "function",
+            "index": 1,
+            "function": {"name": "write_file", "arguments": BAD_ARGUMENTS},
+        }
+    )
+    monkeypatch.setattr(llm, "_request", lambda *_a, **_kw: message)
+
+    reply = llm.complete_with_tools(MSG, NO_FALLBACK, "m", [])
+
+    kept, repaired = reply.raw["tool_calls"]
+    assert json.loads(kept["function"]["arguments"]) == {"path": "ok.ts", "content": "fine"}
+    assert repaired["function"]["arguments"] == "{}"
+    assert repaired["id"] == "c2"
+
+
+def test_arguments_that_parse_to_something_other_than_an_object(monkeypatch):
+    """`json.loads('"hello"')` succeeds and is not a dict. The provider wants an
+    object string, so this is the same defect by another route."""
+    monkeypatch.setattr(llm, "_request", lambda *_a, **_kw: _tool_reply('"hello"'))
+
+    reply = llm.complete_with_tools(MSG, NO_FALLBACK, "m", [])
+
+    assert reply.tool_calls[0].arguments == {"__malformed__": "hello"}
+    assert json.loads(reply.raw["tool_calls"][0]["function"]["arguments"]) == {}
+
+
+# ---------------------------------------------------------------------------
+# A 400 is about the request, not about the model
+# ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# A failure that leaves a trace
+#
+# Nothing on the model path recorded anything. The 400 of 2026-10-23 killed an
+# agent task and left nothing anywhere: the transcript had none, because a
+# failed chat turn is rolled back and the stop message deliberately prints the
+# provider's body without storing it. Diagnosing it took a pasted terminal and
+# six live requests to reproduce.
+# ---------------------------------------------------------------------------
+
+
+def test_a_failure_is_recorded(tmp_path):
+    log = tmp_path / "failures.jsonl"
+
+    llm.record_failure(
+        "a/b", 400, '{"error":{"message":"Provider returned error"}}',
+        messages=[{"role": "user", "content": "hi"}], tools=True, path=log,
+    )
+
+    entry = json.loads(log.read_text(encoding="utf-8").strip())
+    assert entry["model"] == "a/b"
+    assert entry["status"] == 400
+    assert "Provider returned error" in entry["body"]
+    assert entry["tools"] is True
+    assert entry["at"]
+
+
+def test_the_shape_is_logged_and_the_content_is_not(tmp_path):
+    """Enough to tell "the conversation was too big" from "the conversation was
+    malformed", without putting the user's code and prompts in a second file."""
+    log = tmp_path / "failures.jsonl"
+
+    llm.record_failure(
+        "a/b", 400, "{}",
+        messages=[
+            {"role": "user", "content": "my private source code"},
+            {"role": "assistant", "content": "a secret plan"},
+        ],
+        path=log,
+    )
+
+    written = log.read_text(encoding="utf-8")
+    assert "private source code" not in written
+    assert "secret plan" not in written
+    entry = json.loads(written.strip())
+    assert entry["messages"] == 2
+    assert entry["chars"] > 0
+
+
+def test_one_failure_is_always_one_line(tmp_path):
+    """A provider's body is multi-line JSON, and `json.dumps` escaping every
+    newline is the property concurrent appends depend on — the same reason
+    `state.append_event` gives."""
+    log = tmp_path / "failures.jsonl"
+
+    llm.record_failure("a/b", 400, 'line one\nline two\nline three', path=log)
+    llm.record_failure("a/b", 500, "another\nbody", path=log)
+
+    lines = log.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2
+    assert all(json.loads(line) for line in lines)
+
+
+def test_the_body_is_kept_well_past_the_300_the_message_carries(tmp_path):
+    """The 2026-10-23 diagnosis needed the nested `raw` field, which sits past
+    300 characters — the limit `describe_failure` puts on the *message*."""
+    log = tmp_path / "failures.jsonl"
+
+    llm.record_failure("a/b", 400, "x" * 5_000, path=log)
+
+    kept = json.loads(log.read_text(encoding="utf-8").strip())["body"]
+    assert len(kept) == llm.FAILURE_BODY_CHARS
+    assert llm.FAILURE_BODY_CHARS > 300
+
+
+def test_logging_never_raises(tmp_path):
+    """Housekeeping must not be the reason a call fails — `state`'s rule."""
+    llm.record_failure("a/b", 400, "{}", path=tmp_path / "no" / "such" / "dir" / "f.jsonl")
+
+
+def test_the_log_is_trimmed_rather_than_growing_without_bound(tmp_path, monkeypatch):
+    """Nothing else prunes it, and a provider having a bad hour writes a lot of
+    bodies. Half rather than all, so a trim does not discard the context around
+    the failure that prompted someone to look."""
+    log = tmp_path / "failures.jsonl"
+    monkeypatch.setattr(llm, "FAILURE_LOG_MAX_BYTES", 2_000)
+
+    for n in range(60):
+        llm.record_failure("a/b", 400, f"body {n} " + "x" * 200, path=log)
+
+    lines = log.read_text(encoding="utf-8").splitlines()
+    assert 0 < len(lines) < 60
+    assert all(json.loads(line) for line in lines)      # still valid JSONL
+    # The newest survived, which is the half that matters.
+    assert "body 59" in lines[-1]
+
+
+def test_a_real_http_failure_is_logged_through_the_request_layer(monkeypatch, tmp_path):
+    """Recorded where every HTTP failure passes, rather than at each `raise` —
+    there are five of those and they would drift."""
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-x")
+    log = tmp_path / "failures.jsonl"
+    monkeypatch.setattr("majordomo.paths.failures_path", lambda: log)
+    _responder(404, '{"error":{"message":"No endpoints found"}}', monkeypatch)
+
+    with pytest.raises(llm.LLMError):
+        llm.complete(MSG, NO_FALLBACK, "a/b")
+
+    entries = [json.loads(l) for l in log.read_text(encoding="utf-8").splitlines()]
+    assert entries and entries[0]["status"] == 404
+    assert "No endpoints found" in entries[0]["body"]
+
+
+def test_a_400_does_not_blame_the_model(monkeypatch):
+    """It said the id "was rejected and will keep being rejected ... usually a
+    shipped default that has aged out", so the user went and checked whether the
+    model was still free. It was. Confidently wrong advice is worse than none."""
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-x")
+    _responder(400, '{"error":{"message":"Provider returned error"}}', monkeypatch)
+
+    with pytest.raises(llm.LLMError) as caught:
+        llm.complete(MSG, NO_FALLBACK, "a/b")
+
+    said = str(caught.value)
+    assert "rejected the request itself" in said
+    assert "is reachable" in said
+    assert "aged out" not in said
+    assert "Set by:" not in said          # no role list; nothing to edit
+
+
+def test_a_404_still_blames_the_model(monkeypatch):
+    """The advice this project exists to give. A 404 really is a dead id."""
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-x")
+    _responder(404, '{"error":{"message":"No endpoints found"}}', monkeypatch)
+
+    with pytest.raises(llm.LLMError) as caught:
+        llm.complete(MSG, NO_FALLBACK, BRAIN.chat_model)
+
+    said = str(caught.value)
+    assert "will keep being rejected" in said
+    assert "mj config" in said
+
+
 def test_the_agent_path_turns_reasoning_off(monkeypatch):
     """Measured, not preferred. At a 600-token budget this model spent 717
     tokens reasoning and wrote zero characters of answer — and both

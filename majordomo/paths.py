@@ -47,6 +47,24 @@ def activity_fetched_path() -> Path:
     return majordomo_home() / "activity.fetched"
 
 
+def failures_path() -> Path:
+    """Model calls that failed, one JSON object per line.
+
+    Separate from ``error_log_path``, which the Claude Code hook owns and writes
+    from a context where an exception would break someone's editing session.
+    This is the model path, and it exists because nothing on it recorded
+    anything: a 400 on 2026-10-23 took a pasted transcript and six live requests
+    to diagnose, because the provider's own explanation had been printed to a
+    terminal and thrown away.
+
+    A log rather than the transcript, deliberately. The provider's body is long,
+    is not part of the conversation, and must not be replayed to the model or
+    reach ``/build`` and the memory proposer — which is exactly why the stop
+    message keeps it out. Here it is diagnostics, and safe to delete.
+    """
+    return majordomo_home() / "failures.jsonl"
+
+
 def models_cache_path() -> Path:
     """Context windows read from the provider's model registry.
 

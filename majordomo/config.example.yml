@@ -59,7 +59,10 @@ brain:
 
   worker_model: dots-studio/dots-3-note-preview:free
   fuser_model: nvidia/nemotron-3-ultra-550b-a55b:free
-  reducer_model: nvidia/nemotron-3-super-120b-a12b:free
+  # Was nemotron-3-super-120b until 2026-10-23, when it turned out to be dead
+  # rather than stale: the endpoint answers 404 "Not found for account" while
+  # its listing still looks fine. Only /models/{id}/endpoints says otherwise.
+  reducer_model: nvidia/nemotron-3.5-lightning:free
   chat_model: dots-studio/dots-3-note-preview:free
   agent_model: cohere/north-mini-code:free
   fallback_model: nvidia/nemotron-3-ultra-550b-a55b:free

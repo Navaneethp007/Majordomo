@@ -25,10 +25,11 @@ wrong way round.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable
 
+from majordomo import markers
 from majordomo.config import Config
 
 # Re-exported, not owned. The REPL is one consumer of the conversation model,
@@ -887,6 +888,34 @@ def run_agent(
         terminal.write(f"  {outcome.stopped_detail}")
 
 
+def _resolved(handoff, outcome: str) -> str:
+    """What the stored turn says once the offer has been answered.
+
+    The model's own prose, plus one past-tense line when there is something to
+    add. Never the offer — an offer-shaped turn in the history is a worked
+    example of a hand-off with no marker in it, and the model copies the shape
+    rather than the marker. See ``markers.HANDED_OFF``.
+
+    A leaked tool call still contributes ``NO_TOOLS_HERE``: that one is not
+    offer-shaped, and "a call was attempted and nothing ran" is a fact the next
+    turn needs, or the block vanishing reads as the model simply saying less.
+
+    Never empty. A reply that was *nothing but* the marker has no prose to keep,
+    and storing "" there would leave the conversation with a blank assistant
+    turn — so the accepted path falls back to saying the hand-off happened.
+    """
+    from majordomo import prompts
+
+    parts = [handoff.kept] if handoff.kept else []
+    if handoff.leaked:
+        parts.append(prompts.NO_TOOLS_HERE)
+    if outcome:
+        parts.append(outcome)
+    if not parts:
+        parts.append(markers.HANDED_OFF)
+    return "\n\n".join(parts)
+
+
 def _restate_last_answer(session: Session, content: str) -> None:
     """Rewrite the assistant turn just stored, in both the context and the record.
 
@@ -899,10 +928,14 @@ def _restate_last_answer(session: Session, content: str) -> None:
 
     The rule: what is stored is what you were shown.
     """
-    replacement = Turn(role="assistant", content=content, at=_now())
     for record in (session.turns, session.log):
         if record and record[-1].role == "assistant":
-            record[-1] = replacement
+            # `kind` carried across rather than defaulted away. No assistant
+            # turn sets one today, so nothing is broken — but this rebuilt the
+            # Turn from scratch, so the first one that does would have had it
+            # silently erased by a function whose job is only to change the
+            # text. `replace` keeps every field this does not mean to touch.
+            record[-1] = replace(record[-1], content=content, at=_now())
 
 
 def _offer_agent(session, config, reply, asked_for, terminal: Terminal = HEADLESS) -> bool:
@@ -935,7 +968,7 @@ def _offer_agent(session, config, reply, asked_for, terminal: Terminal = HEADLES
         shown.append(prompts.NO_TOOLS_HERE)
 
     task = handoff.task
-    shown.append("That needs the agent, which can read and change files here.")
+    shown.append(markers.OFFER_SENTENCE)
     shown.append(f"  {task}")
 
     # Built raw, rendered only on the way to the screen. `kept` used to be
@@ -949,36 +982,52 @@ def _offer_agent(session, config, reply, asked_for, terminal: Terminal = HEADLES
     # It read as `mj  >` here and `mj  ›` everywhere else, which looks like two
     # different things are speaking.
     terminal.write(f"\nmj  › {render_mod.render(body)}\n")
-    _restate_last_answer(session, body)
 
-    # After the reply is on screen and stored, before the y/N. This path printed
-    # no directory at all, which is the worse of the two: `_offer_plan` at least
-    # guessed out loud, while "Run it? [y/N]" on a reply you never asked to be
-    # actionable looked like it had nowhere in particular to go.
+    # ── WHY THE STORE IS WRITTEN IN A `finally` AND NOT HERE ────────────────
+    # `body` is what you are *shown*. It used to be what was stored too, and
+    # that is what broke the feature: an offer-shaped turn with the marker
+    # removed taught the model to write offer-shaped prose with no marker, which
+    # `classify_reply` cannot recognise — so later offers silently stopped
+    # firing. 16 such turns across 8 transcripts; 3 of 7 offers dud in one
+    # conversation. See `markers.HANDED_OFF`.
     #
-    # Deliberately not part of `body`. That string is the stored turn, and where
-    # this process happens to be running is a fact about the process, not
-    # something said in the conversation — the same line `run_agent` draws for
-    # the compaction notice.
-    root = project_directory(session, terminal)
-    if root is None:
-        return True
-    terminal.write(f"  (the agent will work in {root})")
-
+    # So the turn records what the offer *became*, which is only known once it
+    # has been answered. The `finally` is not decoration: `send` has already
+    # stored the raw reply, marker and all, so **every** path out of here from
+    # this point must rewrite it. The directory abort below is the one that
+    # would otherwise return with a bare `NEEDS_AGENT:` in the conversation —
+    # precisely the defect `_restate_last_answer` exists to prevent.
+    outcome = markers.DECLINED_HANDOFF
     try:
-        go = terminal.yes("  Run it? [y/N] ")
-    except KeyboardInterrupt:
-        # Declines this offer and returns to the prompt. Letting it through
-        # would end the conversation over a change of mind about one task.
-        terminal.write("")
-        go = False
+        # Before the y/N, and deliberately not part of `body`: where this
+        # process happens to be running is a fact about the process, not
+        # something said in the conversation — the same line `run_agent` draws
+        # for the compaction notice.
+        root = project_directory(session, terminal)
+        if root is None:
+            return True
+        terminal.write(f"  (the agent will work in {root})")
 
-    if not go:
-        terminal.write("[not run - /agent <task> whenever you want it]\n")
+        try:
+            go = terminal.yes("  Run it? [y/N] ")
+        except KeyboardInterrupt:
+            # Declines this offer and returns to the prompt. Letting it through
+            # would end the conversation over a change of mind about one task.
+            terminal.write("")
+            go = False
+
+        if not go:
+            terminal.write("[not run - /agent <task> whenever you want it]\n")
+            return True
+
+        # Accepted. The hand-off is recorded by `run_agent`, which appends
+        # `[I asked the agent to: ...]` and the report — so this turn says
+        # nothing further and is simply the prose the model wrote.
+        outcome = ""
+        run_agent(session, config, task, terminal)
         return True
-
-    run_agent(session, config, task, terminal)
-    return True
+    finally:
+        _restate_last_answer(session, _resolved(handoff, outcome))
 
 
 def read_into(session: Session, path: str, terminal: Terminal = HEADLESS) -> bool:

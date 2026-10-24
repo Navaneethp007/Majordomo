@@ -1285,7 +1285,7 @@ def answer_once(config, question: str, *, refresh: bool = True, explain: bool = 
     """
     from majordomo import activity as activity_mod
     from majordomo import context as context_mod
-    from majordomo import prompts
+    from majordomo import markers, prompts
     from majordomo.llm import LLMError, MissingApiKey, complete
 
     # Opportunistic, never blocking: if the cache is old we try to top it up,
@@ -1334,7 +1334,12 @@ def answer_once(config, question: str, *, refresh: bool = True, explain: bool = 
             safe_print(prompts.NO_TOOLS_HERE)
             safe_print("")
 
-        safe_print("That needs the agent, which can read and change files:")
+        # From `markers`, where `chat` reads it too. These were two literals and
+        # they had already drifted — "files here." against "files:" — which was
+        # harmless only while neither was stored. The chat copy has just stopped
+        # being stored precisely because a stored sentence became load-bearing,
+        # and a near-duplicate left here is how that comes back.
+        safe_print(markers.OFFER_SENTENCE)
         safe_print(f"  mj do {_shell_quote(handoff.task)}")
         caveat = describe_quoting(handoff.task)
         if caveat:

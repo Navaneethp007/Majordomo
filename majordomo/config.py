@@ -73,7 +73,29 @@ DEFAULTS: dict[str, Any] = {
         "fuser_model": "nvidia/nemotron-3-ultra-550b-a55b:free",
         # The escalation path: read an oversized payload in chunks and extract
         # what matters. Also unattended, so the same reasoning applies.
-        "reducer_model": "nvidia/nemotron-3-super-120b-a12b:free",
+        #
+        # Was `nvidia/nemotron-3-super-120b-a12b:free` until 2026-10-23, when it
+        # turned out to be **dead rather than merely stale**: the endpoint
+        # answers `404 Function '...': Not found for account`. Its listing still
+        # looks fine — free, no expiry date, 262,144 context — and only
+        # `/models/{id}/endpoints` says otherwise, with `status: -5`.
+        #
+        # That value is undocumented. OpenRouter's SDKs define the enum
+        # (0, -1, -2, -3, -5, -10) and name the constants `EndpointStatusMinus5`
+        # and so on, which says nothing. It was established by asking: of 17
+        # sampled free endpoints, 14 were 0 and 3 were -5, and the one that
+        # could be tested returned 404.
+        #
+        # This is the role that hides such a thing best: it fires only when a
+        # payload passes `router.size_threshold_tokens`, so it can be broken for
+        # weeks without a briefing visibly failing.
+        #
+        # Replacement measured rather than assumed. On a 37,000-token payload —
+        # near what this role actually sees — lightning answered correctly in
+        # 9.9s against nemotron-ultra's 7.0s. Small payloads were far slower
+        # (94s once, 27s warm), which reads as cold-start queueing rather than
+        # anything size-dependent, and this role is unattended anyway.
+        "reducer_model": "nvidia/nemotron-3.5-lightning:free",
         # `mj ask` and `mj chat`. A different job from the briefing roles: those
         # compress a payload once, this has to hold a thread across twenty turns
         # and disagree with you — and you are sitting there while it does, so
@@ -99,10 +121,10 @@ DEFAULTS: dict[str, Any] = {
         # replaces, so the compaction threshold below needed no change to make
         # the swap — 18% of the window became 19%.
         #
-        # The alternative, if tool calls come back malformed, is
-        # `nvidia/nemotron-3-super-120b-a12b:free` (120B/12B active, 262,144).
-        # It is second rather than first because `fallback_model` is already
-        # NVIDIA, and a primary and a fallback from one provider fail together.
+        # The alternative named here was `nvidia/nemotron-3-super-120b-a12b:free`
+        # until 2026-10-23, when that model turned out to be returning 404 — see
+        # `reducer_model` above. A second choice that does not work is worse than
+        # none, because it is the one reached for in a hurry.
         "agent_model": "cohere/north-mini-code:free",
         # Tried once, for any role, when its own model fails a retryable way.
         #

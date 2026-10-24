@@ -1849,12 +1849,161 @@ def stored_after(reply, answer="n"):
 def test_a_bare_marker_is_not_left_in_the_conversation():
     """`send` stores the reply the moment it arrives, so suppressing it on
     screen alone left the marker replayed to the model next turn, restored by
-    --resume, and handed to the memory proposer at exit."""
+    --resume, and handed to the memory proposer at exit.
+
+    The third assertion used to require the offer *sentence* in the stored turn,
+    which is how this feature broke: an offer-shaped turn with the marker
+    removed is a worked example of a hand-off that has no marker in it, and the
+    model copies the shape. It now asserts the opposite — see
+    `test_the_stored_turn_is_not_shaped_like_an_offer`. What stays is the real
+    safety property: no protocol token in the conversation, and something
+    non-empty left behind.
+    """
     session = stored_after("NEEDS_AGENT: review the raad-whatsapp folder")
 
     assert prompts.NEEDS_AGENT_MARKER not in session.turns[-1].content
     assert prompts.NEEDS_AGENT_MARKER not in session.log[-1].content
-    assert "needs the agent" in session.turns[-1].content
+    assert session.turns[-1].content.strip()        # not a blank turn either
+
+
+# ---------------------------------------------------------------------------
+# The stored turn records the outcome, not the offer
+#
+# Measured on 2026-10-24 across 8 transcripts: 16 offer-shaped assistant turns,
+# **none** carrying the marker. `_offer_agent` stored what it showed, so the
+# conversation filled with worked examples of a hand-off that has no marker in
+# it. The model copied the shape, `classify_reply` could not recognise the
+# copy, and later offers silently stopped firing — 3 of 7 dud in one 84-turn
+# conversation, all three after the examples had accumulated. The user said "go
+# ahead" three times into a prompt that was never shown.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("answer", ["y", "n"], ids=["accepted", "declined"])
+def test_the_stored_turn_is_not_shaped_like_an_offer(answer):
+    """The defect, as one assertion, on both paths.
+
+    A turn that still said "That needs the agent…" with the task indented under
+    it is the template. Whether the offer was taken or refused, the history must
+    not contain one.
+    """
+    session = stored_after(
+        "Some context.\n\nNEEDS_AGENT: review the shotdex folder", answer=answer
+    )
+
+    stored = session.turns[-1].content
+    assert markers.OFFER_SENTENCE not in stored
+    assert "needs the agent" not in stored
+    assert "Some context." in stored            # the model's prose survives
+
+
+@pytest.mark.parametrize("answer", ["y", "n"], ids=["accepted", "declined"])
+def test_the_stored_turn_cannot_be_read_back_as_a_hand_off(answer):
+    """The property behind the assertion above. Whatever is stored, feeding it
+    back through the parser must not look like a request to hand off — that is
+    what the model imitating it would produce."""
+    session = stored_after("NEEDS_AGENT: do the thing", answer=answer)
+
+    assert prompts.classify_reply(session.turns[-1].content, "asked") is None
+
+
+def test_an_accepted_offer_stores_only_the_prose():
+    """`run_agent` already appends `[I asked the agent to: ...]` and the report,
+    so a second "I handed this over" would be the only duplication in the
+    file."""
+    session = stored_after("Here is why.\n\nNEEDS_AGENT: do the thing", answer="y")
+
+    handoff_turn = session.turns[-1]
+    assert markers.HANDED_OFF not in handoff_turn.content
+    assert markers.DECLINED_HANDOFF not in handoff_turn.content
+
+
+def test_a_bare_marker_accepted_still_stores_something():
+    """A reply that was *nothing but* the marker has no prose to keep, and a
+    blank assistant turn is worse than a short one."""
+    session = stored_after("NEEDS_AGENT: do the thing", answer="y")
+
+    stored = next(t for t in session.turns if t.role == "assistant").content
+    assert stored.strip()
+    assert markers.HANDED_OFF in stored
+
+
+def test_a_declined_offer_names_the_way_back():
+    """Declining has to leave a real second chance rather than a dead end."""
+    session = stored_after("Here is why.\n\nNEEDS_AGENT: do the thing", answer="n")
+
+    stored = session.turns[-1].content
+    assert markers.DECLINED_HANDOFF in stored
+    assert "/agent" in stored
+    assert "Here is why." in stored
+
+
+def test_a_leaked_call_still_says_a_call_was_attempted():
+    """`NO_TOOLS_HERE` is not offer-shaped, and "a call was attempted and
+    nothing ran" is a fact the next turn needs — otherwise the block vanishing
+    reads as the model simply saying less."""
+    session = stored_after("Some prose.\n\n<tool_call>ls</tool_call>", answer="n")
+
+    stored = session.turns[-1].content
+    assert prompts.NO_TOOLS_HERE in stored
+    assert markers.OFFER_SENTENCE not in stored
+
+
+def test_the_offer_still_appears_on_screen(capsys):
+    """Only the *stored* turn changed. The person still has to be told what is
+    about to happen before being asked to approve it."""
+    said: list[str] = []
+    session = chat.Session(system="SYS")
+    session.turns = [chat.Turn("assistant", "NEEDS_AGENT: do the thing")]
+    session.log = list(session.turns)
+
+    chat._offer_agent(
+        session, CFG, "NEEDS_AGENT: do the thing", "asked", fake_terminal(said, "n")
+    )
+
+    screen = "\n".join(said)
+    assert markers.OFFER_SENTENCE in screen
+    assert "do the thing" in screen
+
+
+def test_the_marker_is_gone_even_when_the_directory_is_refused():
+    """The hole moving the restate would otherwise open.
+
+    `send` has already stored the raw reply, so an early return between the
+    offer and the y/N leaves a bare `NEEDS_AGENT:` in the conversation — which
+    is the exact defect `_restate_last_answer` exists to prevent. Hence the
+    `finally`.
+    """
+    said: list[str] = []
+    session = chat.Session(system="SYS")
+    session.turns = [chat.Turn("assistant", "NEEDS_AGENT: do the thing")]
+    session.log = list(session.turns)
+    # Every answer is a path that is not a directory, so `project_directory`
+    # exhausts its attempts and returns None.
+    terminal = chat.Terminal(write=said.append, ask=lambda _q: "/nope/not/here")
+
+    took_over = chat._offer_agent(
+        session, CFG, "NEEDS_AGENT: do the thing", "asked", terminal
+    )
+
+    assert took_over is True
+    for record in (session.turns, session.log):
+        assert prompts.NEEDS_AGENT_MARKER not in record[-1].content
+        assert record[-1].content.strip()
+
+
+def test_restating_keeps_the_turn_kind():
+    """It rebuilt the Turn from scratch, so a `kind` would have been silently
+    erased by a function whose job is only to change the text. No assistant turn
+    sets one today; this is the trap, not a live bug."""
+    session = chat.Session(system="SYS")
+    session.turns = [chat.Turn("assistant", "original", kind="something")]
+    session.log = list(session.turns)
+
+    chat._restate_last_answer(session, "replaced")
+
+    assert session.turns[-1].content == "replaced"
+    assert session.turns[-1].kind == "something"
 
 
 def test_leaked_markup_is_not_left_in_the_conversation():
@@ -2602,10 +2751,19 @@ def test_it_is_asked_once_for_the_whole_conversation(tmp_path):
 
 def test_pressing_enter_accepts_the_current_directory(tmp_path):
     """Which is also what a headless caller gets, so a caller that passes no
-    terminal behaves exactly as it did before there was a question."""
+    terminal behaves exactly as it did before there was a question.
+
+    Compared against the **resolved** cwd, because that is what
+    `project_directory` promises to store. This failed intermittently against a
+    bare `Path.cwd()`: on Windows a process whose working directory carries a
+    lowercase drive letter gets `c:\\Users\\...` from `cwd()` and
+    `C:\\Users\\...` from `resolve()`, so the test was comparing an unresolved
+    path to a resolved one and only noticed when the shell happened to supply
+    the lowercase form.
+    """
     session = chat.Session(system="SYS", path=tmp_path / "c.jsonl")
 
-    assert chat.project_directory(session, chat.HEADLESS) == str(Path.cwd())
+    assert chat.project_directory(session, chat.HEADLESS) == str(Path.cwd().resolve())
 
 
 def test_a_typo_is_refused_and_asked_again(tmp_path):
