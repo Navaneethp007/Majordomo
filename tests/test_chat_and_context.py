@@ -2791,6 +2791,54 @@ def test_a_file_is_not_a_project_root(tmp_path):
     assert chat.project_directory(session, terminal) is None
 
 
+def test_choosing_your_home_directory_says_so(tmp_path, monkeypatch):
+    """A home directory is a legal project root and the containment check will
+    honour it faithfully, which is the problem: `~/.ssh` is inside it. Said at
+    the moment of choosing, which is the only moment it can change anything.
+
+    This is the run that produced the seven-prompt transcript — the directory
+    question was answered with Enter at `C:\\Users\\nvps7`.
+    """
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    said = []
+    session = chat.Session(system="SYS", path=tmp_path / "c.jsonl")
+    terminal = chat.Terminal(write=said.append, ask=lambda _q: str(tmp_path))
+
+    assert chat.project_directory(session, terminal) == str(tmp_path.resolve())
+    assert "home directory" in "\n".join(said)
+
+
+def test_a_project_inside_your_home_directory_does_not(tmp_path, monkeypatch):
+    """Which is the normal case, and a note that fires for it is a note nobody
+    reads."""
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    project = tmp_path / "shotdex"
+    project.mkdir()
+    said = []
+    session = chat.Session(system="SYS", path=tmp_path / "c.jsonl")
+    terminal = chat.Terminal(write=said.append, ask=lambda _q: str(project))
+
+    assert chat.project_directory(session, terminal) == str(project.resolve())
+    assert "home directory" not in "\n".join(said)
+
+
+def test_is_home_survives_a_lowercase_drive_letter(tmp_path, monkeypatch):
+    """Compared resolved, because on Windows `c:\\users\\x` and `C:\\Users\\x`
+    are one directory and two strings — the trap that made
+    `project_directory`'s own test flaky."""
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    shouty = str(tmp_path)
+    quiet = shouty[0].lower() + shouty[1:] if shouty[1:2] == ":" else shouty
+
+    assert chat.is_home(shouty)
+    assert chat.is_home(quiet)
+    assert not chat.is_home(tmp_path / "nope")
+
+
 def test_a_tilde_is_expanded_because_a_prompt_is_not_a_shell(tmp_path, monkeypatch):
     """The one difference from `cmd_do`, and it is needed here where it is not
     needed there: argparse receives a path a shell has already expanded, and a
@@ -3826,3 +3874,151 @@ def test_the_pasted_line_count_excludes_the_fence():
     turn = chat.Turn(role="user", content=material, at="x", kind=kind)
 
     assert "pasted 3 lines" in chat._briefing_line(turn)
+
+# ---------------------------------------------------------------------------
+# A stopped run told the user and not the model
+#
+# `agent_report`'s salvage branch stored the salvaged body and left
+# `stopped_because` to the screen, so a run that hit the 24-step cap reached the
+# next turn as a bare tool result. The chat model, given no stop reason and no
+# step count, reported that the agent "hasn't reported back yet" and re-issued a
+# 400-word briefing that re-read twelve files. It was not being careless; it was
+# never told.
+# ---------------------------------------------------------------------------
+
+
+def _capped_outcome(**kwargs):
+    from majordomo import agent as agent_mod
+
+    steps = kwargs.pop(
+        "steps",
+        [
+            agent_mod.Step("read_file", {"path": "page.tsx"}, "FILE BODY"),
+            agent_mod.Step("edit_file", {"path": "page.tsx"}, "Replaced", True, True),
+        ],
+    )
+    defaults = dict(
+        steps=steps,
+        stopped_because="reached the 24-step limit without finishing",
+        turns_used=24,
+        steps_allowed=24,
+    )
+    defaults.update(kwargs)
+    return agent_mod.Outcome(**defaults)
+
+
+def test_a_capped_run_stores_the_reason_it_stopped(tmp_path):
+    """The defect, in one assertion. The user saw `[stopped: ...]`; the stored
+    turn — which is what the model reads next and what `--resume` restores —
+    carried only the salvaged file body."""
+    session = chat.Session(system="SYS", path=tmp_path / "c.jsonl")
+    terminal = chat.Terminal(write=lambda _t: None, ask=_answering(""))
+
+    with mock.patch("majordomo.agent.run", return_value=_capped_outcome()):
+        chat.run_agent(session, CFG, "rewrite the timer", terminal)
+
+    stored = session.turns[-1].content
+    assert "reached the 24-step limit" in stored
+    # And the trail, so the next run knows what this one already did.
+    assert "page.tsx" in stored
+    assert "edited:" in stored
+
+
+def test_a_clean_run_gets_no_trail(tmp_path):
+    """A run with its own answer has already said what it did, in better words
+    than a projection can. Appending a trail to every successful agent turn
+    would be noise on the common path."""
+    from majordomo import agent as agent_mod
+
+    session = chat.Session(system="SYS", path=tmp_path / "c.jsonl")
+    terminal = chat.Terminal(write=lambda _t: None, ask=_answering(""))
+    finished = agent_mod.Outcome(
+        answer="Rewrote the audio engine.",
+        steps=[agent_mod.Step("edit_file", {"path": "a.ts"}, "Replaced", True, True)],
+        turns_used=4,
+        steps_allowed=24,
+    )
+
+    with mock.patch("majordomo.agent.run", return_value=finished):
+        chat.run_agent(session, CFG, "rewrite it", terminal)
+
+    assert session.turns[-1].content == "Rewrote the audio engine."
+
+
+def test_the_trail_goes_last_so_clipping_keeps_it(tmp_path):
+    """`agent_briefing` clips a long turn from the front — "the end of a turn is
+    the part the next one answers" — so the trail survives and the tool body in
+    front of it is what gets eaten. Trail-first would be the worst ordering
+    available, and it falls out of the existing mechanism rather than new code.
+    """
+    from majordomo import agent as agent_mod
+
+    session = chat.Session(system="SYS", path=tmp_path / "c.jsonl")
+    terminal = chat.Terminal(write=lambda _t: None, ask=_answering(""))
+    huge = agent_mod.Step("run_command", {"command": "pytest"}, "Q" * 7000)
+
+    with mock.patch(
+        "majordomo.agent.run", return_value=_capped_outcome(steps=[huge])
+    ):
+        chat.run_agent(session, CFG, "run the tests", terminal)
+
+    stored = session.turns[-1].content
+    assert stored.rstrip().endswith("pytest")
+    briefing = chat.agent_briefing(session)
+    # The body was clipped away; the part that says what happened was not.
+    assert agent_mod.DIGEST_MARKER in briefing
+    assert "reached the 24-step limit" in briefing
+
+
+def test_the_next_handoff_inherits_what_the_last_run_did(tmp_path):
+    """The whole point, end to end. The second run used to start from an empty
+    agent conversation: `Outcome` is a local of `agent.run`, so it re-read
+    twelve files to re-learn what the first already knew. No new persistence —
+    the report becomes a `Turn` and `agent_briefing` was already rendering those
+    into the next seed. The channel existed and carried the wrong text."""
+    from majordomo import agent as agent_mod
+
+    session = chat.Session(system="SYS", path=tmp_path / "c.jsonl")
+    terminal = chat.Terminal(write=lambda _t: None, ask=_answering(""))
+
+    with mock.patch("majordomo.agent.run", return_value=_capped_outcome()):
+        chat.run_agent(session, CFG, "rewrite the timer", terminal)
+
+    with mock.patch(
+        "majordomo.agent.run", return_value=agent_mod.Outcome(answer="done")
+    ) as second:
+        chat.run_agent(session, CFG, "continue", terminal)
+
+    background = second.call_args.kwargs["background"]
+    assert agent_mod.DIGEST_MARKER in background
+    assert "page.tsx" in background
+    assert "reached the 24-step limit" in background
+
+
+def test_a_capped_run_says_how_many_steps_it_spent(tmp_path):
+    """Nothing reported this before, so a run that spent five steps and one that
+    spent twenty-three looked identical — which is why "it stops in between
+    tasks" was the only description of the symptom available."""
+    said: list[str] = []
+    session = chat.Session(system="SYS", path=tmp_path / "c.jsonl")
+    terminal = chat.Terminal(write=said.append, ask=_answering(""))
+
+    with mock.patch("majordomo.agent.run", return_value=_capped_outcome()):
+        chat.run_agent(session, CFG, "rewrite the timer", terminal)
+
+    assert any("used 24 of 24 steps" in line for line in said)
+
+
+def test_the_stop_line_is_still_said_once(tmp_path):
+    """The screen guard now asks the composed string rather than `report.text`,
+    because the trail may have carried the reason. Saying it twice reads as two
+    separate problems."""
+    said: list[str] = []
+    session = chat.Session(system="SYS", path=tmp_path / "c.jsonl")
+    terminal = chat.Terminal(write=said.append, ask=_answering(""))
+
+    with mock.patch("majordomo.agent.run", return_value=_capped_outcome()):
+        chat.run_agent(session, CFG, "rewrite the timer", terminal)
+
+    whole = "\n".join(said)
+    assert whole.count("reached the 24-step limit") == 1

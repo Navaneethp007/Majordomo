@@ -134,8 +134,20 @@ DEFAULTS: dict[str, Any] = {
         # the free list entirely. A fallback on a different provider is what
         # keeps one such change from taking out every role at once.
         #
-        # Set to "" to disable. A fallback equal to the primary is skipped.
-        "fallback_model": "nvidia/nemotron-3-ultra-550b-a55b:free",
+        # Set to "" to disable. A fallback equal to the primary **on the same
+        # endpoint** is skipped; the same id reached through a second provider
+        # is a real second route, which is why that check compares the leg and
+        # not just the id.
+        #
+        # NVIDIA's own spelling, i.e. the OpenRouter id without `:free`, because
+        # `fallback_base_url` below points at NVIDIA. The suffix is OpenRouter's
+        # listing convention, not part of the model's name.
+        #
+        # This also fixes something that was silently true for weeks: `fuser_model`
+        # and `fallback_model` were the *same OpenRouter id*, and the skip
+        # compared ids — so the role that writes the spoken briefing had no
+        # fallback at all.
+        "fallback_model": "nvidia/nemotron-3-ultra-550b-a55b",
         # When a chat's total context passes this, fold the oldest turns into a
         # summary and keep the recent ones verbatim. This is the alarm, not the
         # target.
@@ -155,7 +167,7 @@ DEFAULTS: dict[str, Any] = {
         # `limits` keeps them apart with a reserve each — and the agent's is the
         # larger, so from the same window it resolves *lower* than chat's. That
         # inverts the two constants this replaced (48,000 against 32,000), which
-        # is the point: an agent step must leave room for a reply, eight tool
+        # is the point: an agent step must leave room for a reply, nine tool
         # schemas and however many tool results the model asked for, so it has
         # to fold sooner rather than later.
         "agent_compact_threshold_tokens": 0,
@@ -194,7 +206,67 @@ DEFAULTS: dict[str, Any] = {
         # a machine where that is what a shell means. It changes what the model
         # is *told*, not what runs — so a value that disagrees with the real
         # shell is worse than leaving this empty.
+        # ── The fallback's own provider ─────────────────────────────────────
+        # Empty means "inherit the primary's". These name NVIDIA's own endpoint
+        # because a fallback on the same host as the primary is not a fallback:
+        # when OpenRouter answered `400 Provider returned error` on 2026-10-23,
+        # the "fallback" failed in the same request to the same host, which is
+        # what one endpoint predicts.
+        #
+        # The ids differ by exactly the suffix. `nvidia/nemotron-3-ultra-550b-a55b:free`
+        # is OpenRouter's spelling of a model NVIDIA serves itself as
+        # `nvidia/nemotron-3-ultra-550b-a55b` — checked against
+        # `integrate.api.nvidia.com/v1/models`, which lists 85 models including
+        # that one.
+        #
+        # Worth recording what this makes possible: `nvidia/nemotron-3-super-120b-a12b`
+        # is *alive* on NVIDIA's endpoint while OpenRouter's route to it answers
+        # `404 Not found for account` with `status: -5`. The model was never
+        # dead; one provider's route to it was. That is this feature's whole
+        # argument, in one data point.
+        #
+        # **Inert until keyed.** With `NVIDIA_API_KEY` unset the fallback counts
+        # as *not configured* rather than as broken: `llm._request` raises the
+        # primary's real error and appends one line naming the variable. Without
+        # that, a transient OpenRouter 503 would turn into "Set the
+        # NVIDIA_API_KEY environment variable" — a working command becoming a
+        # hard failure over a default the user never chose, since `MissingApiKey`
+        # is what `mj brief` exits 1 on.
+        "fallback_provider": "nvidia",
+        "fallback_base_url": "https://integrate.api.nvidia.com/v1",
+        "fallback_api_key_env": "NVIDIA_API_KEY",
         "agent_shell": "",
+        # Seconds `run_command` gives a command before killing it.
+        #
+        # 120 is right for the thing this was written for — a stuck test run —
+        # and wrong for an install. `npm install` on a cold cache routinely
+        # passes two minutes, so on 2026-10-25 an agent asked to set up a Node
+        # project could not finish one: the command was killed, and the only
+        # inference available from "exceeded 120s" is to bound the runtime, so
+        # it tried `timeout 60 npm install` — which on cmd.exe is a *sleep* with
+        # different syntax — twice, and hit the step cap.
+        #
+        # Raise it if you work in ecosystems that install slowly. Do not raise
+        # it hoping to run a dev server: those never exit, so a bigger number
+        # only means waiting longer for the same kill.
+        "agent_command_timeout": 120,
+        # How many model calls one agent task may take before it stops.
+        #
+        # A real number rather than 0-means-derive, which is what every
+        # other agent integer here uses: there is nothing to derive a step
+        # count from. A window bounds how much one step may carry, not how
+        # many steps a job is worth.
+        #
+        # 24 is what shipped and stays. Two measured runs hit it without
+        # finishing, and in both the steps were wasted rather than too few:
+        # a 256-line file read six times because the truncation notice did
+        # not say which lines came back, then all of those reads repeated
+        # because a stopped run told the user it had been capped and told
+        # the model nothing. Both are fixed. Raise this for a job that is
+        # genuinely large — a fifteen-file rewrite is not a 24-step task
+        # — rather than to paper over a loop, which a bigger number only
+        # makes more expensive.
+        "agent_max_steps": 24,
         "timeout": 120.0,
         "temperature": 0.3,
     },
@@ -404,6 +476,49 @@ MODEL_ROLES: tuple[tuple[str, str, str], ...] = (
 
 
 @dataclass(frozen=True)
+class RoleNeeds:
+    """What a role requires of a model, for ``mj config --pick``.
+
+    A table beside ``MODEL_ROLES`` rather than a fourth element on it. Widening
+    that tuple would break all three ``for … in MODEL_ROLES`` unpacks
+    (``cli``, ``llm._roles_using``, and the test that checks they agree), and a
+    *capability* is a different fact from a *purpose*: the purpose is prose for
+    a human, this is a filter. ``test_the_role_needs_cover_every_role`` keeps
+    the two tables over one set of keys, which is the derived-not-duplicated
+    discipline without the breakage.
+
+    Attributes:
+        tools: the role calls tools, so the model must support them.
+        min_context: the smallest useful window, or 0 for "anything".
+    """
+
+    tools: bool = False
+    min_context: int = 0
+
+
+#: Role label -> what that role needs. Keyed by the same labels as MODEL_ROLES.
+ROLE_NEEDS: dict[str, RoleNeeds] = {
+    # Compression of one source's payload. Short in, short out.
+    "worker": RoleNeeds(),
+    # Four sentences of spoken prose; chosen for instruction-following.
+    "fuser": RoleNeeds(),
+    # The escalation path: it exists *because* a payload was too big, so a
+    # small window is the one disqualifying property. `MAX_THRESHOLD` is the
+    # figure `limits` already calls "past this, folding less stops helping".
+    "reducer": RoleNeeds(min_context=128_000),
+    # A conversation, held across twenty turns.
+    "chat": RoleNeeds(),
+    # `mj do` and `/agent`. Tool calling is not optional — a model without it
+    # cannot do anything at all here, which is the failure worth preventing at
+    # the point of choosing rather than discovering mid-task.
+    "agent": RoleNeeds(tools=True),
+    # Stands in for *any* role, including the agent, so it needs the union of
+    # what they need. `complete_with_tools` routes through it.
+    "fallback": RoleNeeds(tools=True),
+}
+
+
+@dataclass(frozen=True)
 class BrainConfig:
     provider: str
     base_url: str
@@ -427,6 +542,25 @@ class BrainConfig:
     agent_reasoning: bool = False
     # Empty means `tools.shell_name()` — what `shell=True` really invokes.
     agent_shell: str = ""
+    # Seconds before `run_command` kills what it started. See DEFAULTS.
+    agent_command_timeout: int = 120
+    # Model calls one agent task may take. See DEFAULTS for why 24, and
+    # why it is not 0-means-derive.
+    agent_max_steps: int = 24
+    # ── Where the fallback model lives ──────────────────────────────────────
+    # Empty means "inherit the primary's", exactly as `asr_*` does for voice —
+    # and, as there, empty means *inherit* and not *keyless*. Keyless is spelled
+    # by blanking `api_key_env` itself, which then resolves through to here. The
+    # one arrangement this cannot express is a keyless fallback beside a keyed
+    # primary.
+    #
+    # Defaulted empty on the dataclass while `DEFAULTS` names NVIDIA, which is
+    # deliberate: every hand-built `BrainConfig` in the suite keeps its
+    # single-endpoint behaviour, and only a config that went through `build`
+    # gets a second provider.
+    fallback_provider: str = ""
+    fallback_base_url: str = ""
+    fallback_api_key_env: str = ""
 
 
 @dataclass(frozen=True)
@@ -583,6 +717,87 @@ def resolve_api_key(env_name: str) -> str | None:
     return os.environ.get(env_name) or None
 
 
+@dataclass(frozen=True)
+class Leg:
+    """One endpoint a request can go to: where, who, and under what name.
+
+    ``brain`` had exactly one of these and read its three fields directly, so
+    ``fallback_model`` was only *a different model id sent to the same endpoint
+    on the same account* — while the annotated config promised, twice, that a
+    fallback should live on a different provider. The documentation described a
+    feature the code could not perform.
+
+    A value rather than three ``fallback_x or x`` expressions at each use site,
+    and that is the point. The only other inherit-able pair in this package —
+    ``asr_base_url`` / ``asr_api_key_env`` — is resolved independently at five
+    sites, and ``cli``'s own docstring warns what that costs: *"Re-deriving them
+    here from the raw fields would let the report disagree with the code, which
+    is worse than no report."* This change does not add a sixth, seventh and
+    eighth. It resolves once.
+    """
+
+    provider: str
+    base_url: str
+    api_key_env: str
+
+
+def primary_leg(brain: BrainConfig) -> Leg:
+    """Where a role's own model is sent."""
+    return Leg(
+        provider=brain.provider,
+        base_url=brain.base_url,
+        api_key_env=brain.api_key_env,
+    )
+
+
+def fallback_leg(brain: BrainConfig) -> Leg:
+    """Where ``fallback_model`` is sent. The one place ``or`` appears."""
+    return Leg(
+        provider=brain.fallback_provider or brain.provider,
+        base_url=brain.fallback_base_url or brain.base_url,
+        api_key_env=brain.fallback_api_key_env or brain.api_key_env,
+    )
+
+
+def same_account(one: Leg, other: Leg) -> bool:
+    """Would a cap on ``one`` also be a cap on ``other``?
+
+    Asked by ``llm._request`` for two separate decisions that reduce to this
+    single question: whether a daily or per-minute cap should skip the fallback,
+    and whether a fallback whose model id equals the primary's is worth trying.
+
+    **Not the provider names.** ``provider`` is a label for prose and for
+    ``mj config``; two configs can name one provider at two endpoints. The
+    operational identity is the endpoint and the credential.
+
+    **One shared secret outranks two URLs.** Writing
+    ``fallback_api_key_env: MY_OPENROUTER_KEY`` beside
+    ``api_key_env: OPENROUTER_API_KEY`` is an ordinary thing to do, and an
+    identical secret at two hosts means one issuer — a proxy, not a second
+    account. Name equality is the fallback, so a keyless pair and an unset pair
+    still compare by configuration rather than by two ``None``s matching;
+    ``resolve_api_key`` returns ``None`` for named-but-unset, which is falsy, so
+    two unset variables cannot collide here.
+
+    Wrong in only one direction, and cheaply. Calling two names for one account
+    "different" spends a single request to learn what the primary already knew —
+    the bounded cost ``llm._ACCOUNT_WIDE_MARKERS`` already licenses for itself.
+    Calling two accounts "the same" would skip a model that works, and exact
+    equality of endpoint and variable cannot do that, because one process reads
+    one variable at one URL.
+
+    What no predicate can catch: two *different* keys minted from one account.
+    Free-tier caps are per account, not per key, so that configuration spends
+    one wasted request per role. Said here rather than hidden, because detecting
+    it would mean asking the provider who owns a key.
+    """
+    one_key = resolve_api_key(one.api_key_env)
+    other_key = resolve_api_key(other.api_key_env)
+    if one_key and one_key == other_key:
+        return True
+    return (one.base_url, one.api_key_env) == (other.base_url, other.api_key_env)
+
+
 # ---------------------------------------------------------------------------
 # Changing one value, without losing the file around it
 # ---------------------------------------------------------------------------
@@ -686,6 +901,44 @@ def _single_line(rendered: str, dotted: str, raw: str) -> str:
             "on one line"
         )
     return rendered
+
+
+def names_setting(path: Path | str, dotted: str) -> bool:
+    """Does the *file* name this setting, whatever value it holds?
+
+    A different question from "what is in force", which ``build`` answers by
+    merging over ``DEFAULTS`` — and the difference is load-bearing in one
+    direction nobody expected. ``_keep_fallback_together`` treats the presence
+    of ``fallback_base_url`` as the opt-in to a second provider, so *writing the
+    default value* is the whole of the change: before, the fallback inherited
+    the primary's endpoint; after, it goes to NVIDIA.
+
+    ``--set`` compared the built value either side of the write, found the
+    default on both sides, and said "was already 'nvidia' — nothing
+    changed" — on the write that moved every role onto another provider.
+    Measured on 2026-10-27 by doing it and then not believing the output.
+
+    Absent is not the same as empty: ``api_key_env: ""`` is a deliberate "this
+    endpoint needs no key", which ``resolve_api_key`` already distinguishes from
+    an unset variable. So this asks whether the key is *there*, never what it
+    says.
+    """
+    target = Path(path)
+    if not target.is_file():
+        return False
+    try:
+        parsed = yaml.safe_load(target.read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError):
+        return False
+    if not isinstance(parsed, dict) or "." not in dotted:
+        return False
+    section, _, key = dotted.rpartition(".")
+    node: Any = parsed
+    for part in section.split("."):
+        if not isinstance(node, dict):
+            return False
+        node = node.get(part)
+    return isinstance(node, dict) and key in node
 
 
 def set_in_file(path: Path | str, dotted: str, raw: str) -> tuple[Any, Any]:
@@ -923,7 +1176,86 @@ def load(path: str | None) -> Config:
     if not isinstance(file_data, dict):
         file_data = {}
 
-    return build(_deep_merge(DEFAULTS, file_data))
+    return build(_deep_merge(DEFAULTS, _keep_fallback_together(file_data)))
+
+
+#: The keys that mean "I have chosen where my requests go".
+#:
+#: Naming any of them is choosing a provider, and the fallback's endpoint is part
+#: of that choice rather than something to be defaulted around it.
+_ENDPOINT_CHOICES = ("provider", "base_url", "api_key_env", "fallback_model")
+
+
+def _keep_fallback_together(file_data: dict) -> dict:
+    """A config that chose its provider keeps that choice for the fallback too.
+
+    ── WHY THIS EXISTS ──────────────────────────────────────────────────────
+    The model id and the endpoint are **one decision**, and merging them from
+    two places silently took them apart. Found by running it: this machine's
+    config was written by ``mj config --init``, which pins every value, so it
+    carries ``fallback_model: nvidia/nemotron-3-ultra-550b-a55b:free`` — an
+    *OpenRouter* id. The three endpoint keys are new, so nothing pinned them and
+    they came from ``DEFAULTS``, which now say NVIDIA. The result was an
+    OpenRouter-spelled id posted to NVIDIA's own endpoint::
+
+        fallback nvidia/nemotron-3-ultra-550b-a55b:free also failed
+        (HTTP 404: 404 page not found)
+
+    The `:free` suffix is OpenRouter's listing convention, not part of the
+    model's name — so that fallback could never succeed. Every user with an
+    existing config would have got a permanently broken fallback, which is worse
+    than the shared-endpoint one they had.
+
+    So: if the file names a fallback model and says nothing about where to send
+    it, it means the endpoint that was in force when it was written — the
+    primary's. Opting in is adding the ``fallback_base_url`` line, which
+    ``mj config --set`` and the annotated example both do.
+
+    This is the ``--init`` pinning problem the project already knows about,
+    arriving from a new direction: a default that moves cannot reach a config
+    that froze its neighbour.
+
+    ── AND THE SAME RULE PROTECTS A LOCAL SETUP ─────────────────────────────
+    The rule generalises past ``fallback_model``, because the pinning case is
+    only the sharpest instance of it. Any of ``provider``, ``base_url`` and
+    ``api_key_env`` is equally a statement about where requests go — and the
+    one that matters most is the keyless local setup the example invites::
+
+        brain:
+          provider: ollama
+          base_url: http://localhost:11434/v1
+          api_key_env: ""                  # no key; Ollama wants no auth
+
+    Three lines whose whole point is that nothing leaves the machine. Defaulting
+    *that* config's fallback to a cloud provider would be a privacy surprise
+    arriving through a key the user never set, and "it is inert without a key"
+    is not good enough when the config is a promise about where data goes.
+
+    So the cross-provider default applies only to a config that has not chosen a
+    provider at all — a fresh install, or a file that leaves ``brain``'s endpoint
+    alone. Everyone else inherits their own choice, and opts in by adding the
+    ``fallback_base_url`` line.
+    """
+    brain = file_data.get("brain")
+    if not isinstance(brain, dict):
+        return file_data
+    if not any(key in brain for key in _ENDPOINT_CHOICES):
+        return file_data
+    # An explicit fallback endpoint is the opt-in, and it wins over all of this.
+    if any(
+        key in brain
+        for key in ("fallback_base_url", "fallback_provider", "fallback_api_key_env")
+    ):
+        return file_data
+    # Copied rather than mutated: `load` reads a file the caller may hold.
+    merged = dict(file_data)
+    merged["brain"] = {
+        **brain,
+        "fallback_provider": "",
+        "fallback_base_url": "",
+        "fallback_api_key_env": "",
+    }
+    return merged
 
 
 def build(data: dict[str, Any]) -> Config:
@@ -968,6 +1300,17 @@ def build(data: dict[str, Any]) -> Config:
             chat_model=str(brain.get("chat_model", d_brain["chat_model"])),
             agent_model=str(brain.get("agent_model", d_brain["agent_model"])),
             fallback_model=str(brain.get("fallback_model", d_brain["fallback_model"])),
+            fallback_provider=str(
+                brain.get("fallback_provider", d_brain["fallback_provider"])
+            ),
+            # rstrip("/") like base_url and asr_base_url: a trailing slash would
+            # make the joined path "…/v1//chat/completions".
+            fallback_base_url=str(
+                brain.get("fallback_base_url", d_brain["fallback_base_url"])
+            ).rstrip("/"),
+            fallback_api_key_env=str(
+                brain.get("fallback_api_key_env", d_brain["fallback_api_key_env"])
+            ),
             chat_compact_threshold_tokens=int(
                 brain.get(
                     "chat_compact_threshold_tokens",
@@ -984,6 +1327,12 @@ def build(data: dict[str, Any]) -> Config:
                 brain.get("agent_reasoning", d_brain["agent_reasoning"])
             ),
             agent_shell=str(brain.get("agent_shell", d_brain["agent_shell"])),
+            agent_command_timeout=int(
+                brain.get("agent_command_timeout", d_brain["agent_command_timeout"])
+            ),
+            agent_max_steps=int(
+                brain.get("agent_max_steps", d_brain["agent_max_steps"])
+            ),
             timeout=float(brain.get("timeout", d_brain["timeout"])),
             temperature=float(brain.get("temperature", d_brain["temperature"])),
         ),

@@ -232,7 +232,7 @@ def test_the_measured_constants_are_what_they_are():
     """
     assert limits.MAX_REPLY_TOKENS == 8_192
     assert limits.CHAT_RESERVE == 12_192        # 4,000 prefix + the reply
-    assert limits.AGENT_RESERVE == 22_192       # 2,000 + 12,000 results + reply
+    assert limits.AGENT_RESERVE == 22_392       # 2,200 + 12,000 results + reply
     assert limits.MAX_THRESHOLD == 128_000
 
 
@@ -280,7 +280,7 @@ def test_the_agent_folds_sooner_than_chat_from_the_same_window():
     They were 48,000 for the agent against 32,000 for chat, on the reasoning
     that an agent turn is bigger than a chat turn. True, and the wrong
     conclusion: a bigger turn is a reason to leave *more* room, not to let
-    history grow further into it. An agent step has to fit a reply, eight tool
+    history grow further into it. An agent step has to fit a reply, nine tool
     schemas and however many tool results the model asked for; a chat turn fits
     a reply. So the agent reserves more and therefore folds earlier.
     """
@@ -639,7 +639,11 @@ def test_writing_the_dates_does_not_drop_the_windows(tmp_path):
 
     document = json.loads(cache.read_text(encoding="utf-8"))
     assert document["windows"] == {"dots-studio/dots-3-note-preview:free": 512_000}
-    assert document["expiries"] == {"a/b:free": "2026-12-31"}
+    # The dates live in the slim catalogue now, because they only ever came from
+    # the same 766 KB listing the picker reads — one fetch, one cached copy, one
+    # encoding of the fact. The property under test is unchanged: each section's
+    # write merges rather than replaces.
+    assert document["catalogue"]["a/b:free"]["expires"] == "2026-12-31"
 
 
 def test_a_local_setup_is_not_asked_about_expiry(tmp_path):

@@ -57,6 +57,7 @@ from __future__ import annotations
 
 import os
 import re
+import signal
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -66,7 +67,13 @@ from typing import Any, Callable
 #: Truncation is always stated, so the model can ask for a narrower slice.
 MAX_RESULT_CHARS = 8_000
 
-#: How long a command may run before it is killed.
+#: How long a command may run before it is killed, when nothing says otherwise.
+#:
+#: The default rather than the limit: `brain.agent_command_timeout` overrides it,
+#: because two minutes is right for a stuck test run and wrong for `npm install`
+#: on a cold cache — which is not a hypothetical, it is why this became a config
+#: value. See `command_runner` for why the override is a closure and not an
+#: argument.
 COMMAND_TIMEOUT = 120
 
 #: How long a networked `gh` call may take. Separate from COMMAND_TIMEOUT
@@ -874,13 +881,29 @@ TOOLS: dict[str, Tool] = {
     "write_file": Tool(
         name="write_file",
         description=(
-            "Create a file, or replace one entirely. Prefer edit_file for a "
-            "change to an existing file — a full rewrite loses anything you did "
-            "not know was there."
+            "Create a file, or replace one entirely. Missing parent directories "
+            "are created for you, so there is no need to make them first. "
+            "Prefer edit_file for a change to an existing file — a full rewrite "
+            "loses anything you did not know was there. Writing an empty string "
+            "over a file that is not empty is refused: use delete_file to "
+            "remove a file."
         ),
         parameters=_obj(
             path={"type": "string", "description": "Path within the project"},
             content={"type": "string", "description": "The complete file contents"},
+        ),
+        needs_confirmation=True,
+    ),
+    "delete_file": Tool(
+        name="delete_file",
+        description=(
+            "Delete one file. There is no undo, so use it when a file should "
+            "not exist — not to clear one out, which write_file does, and not "
+            "to change one, which edit_file does. It will not delete a "
+            "directory."
+        ),
+        parameters=_obj(
+            path={"type": "string", "description": "Path within the project"},
         ),
         needs_confirmation=True,
     ),
@@ -903,11 +926,16 @@ TOOLS: dict[str, Tool] = {
     "run_command": Tool(
         name="run_command",
         description=(
-            "Run a shell command in the project directory and return its "
-            "output. Use it for tests, linters and build steps — not for "
-            "editing files, which edit_file does more safely, and not for git, "
-            "which the git tool does without a shell and without asking for "
-            "read-only commands."
+            "Run a shell command and return its output. It already runs in the "
+            "project directory, so do not cd there first. Use it for tests, "
+            "linters, installs and build steps — not for editing files, which "
+            "edit_file does more safely; not for git, which the git tool does "
+            "without a shell and without asking for read-only commands; and "
+            "not for looking around, which list_files, read_file and grep do "
+            "without asking at all. It cannot answer prompts, so pass a "
+            "non-interactive flag where one exists. Commands are stopped after "
+            "a time limit, so do not start anything that runs until stopped — "
+            "no dev servers, watchers or REPLs."
         ),
         parameters=_obj(
             command={"type": "string", "description": "The command to run"},
@@ -1163,6 +1191,46 @@ def was_truncated(text: str) -> bool:
     return TRUNCATION_NOTICE in text
 
 
+def _whole_lines_kept(body: str) -> int:
+    """How many whole numbered lines survived truncation.
+
+    Asked of the returned text, not computed from ``MAX_RESULT_CHARS``, for the
+    reason ``was_truncated`` already gives: comparing against the limit is
+    arithmetic about a side effect and gets the boundary wrong.
+
+    ``_truncate`` cuts at a character, so the last line in the body is usually a
+    fragment, and it does not count. A caller resuming from a partial line would
+    ask for text it has already seen half of, and ``edit_file`` matches on exact
+    text. Zero is a real answer: one line can be longer than the whole budget.
+    """
+    cut = body[: body.rindex(TRUNCATION_NOTICE)]
+    # One of those newlines is the one `_truncate` puts before the notice.
+    return max(cut.count("\n") - 1, 0)
+
+
+def _window_label(arguments: dict) -> str:
+    """`` (lines 20-40)`` for a read that asked for a window, else ``""``.
+
+    Shows what was *asked for* rather than what ``_line_window`` made of it, so
+    a malformed range still reads as the model sent it. The gate line is a
+    record of the request, and correcting it here would hide the one argument
+    that explains why a result looks nothing like the whole file.
+    """
+    first = arguments.get("from_line")
+    last = arguments.get("to_line")
+    if first is None and last is None:
+        # `line_range` is an alias the model reaches for; `_ALIASES` maps it for
+        # the handler, and showing it unmapped is still truer than showing
+        # nothing at all.
+        spread = arguments.get("line_range")
+        return f" (lines {spread})" if spread is not None else ""
+    if last is None:
+        return f" (from line {first})"
+    if first is None:
+        return f" (to line {last})"
+    return f" (lines {first}-{last})"
+
+
 def _truncate(text: str) -> str:
     """``text``, cut at ``MAX_RESULT_CHARS`` and told so.
 
@@ -1341,6 +1409,67 @@ def _relative(base: Path, path: Path) -> str:
     under its target's name, which is not the name the model asked about.
     """
     return str(path.relative_to(base)).replace("\\", "/")
+
+
+#: The arguments that name a path inside the project.
+#:
+#: From the schemas rather than guessed: ``path`` for read/write/edit, and
+#: ``directory`` for list/grep.
+_PATH_ARGUMENTS = ("path", "directory")
+
+
+def canonical_paths(root: Path, arguments: dict) -> dict:
+    """The model's path arguments in the form the tools report back.
+
+    ── WHY THE ARGUMENT AND NOT THE FIVE RENDERINGS OF IT ───────────────────
+    A real run produced the gate line::
+
+        write C:\\Users\\nvps7\\escalation-timer\\src/lib/escalation.ts (3437 chars)
+
+    which majordomo did not build: ``describe_call`` prints ``arguments["path"]``
+    verbatim and ``write_file`` echoes the same string back. Both were the
+    model's, which had glued the absolute root it was told in the seed
+    (backslashes) onto a relative path it wrote itself (forward slashes).
+
+    Nothing was broken — ``resolve`` does ``base / candidate`` and an absolute
+    right-hand side replaces the base — but ``list_files`` and ``grep`` already
+    promise *"relative to the project, forward slashes"* through ``_relative``,
+    while the write tools echoed whatever they were handed. One transcript, two
+    conventions, and the model feeds those strings straight back as arguments.
+
+    Fixing it at each rendering was the obvious move and the wrong one: the gate
+    renders through ``confirm(call.name, call.arguments)``, typed
+    ``Callable[[str, dict], bool]``, which has no root to give ``describe_call``
+    — so threading one through means widening that protocol across ``agent.run``,
+    ``cli.terminal``, ``chat.Terminal`` and some sixteen test lambdas, all for a
+    display concern. Canonicalising the argument once instead means the gate
+    line, the handler's receipt, the stored ``Step`` and the transcript agree,
+    with no signature changed anywhere.
+
+    **Only absolute paths, and only inside the root.** A relative argument is
+    already the form we want and is left exactly alone, which keeps
+    ``_relative``'s deliberate choice of the *unresolved* path — a symlink must
+    not be renamed to its target. A path that escapes the root is left raw so
+    ``resolve`` refuses it quoting what was actually asked for, which is the one
+    message where the literal string is the point.
+    """
+    base = Path(root).resolve()
+    canonical = dict(arguments)
+    for name in _PATH_ARGUMENTS:
+        value = canonical.get(name)
+        if not isinstance(value, str) or not value:
+            continue
+        candidate = Path(value)
+        if not candidate.is_absolute():
+            continue
+        try:
+            target = candidate.resolve()
+        except OSError:
+            continue
+        if target != base and base not in target.parents:
+            continue
+        canonical[name] = str(target.relative_to(base)).replace("\\", "/")
+    return canonical
 
 
 #: Formats recognised by their first bytes, mapped to what to call them.
@@ -1562,11 +1691,28 @@ def read_file(
         # The hint `_truncate` used to give generically, now given by the tool
         # that can actually honour it — and naming parameters that exist, which
         # is the whole of the 2026-10-12 defect.
-        out += (
-            f"\n(The file has {len(lines)} lines. Ask for from_line and to_line "
-            f"to read a specific part.)"
-        )
-    if last or first > 1:
+        #
+        # Naming the *window that came back* is the rest of that fix, and it was
+        # missing until 2026-10-27. Saying only how long the file is leaves the
+        # model to work out where it got to from a body cut mid-line: one
+        # measured run read a 256-line file six times to see 256 lines. The
+        # suffix below says it for a ranged read, and was gated off for exactly
+        # the read that needs it most — the first one.
+        kept = _whole_lines_kept(out)
+        if kept:
+            out += (
+                f"\n(lines {first}-{first + kept - 1} of {len(lines)} — the "
+                f"rest was cut. Read on with from_line={first + kept}.)"
+            )
+        else:
+            # No whole line fitted, so there is no offset to resume from that
+            # would make progress. Naming the tool that can help, rather than
+            # inviting a retry that cannot.
+            out += (
+                f"\n(line {first} of {len(lines)} is longer than one result can "
+                f"hold. Use grep to find what you need inside it.)"
+            )
+    elif last or first > 1:
         # Which slice this actually is, appended after `_truncate` so a long
         # slice cannot swallow the part that says what it is — the ordering
         # `list_files` uses for its walk notice.
@@ -1680,6 +1826,23 @@ def write_file(
         target = resolve(root, path)
     except Refused as exc:
         return f"ERROR: {exc}"
+    if not content:
+        try:
+            occupied = target.is_file() and target.stat().st_size > 0
+        except OSError:
+            occupied = False
+        if occupied:
+            # The measured case this exists for. `edit_file` has guarded its own
+            # empty argument for as long as it has existed — "`old` is empty
+            # — use write_file to create a file" — and this one did not, so
+            # the only check on `content` was its type. Zero bytes over a real
+            # file is almost always an attempted delete, and now there is a tool
+            # that does that honestly.
+            return (
+                f"ERROR: refusing to write 0 characters over {path}, which is "
+                f"not empty. To remove the file use delete_file. To genuinely "
+                f"blank it, say so to the user and let them decide."
+            )
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         existed = target.is_file()
@@ -1687,6 +1850,44 @@ def write_file(
     except OSError as exc:
         return f"ERROR: could not write {path}: {exc}"
     return f"{'Replaced' if existed else 'Created'} {path} ({len(content)} chars)"
+
+
+def delete_file(root: Path, path: str = "", **_ignored) -> str:
+    """Remove one file. Gated, confined, and refused on a credential path.
+
+    The agent is asked to delete files and could not, so it improvised: told to
+    delete a ``types.ts`` full of fake DOM declarations, it tried ``edit_file``
+    three times and then wrote zero bytes over it. An empty module is not a
+    deleted one — every ``import { X } from './types'`` still resolved and
+    now exported nothing, which is a worse build error than the one it was sent
+    to fix, and the directory was not a repository. Four approvals to make a
+    fixable problem unrecoverable.
+
+    One file, never a directory. That restraint is the whole of its safety: a
+    wrong file delete costs one file, and a wrong directory delete costs
+    everything underneath it. ``run_command`` remains available for the rare
+    case that really is a tree, and it is confirmed for exactly this reason.
+    """
+    try:
+        target = resolve(root, path)
+    except Refused as exc:
+        return f"ERROR: {exc}"
+    if target.is_dir():
+        return (
+            f"ERROR: {path} is a directory, and this tool deletes one file at a "
+            f"time. Delete the files you mean individually, or ask the user to "
+            f"remove the directory."
+        )
+    if not target.is_file():
+        # Named rather than silently succeeding. "Already gone" and "wrong path"
+        # need different answers, and reporting success for both is how a typo
+        # becomes a task that reports itself finished.
+        return f"ERROR: no file at {path}"
+    try:
+        target.unlink()
+    except OSError as exc:
+        return f"ERROR: could not delete {path}: {exc}"
+    return f"Deleted {path}"
 
 
 def edit_file(
@@ -1763,25 +1964,158 @@ def run_command(root: Path, command: FromModel = "", **_ignored) -> str:
         )
     if not command.strip():
         return "ERROR: no command given"
+    return _run_command(root, command, COMMAND_TIMEOUT)
+
+
+def command_runner(timeout: int) -> Callable[..., str]:
+    """``run_command`` with ``timeout`` captured. For ``agent.run``.
+
+    A closure rather than a parameter, and that is the whole point. Handlers are
+    called ``handler(project, **call.arguments)`` and those arguments are the
+    *model's* — so a ``timeout`` parameter would be one the model could set, and
+    the first thing a model does when a command is killed is ask for longer.
+    A captured value is not reachable that way.
+
+    The same separation ``agent_shell`` keeps: ``agent`` resolves the config and
+    hands this module a plain int, so ``tools`` still knows nothing about
+    ``Config``.
+    """
+
+    def run(root: Path, command: FromModel = "", **_ignored) -> str:
+        if not isinstance(command, str):
+            return (
+                f"ERROR: `command` must be a string, not {type(command).__name__} "
+                f"— send the whole command line as one string"
+            )
+        if not command.strip():
+            return "ERROR: no command given"
+        return _run_command(root, command, timeout)
+
+    return run
+
+
+def _kill_tree(process: subprocess.Popen) -> None:
+    """Kill a shell command and everything it started. Never raises.
+
+    The child is a shell, and the thing worth killing is its *grandchild* — the
+    compiler, the test runner, `npm`. Killing only the shell leaves that running
+    **and holding the pipes**, which is the whole reason the timeout did not
+    work.
+    """
     try:
-        result = subprocess.run(
+        if os.name == "nt":
+            # No process groups to signal on Windows; `taskkill /T` walks the
+            # tree. Its own output is captured so a failure is silent, and its
+            # stdin is closed for the reason `_run_command` closes the
+            # command's.
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                capture_output=True,
+                stdin=subprocess.DEVNULL,
+                timeout=10,
+            )
+        else:
+            # Ignored because mypy runs against Windows stubs here, where none
+            # of these three exist — which is exactly what the branch is for.
+            group = os.getpgid(process.pid)  # type: ignore[attr-defined]
+            os.killpg(group, signal.SIGKILL)  # type: ignore[attr-defined]
+    except Exception:
+        # Best effort by construction: the `process.kill()` below is the
+        # fallback, and a command we cannot kill must not also take down the run.
+        pass
+    try:
+        process.kill()
+    except Exception:
+        pass
+
+
+def _run_command(root: Path, command: str, timeout: int) -> str:
+    """Run one shell command with a stated limit. The shared body.
+
+    ── WHY THIS IS NOT ``subprocess.run`` ───────────────────────────────────
+    It was, and the limit did not work. ``subprocess.run(shell=True,
+    capture_output=True, timeout=N)`` kills the shell on expiry and then calls
+    ``communicate()`` again to drain the pipes — which blocks until they close,
+    and they are held open by the grandchild nobody killed. Measured on
+    2026-10-25, a 20-second sleep against a 2-second limit:
+
+        shell=True, capture_output=True      TimeoutExpired after 20.2s
+        shell=True, no capture               TimeoutExpired after  2.0s
+        shell=False, capture_output=True     TimeoutExpired after  2.0s
+
+    So the first row — the one this used — reported a timeout *after waiting for
+    the command it was supposed to interrupt*. ``COMMAND_TIMEOUT`` has therefore
+    never bounded anything that spawns a process, which through ``shell=True``
+    is every command: the agent sat through the whole of `npm install` and was
+    then told it had exceeded 120 seconds. That is the behaviour the misleading
+    message was describing, and the message was the smaller half of the bug.
+
+    ``Popen`` plus an explicit tree kill is the fix. The drain after the kill is
+    safe because the pipes are closed by then.
+    """
+    try:
+        process = subprocess.Popen(  # noqa: S602 - shell is the point here
             command,
             shell=True,
             cwd=str(Path(root).resolve()),
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            # Nothing can answer a question here. Without this the child
+            # inherits *our* stdin, which in `mj chat` is the user's keyboard —
+            # so `npx create-vite@latest` asking "Ok to proceed? (y)" either
+            # eats what the user is typing at the REPL or blocks until the kill,
+            # and the transcript shows neither cause. Closed instead, so an
+            # interactive command fails at once with its own prompt in the
+            # output, which is diagnostic.
+            stdin=subprocess.DEVNULL,
             # Bytes, decoded by `_decode_output` below rather than by
             # `text=True`. This runs *arbitrary* commands, so the codec depends
             # on which program wrote the output: `text=True` assumed the locale
             # and silently mangled `git log`, while forcing UTF-8 would break
             # every Windows-native command instead. See `_decode_output`.
-            timeout=COMMAND_TIMEOUT,
+            # POSIX only, and a no-op elsewhere: its own session, so `killpg`
+            # can take the whole tree. Windows has no equivalent and
+            # `_kill_tree` uses `taskkill /T` there instead.
+            start_new_session=os.name != "nt",
         )
-    except subprocess.TimeoutExpired:
-        return f"ERROR: command exceeded {COMMAND_TIMEOUT}s and was stopped"
     except OSError as exc:
         return f"ERROR: could not run it: {exc}"
 
-    return _format_result(result)
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_tree(process)
+        # Safe now: the tree is dead, so the pipes close and this returns at
+        # once. This is the call that used to block for the command's full
+        # duration.
+        try:
+            process.communicate(timeout=10)
+        except Exception:
+            pass
+        # Whose limit it is, and what can actually be done about it.
+        #
+        # It used to say only "command exceeded 120s and was stopped", which is
+        # true and invites a fix that cannot work: the one inference available
+        # is "bound the runtime", and on cmd.exe the thing called `timeout` is a
+        # *sleep* with different syntax. Measured — the model ran
+        # `timeout 60 npm install`, got "Invalid syntax. Default option is not
+        # allowed more than '1' time(s).", tried `timeout 60s`, and hit the step
+        # cap.
+        #
+        # The fourth instance of one bug in this module: a message implying a
+        # remedy the system cannot honour gets retried until the cap. See
+        # `_truncate`, where `line_range` was widened thirteen times, and
+        # `read_file`, whose comment states the rule this now follows.
+        return (
+            f"ERROR: command exceeded {timeout}s and was stopped by majordomo, "
+            f"not by the shell.\n"
+            f"A `timeout` wrapper cannot change this. Run a smaller step, or "
+            f"ask the user to run this one."
+        )
+
+    return _format_result(
+        subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+    )
 
 
 def _argv(args, program: str) -> list[str] | str:
@@ -2039,6 +2373,7 @@ HANDLERS: dict[str, Callable[..., str]] = {
     "grep": grep,
     "write_file": write_file,
     "edit_file": edit_file,
+    "delete_file": delete_file,
     "run_command": run_command,
     "git": git,
     "github": github,
@@ -2221,8 +2556,25 @@ def describe_call(name: str, arguments: dict) -> str:
         old = as_text(arguments.get("old")).strip().splitlines()
         first = old[0][:60] if old else ""
         return f"edit {arguments.get('path')} — replace {first!r}…"
+    if name == "delete_file":
+        return f"delete {arguments.get('path')}"
     if name == "run_command":
         return f"run: {arguments.get('command')}"
+    # The three read tools had no branch, so they fell through to the generic
+    # repr at the bottom — which made `· read_file(path='…')` the most frequent
+    # path-bearing line in the product and the least readable. They are never
+    # gated, so this only ever reads as an announcement.
+    if name == "read_file":
+        # With the window, when there is one. Without it, two reads of one
+        # file at different offsets render as the same line — which is how
+        # six legitimate pages of a long file came to read as a loop, to me as
+        # much as to the user.
+        return f"read {arguments.get('path')}{_window_label(arguments)}"
+    if name == "list_files":
+        return f"list {arguments.get('directory') or '.'}"
+    if name == "grep":
+        where = arguments.get("directory") or "."
+        return f"grep {arguments.get('pattern')!r} in {where}"
     if name in ("git", "github"):
         # The normalised argv, so what is shown is what will run — a stripped
         # leading "git" or a coerced number must not make the two differ.

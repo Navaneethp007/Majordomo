@@ -346,6 +346,270 @@ def test_a_failing_command_reports_rather_than_raising(project):
 
 
 # ---------------------------------------------------------------------------
+# The command timeout, and the fix it used to invite
+#
+# "command exceeded 120s and was stopped" is true and unactionable: the only
+# inference available is to bound the runtime, and on cmd.exe `timeout` is a
+# sleep with different syntax. Measured — `timeout 60 npm install`, "Invalid
+# syntax", `timeout 60s`, step cap. The fourth instance in this module of a
+# message implying a remedy the system cannot honour; see `_truncate`, where
+# `line_range` was widened thirteen times.
+# ---------------------------------------------------------------------------
+
+
+def _slow(seconds: float) -> str:
+    return f'"{sys.executable}" -c "import time; time.sleep({seconds})"'
+
+
+def test_a_timed_out_command_says_whose_limit_it_was(project):
+    """The whole point: not that it was stopped, but that the shell did not do
+    it and no wrapper can undo it."""
+    runner = tools.command_runner(1)
+    out = runner(project, command=_slow(30))
+
+    assert "majordomo" in out
+    assert "not by the shell" in out
+    assert "`timeout` wrapper cannot change this" in out
+
+
+def test_the_timeout_actually_stops_the_command(project):
+    """The bug under the bug, and the reason the message was the smaller half.
+
+    `subprocess.run(shell=True, capture_output=True, timeout=N)` kills the shell
+    and then drains the pipes — which the *grandchild* still holds, so it blocks
+    until the command finishes anyway. Measured: a 20s sleep against a 2s limit
+    raised TimeoutExpired after 20.2s, while the same call without capture took
+    2.0s. So the limit never bounded anything that spawns a process, which
+    through `shell=True` is everything: the agent sat through all of
+    `npm install` and was then told it had exceeded 120 seconds.
+    """
+    import time
+
+    start = time.monotonic()
+    out = tools.command_runner(1)(project, command=_slow(30))
+    elapsed = time.monotonic() - start
+
+    assert "exceeded 1s" in out
+    # Generously bounded — the point is "promptly", not a benchmark. Before the
+    # tree kill this took the full 30 seconds.
+    assert elapsed < 15, f"took {elapsed:.1f}s, so the command was not stopped"
+
+
+def test_the_timeout_comes_from_the_config(project):
+    """`npm install` on a cold cache passes two minutes, so this had to stop
+    being a constant."""
+    out = tools.command_runner(1)(project, command=_slow(30))
+    assert "exceeded 1s" in out
+
+    # Two values, so the number in the message is the configured one rather than
+    # a constant that happens to match. Deliberately both small: what is being
+    # checked is which number was used, not how long waiting feels.
+    out = tools.command_runner(2)(project, command=_slow(30))
+    assert "exceeded 2s" in out
+
+
+def test_the_agent_runs_commands_with_the_configured_timeout(project):
+    """Resolved in `agent.run` and handed down, the way `agent_shell` is."""
+    seen = []
+
+    def spy(limit):
+        seen.append(limit)
+        return lambda *_a, **_k: "exit code 0"
+
+    with mock.patch.object(tools, "command_runner", spy):
+        with mock.patch(
+            "majordomo.llm.complete_with_tools",
+            replies(tool_reply(call("run_command", command="echo hi")), final("ok")),
+        ):
+            agent.run(
+                "run it",
+                _config_with(agent_command_timeout=321),
+                root=project,
+                write=lambda *_: None,
+                confirm=agent.always_allow,
+            )
+
+    assert seen == [321]
+
+
+def test_the_model_cannot_set_its_own_timeout(project):
+    """Handlers are called `handler(project, **call.arguments)` and those
+    arguments are the model's — so the limit is captured in a closure rather
+    than being a parameter it could pass."""
+    runner = tools.command_runner(1)
+    out = runner(project, command=_slow(30), timeout=600)
+
+    assert "exceeded 1s" in out
+
+
+def test_an_interactive_command_cannot_reach_the_users_keyboard(project):
+    """Without `stdin=DEVNULL` the child inherits ours, which in `mj chat` is
+    the keyboard: an installer's "Ok to proceed?" would eat what the user was
+    typing, or block until the kill. Closed, it fails at once."""
+    out = tools.run_command(
+        project,
+        command=f'"{sys.executable}" -c "input()"',
+    )
+
+    # It ends, rather than waiting for input that will never come.
+    assert "exceeded" not in out
+    assert "exit code 0" not in out
+
+
+# ---------------------------------------------------------------------------
+# Path canonicalisation
+#
+# A real gate line read:
+#   write C:\Users\nvps7\escalation-timer\src/lib/escalation.ts (3437 chars)
+# which majordomo did not build — `describe_call` prints the argument verbatim
+# and `write_file` echoes it back. The model had glued the absolute root it was
+# told onto a relative path in its own style. `list_files` and `grep` already
+# promise "relative to the project, forward slashes"; the write tools echoed
+# whatever they got.
+# ---------------------------------------------------------------------------
+
+
+def test_an_absolute_path_inside_the_project_becomes_relative(project):
+    absolute = str(project / "sub") + "/deep.py"
+
+    canonical = tools.canonical_paths(project, {"path": absolute})
+
+    assert canonical["path"] == "sub/deep.py"
+
+
+def test_the_mixed_separators_from_the_real_transcript_are_normalised(project):
+    """The actual string, which is why this reads oddly: a Windows root glued to
+    a POSIX-style tail."""
+    canonical = tools.canonical_paths(
+        project, {"path": f"{project}\\sub/deep.py"}
+    )
+
+    assert canonical["path"] == "sub/deep.py"
+    assert "\\" not in canonical["path"]
+
+
+def test_a_relative_path_is_left_exactly_alone(project):
+    """Already the form we want — and leaving it untouched is what preserves
+    `_relative`'s refusal to rename a symlink to its target."""
+    for given in ("sub/deep.py", "app.py", "./app.py", "sub\\deep.py"):
+        assert tools.canonical_paths(project, {"path": given})["path"] == given
+
+
+def test_a_path_outside_the_project_keeps_its_raw_spelling(project):
+    """So `resolve` can refuse it quoting what was actually asked for — the one
+    message where the literal string is the content."""
+    outside = str(Path(project).parent / "evil.txt")
+
+    assert tools.canonical_paths(project, {"path": outside})["path"] == outside
+
+
+def test_the_directory_argument_is_canonicalised_too(project):
+    """list_files and grep take `directory`, not `path`."""
+    canonical = tools.canonical_paths(project, {"directory": str(project / "sub")})
+
+    assert canonical["directory"] == "sub"
+
+
+def test_canonicalising_leaves_every_other_argument_untouched(project):
+    arguments = {"path": str(project / "app.py"), "content": "x", "old": "a\\b"}
+
+    canonical = tools.canonical_paths(project, arguments)
+
+    assert canonical["content"] == "x"
+    assert canonical["old"] == "a\\b"
+    # And the original is not mutated.
+    assert arguments["path"].endswith("app.py") and "/" not in arguments["path"][-8:]
+
+
+def test_the_gate_line_and_the_receipt_agree_on_one_spelling(project):
+    """The property the whole change is for: what you approve, what comes back,
+    and what is stored all say the same thing."""
+    seen = {}
+
+    def confirm(name, arguments):
+        seen["described"] = tools.describe_call(name, arguments)
+        return True
+
+    with mock.patch(
+        "majordomo.llm.complete_with_tools",
+        replies(
+            tool_reply(
+                call(
+                    "write_file",
+                    path=f"{project}\\sub/new.ts",
+                    content="export const x = 1;\n",
+                )
+            ),
+            final("done"),
+        ),
+    ):
+        outcome = agent.run(
+            "write it", CFG, root=project, write=lambda *_: None, confirm=confirm
+        )
+
+    assert "sub/new.ts" in seen["described"]
+    assert str(project) not in seen["described"]
+    assert "sub/new.ts" in outcome.steps[0].result
+    assert outcome.steps[0].arguments["path"] == "sub/new.ts"
+    assert (Path(project) / "sub" / "new.ts").is_file()
+
+
+def test_the_read_tools_are_announced_readably(project):
+    """They had no `describe_call` branch, so they fell through to the generic
+    repr — which made `read_file(path='…')` the most frequent path-bearing line
+    in the product."""
+    assert tools.describe_call("read_file", {"path": "app.py"}) == "read app.py"
+    assert "sub" in tools.describe_call("list_files", {"directory": "sub"})
+    assert "VALUE" in tools.describe_call("grep", {"pattern": "VALUE"})
+
+
+def test_the_descriptions_say_what_the_tools_already_do():
+    """Phrase assertions, the convention `TOOLS["github"].description` already
+    uses. Each of these sentences exists because its absence cost approvals: the
+    model ran `mkdir` before a write that creates directories, and `ls -la` and
+    `dir` through the gate when list_files is free.
+    """
+    write = tools.TOOLS["write_file"].description
+    assert "parent directories are created" in write.lower()
+
+    run = tools.TOOLS["run_command"].description
+    assert "do not cd" in run.lower()
+    assert "list_files" in run and "read_file" in run
+    assert "cannot answer prompts" in run.lower()
+    assert "until stopped" in run.lower()
+
+
+def test_a_second_identical_failure_says_so():
+    """`stopped_because` has always said a run "may be going in circles" and
+    nothing checked. Three measured instances, each one message at a time."""
+    first = agent.Step("run_command", {"command": "timeout 60 npm i"}, "ERROR: nope")
+    second = agent.Step("run_command", {"command": "timeout 60 npm i"}, "ERROR: nope")
+
+    agent._note_if_repeated(second, [first])
+
+    assert agent.REPEATED_CALL in second.result
+    assert agent.REPEATED_CALL not in first.result
+
+
+def test_a_different_failure_is_not_called_a_repeat():
+    """A different error from the same tool is progress, and a retry after
+    reading something new is working rather than looping."""
+    first = agent.Step("run_command", {"command": "a"}, "ERROR: one")
+    changed_result = agent.Step("run_command", {"command": "a"}, "ERROR: two")
+    changed_args = agent.Step("run_command", {"command": "b"}, "ERROR: one")
+    succeeded = agent.Step("run_command", {"command": "a"}, "exit code 0")
+
+    for step in (changed_result, changed_args, succeeded):
+        agent._note_if_repeated(step, [first])
+        assert agent.REPEATED_CALL not in step.result
+
+    # And the first step of a run has nothing to repeat.
+    alone = agent.Step("run_command", {"command": "a"}, "ERROR: one")
+    agent._note_if_repeated(alone, [])
+    assert agent.REPEATED_CALL not in alone.result
+
+
+# ---------------------------------------------------------------------------
 # The confirmation gate
 # ---------------------------------------------------------------------------
 
@@ -804,7 +1068,7 @@ def test_every_declared_parameter_is_one_the_handler_accepts():
     `**_ignored` means a handler never complains about an argument it was
     declared to take and does not use, so this is the only thing that can
     notice. Checked against the signature rather than by calling, because
-    calling would need plausible values for eight tools.
+    calling would need plausible values for nine tools.
     """
     import inspect
 
@@ -3232,3 +3496,386 @@ def test_a_reducer_failure_is_still_a_failure():
 
     with mock.patch("majordomo.llm.complete", side_effect=LLMError("503")):
         assert agent.compact(messages, _cfg(1000)) is None
+
+# ---------------------------------------------------------------------------
+# The step cap bound before the task did
+#
+# Two runs against the same Next.js project ended at the 24-step limit with
+# nothing built. The first spent all 24 steps reading; the second re-read the
+# same twelve files and then truncated one of them to zero bytes. Neither was a
+# compaction problem, which is what I assumed: the threshold is 128,000 tokens
+# and 24 steps of 8,000 characters cannot reach half of it, so no fold ever
+# fired. Five separate defects, each with a test below.
+# ---------------------------------------------------------------------------
+
+
+def test_a_truncated_read_says_which_lines_came_back(tmp_path):
+    """The measured loop, and the cheapest of the five to fix.
+
+    A 256-line file numbered to 8,113 characters came back cut at 8,000 — lines
+    1-210 plus a fragment — and the notice said only how many lines the file
+    had. The next offset was there to be inferred from a body cut mid-line, so
+    the model inferred it six times. The file needs two reads.
+    """
+    long_file = tmp_path / "page.tsx"
+    # Comfortably over the cap, so the read is genuinely cut rather than
+    # happening to fit, and in whole lines so there is an offset to name.
+    body = "".join(
+        f"  const value{n} = compute(n);  // a line of realistic width\n"
+        for n in range(400)
+    )
+    long_file.write_text(body, encoding="utf-8")
+
+    out = tools.read_file(tmp_path, "page.tsx")
+
+    assert tools.was_truncated(out)
+    kept = tools._whole_lines_kept(out)
+    assert kept > 0
+    # The window it returned, and the exact argument that continues it.
+    assert f"lines 1-{kept} of" in out
+    assert f"from_line={kept + 1}" in out
+    # And that offset is honoured: the continuation starts where it said.
+    rest = tools.read_file(tmp_path, "page.tsx", from_line=kept + 1)
+    assert f"(lines {kept + 1}-" in rest
+
+
+def test_an_untruncated_read_grows_no_suffix_it_never_had(tmp_path):
+    """The common case stays byte-identical. A whole small file said nothing
+    about windows before and must not start."""
+    (tmp_path / "small.py").write_text("a = 1\nb = 2\n", encoding="utf-8")
+
+    out = tools.read_file(tmp_path, "small.py")
+
+    assert "lines" not in out
+    assert "from_line" not in out
+
+
+def test_a_line_too_long_for_one_result_points_at_grep(tmp_path):
+    """Zero whole lines is a real answer, and an offset would be a lie.
+
+    `from_line=1` on a file whose first line does not fit returns the same cut
+    again — the thirteen-times shape the line range was added to stop. The
+    message names the tool that can answer instead.
+    """
+    (tmp_path / "minified.js").write_text("y" * (tools.MAX_RESULT_CHARS * 2), encoding="utf-8")
+
+    out = tools.read_file(tmp_path, "minified.js")
+
+    assert tools.was_truncated(out)
+    assert "longer than one result can hold" in out
+    assert "grep" in out
+    assert "from_line=" not in out
+
+
+def test_two_reads_of_one_file_look_different_in_the_transcript():
+    """My own regression, from the change that gave `read_file` a branch here.
+
+    The branch stopped `read_file` falling through to the generic repr and
+    dropped the only argument that tells two reads of one file apart. Six
+    legitimate pages rendered as six identical lines, which is why the
+    transcript read as a loop to me as well as to the user.
+    """
+    bare = tools.describe_call("read_file", {"path": "page.tsx"})
+    windowed = tools.describe_call("read_file", {"path": "page.tsx", "from_line": 211})
+    both = tools.describe_call("read_file", {"path": "page.tsx", "from_line": 1, "to_line": 50})
+
+    assert bare == "read page.tsx"
+    assert bare != windowed
+    assert "211" in windowed
+    assert "1-50" in both
+    # The alias the model reaches for is shown rather than hidden.
+    assert "1-50" in tools.describe_call(
+        "read_file", {"path": "page.tsx", "line_range": "1-50"}
+    )
+
+
+# ---------------------------------------------------------------------------
+# Deleting a file
+# ---------------------------------------------------------------------------
+
+
+def test_delete_file_removes_one_file_and_asks_first():
+    assert tools.TOOLS["delete_file"].needs_confirmation is True
+    assert set(tools.TOOLS) == set(tools.HANDLERS)
+
+
+def test_delete_file_is_confined_and_refuses_credentials(tmp_path):
+    """The same two refusals every path-taking tool here gets, because they come
+    from `resolve` rather than from each tool remembering to ask."""
+    (tmp_path / "gone.ts").write_text("x = 1", encoding="utf-8")
+
+    assert tools.delete_file(tmp_path, "gone.ts") == "Deleted gone.ts"
+    assert not (tmp_path / "gone.ts").exists()
+    # Saying so, rather than reporting success for a file that was never there:
+    # "already gone" and "wrong path" need different answers.
+    assert "no file at" in tools.delete_file(tmp_path, "gone.ts")
+    assert "outside the project" in tools.delete_file(tmp_path, "../../secrets.txt")
+    assert "credentials" in tools.delete_file(tmp_path, ".env")
+
+
+def test_delete_file_will_not_take_a_directory(tmp_path):
+    """One file at a time is the whole of its safety: a wrong file delete costs
+    a file, and a wrong directory delete costs everything under it."""
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "keep.ts").write_text("y = 2", encoding="utf-8")
+
+    out = tools.delete_file(tmp_path, "src")
+
+    assert "is a directory" in out
+    assert (tmp_path / "src" / "keep.ts").exists()
+
+
+def test_write_file_refuses_to_empty_a_file_that_is_not_empty(tmp_path):
+    """The measured damage, and the half of Part 3 that would have prevented it.
+
+    Told to delete `src/lib/types.ts` with no tool that deletes, the model tried
+    `edit_file` three times and then wrote zero bytes. `audio.ts` still imported
+    three names from it, so every import resolved and exported nothing — a worse
+    build error than the one it was sent to fix, in a directory that was not a
+    repository. `edit_file` has guarded its own empty argument all along.
+    """
+    target = tmp_path / "types.ts"
+    target.write_text("export interface AudioNode {}\n", encoding="utf-8")
+
+    out = tools.write_file(tmp_path, "types.ts", "")
+
+    assert out.startswith("ERROR")
+    assert "delete_file" in out
+    assert target.read_text(encoding="utf-8") == "export interface AudioNode {}\n"
+
+
+def test_write_file_still_creates_a_genuinely_empty_file(tmp_path):
+    """An empty new file is a real thing to want, and an empty write over an
+    already-empty file changes nothing. Only the destructive case is refused."""
+    assert "Created" in tools.write_file(tmp_path, "fresh.ts", "")
+    assert (tmp_path / "fresh.ts").read_text(encoding="utf-8") == ""
+    # And again, over the empty file it just made.
+    assert "Replaced" in tools.write_file(tmp_path, "fresh.ts", "")
+
+
+def test_the_delete_description_says_what_it_is_not_for():
+    """Phrase assertions, the convention `TOOLS["github"].description` uses.
+    Each sentence here exists because its absence cost something."""
+    delete = tools.TOOLS["delete_file"].description
+    assert "no undo" in delete.lower()
+    assert "edit_file" in delete and "write_file" in delete
+    assert "directory" in delete.lower()
+
+    write = tools.TOOLS["write_file"].description
+    assert "delete_file" in write
+
+
+# ---------------------------------------------------------------------------
+# The step budget, and what a run spent of it
+# ---------------------------------------------------------------------------
+
+
+def test_the_step_budget_comes_from_config(project):
+    """`MAX_TURNS` was a module constant no caller could change, so a job with
+    more than two dozen steps of work in it could not be finished at all."""
+    with mock.patch(
+        "majordomo.llm.complete_with_tools",
+        replies(*[tool_reply(call("read_file", path="app.py"))] * 30),
+    ) as asked:
+        outcome = agent.run(
+            "look",
+            _config_with(agent_max_steps=5),
+            root=project,
+            write=lambda *_: None,
+        )
+
+    assert asked.call_count == 5
+    assert outcome.turns_used == 5
+    assert outcome.steps_allowed == 5
+    # The resolved number, not the parameter's default: `None` would have stored
+    # "reached the None-step limit" into the transcript.
+    assert "5-step limit" in outcome.stopped_because
+
+
+def test_a_configured_zero_falls_back_to_the_shipped_cap(project):
+    """Every other agent integer uses 0 to mean "derive it", and there is
+    nothing to derive a step count from. 0 here must not mean a zero-iteration
+    loop that returns an empty Outcome."""
+    with mock.patch("majordomo.llm.complete_with_tools", replies(final("done"))):
+        outcome = agent.run(
+            "look", _config_with(agent_max_steps=0), root=project, write=lambda *_: None
+        )
+
+    assert outcome.steps_allowed == agent.MAX_TURNS
+    assert outcome.answer == "done"
+
+
+def test_an_explicit_argument_still_overrides_config(project):
+    """The parameter stays, so the tests that drive short runs keep working —
+    and now unambiguously override config rather than shadowing a default that
+    was evaluated at def time."""
+    with mock.patch(
+        "majordomo.llm.complete_with_tools",
+        replies(*[tool_reply(call("read_file", path="app.py"))] * 10),
+    ):
+        outcome = agent.run(
+            "look",
+            _config_with(agent_max_steps=24),
+            root=project,
+            max_turns=3,
+            write=lambda *_: None,
+        )
+
+    assert outcome.steps_allowed == 3
+
+
+def test_turns_used_counts_model_calls_not_tool_calls(project):
+    """The number a reader needs, and the reason it is not `len(steps)`.
+
+    One reply can carry several tool calls, so `len(steps)` routinely exceeds
+    the budget — reporting it would say "used 31 of 24 steps".
+    """
+    with mock.patch(
+        "majordomo.llm.complete_with_tools",
+        replies(
+            tool_reply(
+                call("read_file", path="app.py"),
+                call("read_file", path="notes.md"),
+                call("list_files"),
+            ),
+            final("done"),
+        ),
+    ):
+        outcome = agent.run("look", CFG, root=project, write=lambda *_: None)
+
+    assert len(outcome.steps) == 3
+    assert outcome.turns_used == 2
+
+
+# ---------------------------------------------------------------------------
+# The loop detector, widened to the loops that happened
+# ---------------------------------------------------------------------------
+
+
+def test_an_identical_success_repeated_says_so():
+    """The gate was `result.startswith("ERROR")`, so both runs that hit the cap
+    were invisible to it: they looped on calls that worked."""
+    first = agent.Step("read_file", {"path": "page.tsx"}, "BODY")
+    second = agent.Step("read_file", {"path": "page.tsx"}, "BODY")
+
+    agent._note_if_repeated(second, [first])
+
+    assert agent.REPEATED_CALL in second.result
+    assert agent.REPEATED_CALL not in first.result
+
+
+def test_a_repeat_with_another_call_in_between_is_still_caught():
+    """The window was `earlier[-1]`. One run made the same failing edit three
+    times with a `read_file` between the first and the second, and one
+    intervening call was all it took to silence this."""
+    first = agent.Step("edit_file", {"path": "types.ts"}, "ERROR: not found")
+    between = agent.Step("read_file", {"path": "types.ts"}, "BODY")
+    third = agent.Step("edit_file", {"path": "types.ts"}, "ERROR: not found")
+
+    agent._note_if_repeated(third, [first, between])
+
+    assert agent.REPEATED_CALL in third.result
+
+
+def test_a_read_at_a_different_offset_is_not_a_repeat():
+    """Paging through a long file is the opposite of looping, and it is what the
+    first defect above made the model do. Byte-identical arguments is the
+    narrowing that tells the two apart."""
+    first = agent.Step("read_file", {"path": "page.tsx"}, "HEAD")
+    paged = agent.Step("read_file", {"path": "page.tsx", "from_line": 211}, "TAIL")
+
+    agent._note_if_repeated(paged, [first])
+
+    assert agent.REPEATED_CALL not in paged.result
+
+
+def test_two_empty_results_say_nothing_about_each_other():
+    """The note would be the only content in either."""
+    step = agent.Step("list_files", {"directory": "empty"}, "")
+
+    agent._note_if_repeated(step, [agent.Step("list_files", {"directory": "empty"}, "")])
+
+    assert step.result == ""
+
+
+# ---------------------------------------------------------------------------
+# What the run did, carried to the next one
+# ---------------------------------------------------------------------------
+
+
+def test_the_digest_groups_by_verb_and_deduplicates():
+    """A run that read one file six times says so once, and a 24-step run
+    collapses to a handful of lines — it travels inside a 6,000-character
+    briefing."""
+    steps = [
+        agent.Step("read_file", {"path": "a.ts"}, "BODY"),
+        agent.Step("read_file", {"path": "a.ts"}, "BODY"),
+        agent.Step("read_file", {"path": "b.ts"}, "BODY"),
+        agent.Step("edit_file", {"path": "a.ts"}, "Replaced a.ts", True, True),
+        agent.Step("run_command", {"command": "pytest -q"}, "ok", True, True),
+    ]
+
+    out = agent.digest(agent.Outcome(steps=steps))
+
+    assert agent.DIGEST_MARKER in out
+    assert out.count("a.ts") == 2          # once under read, once under edited
+    assert "read: a.ts, b.ts" in out
+    assert "edited: a.ts" in out
+    assert "ran: pytest -q" in out
+    assert agent.digest(agent.Outcome()) == ""
+
+
+def test_a_declined_step_is_only_ever_declined():
+    """Asked of `step.approved`, not of the tool name. An edit the user refused
+    must never read as an edit that happened — the second encoding of
+    write-ness that `Outcome.changed_anything` exists to prevent."""
+    steps = [agent.Step("write_file", {"path": "x.ts"}, "not run", False, True)]
+
+    out = agent.digest(agent.Outcome(steps=steps))
+
+    assert "declined: 1 action" in out
+    assert "wrote" not in out
+    assert "x.ts" not in out
+
+
+def test_the_digest_marks_a_read_that_did_not_finish():
+    """The most actionable line in it: "this file has been seen" and "the first
+    210 lines of it have" are different things for the next run to inherit. Both
+    facts are asked of the result and the arguments, never read back out of the
+    notice that formatted them in."""
+    cut = "BODY\n" + tools.TRUNCATION_NOTICE
+    steps = [agent.Step("read_file", {"path": "page.tsx"}, cut)]
+
+    out = agent.digest(agent.Outcome(steps=steps))
+
+    assert "page.tsx (cut short)" in out
+
+
+def test_a_failed_step_carries_one_line_of_why():
+    """The discipline `stopped_because` keeps against `stopped_detail`: a trail
+    carries the headline, not the provider's paragraph."""
+    steps = [
+        agent.Step(
+            "edit_file", {"path": "types.ts"}, "ERROR: the text was not found\nand a\nlot\nmore"
+        )
+    ]
+
+    out = agent.digest(agent.Outcome(steps=steps))
+
+    assert "failed: edit_file types.ts" in out
+    assert "the text was not found" in out
+    assert "lot" not in out
+
+
+def test_the_digest_is_bounded_because_the_briefing_is():
+    """1,200 characters of a 6,000-character budget. A trail that filled it
+    would push out the conversation it is meant to accompany."""
+    steps = [
+        agent.Step("read_file", {"path": f"src/module_{n}_with_a_long_name.ts"}, f"BODY{n}")
+        for n in range(300)
+    ]
+
+    out = agent.digest(agent.Outcome(steps=steps))
+
+    assert len(out) <= agent.MAX_DIGEST_CHARS + len(agent.DIGEST_MARKER) + 40
+    assert "more" in out          # the count, rather than a silent cut

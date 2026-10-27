@@ -73,6 +73,7 @@ Every setting has a default, so there is nothing you must write:
 mj config                     what is in force right now, and why each value is that
 mj config --list              every setting you can change, with its default
 mj config --set KEY=VALUE     change one, without opening the file
+mj config --pick ROLE         choose that role's model from what it can actually use
 mj config --init              write an annotated ~/.majordomo/config.yml to edit
 mj setup                      go through first-run setup again
 ```
@@ -98,7 +99,9 @@ values, so it stays safe to commit.
 
 Majordomo talks to one OpenAI-compatible `/chat/completions` endpoint, so **any** provider
 speaking that shape works — OpenRouter, OpenAI, Groq, Together, vLLM, or Ollama on your own
-machine. Point `brain.base_url` and `brain.api_key_env` at it:
+machine. Point `brain.base_url` and `brain.api_key_env` at it — and note that naming
+either of them also keeps the *fallback* on your provider rather than the shipped one,
+because where your requests go is one decision:
 
 ```yaml
 brain:
@@ -109,6 +112,9 @@ brain:
   agent_model: qwen2.5-coder:14b
   fallback_model: ""              # nothing to fall back to
 ```
+
+Nothing leaves the machine there, and nothing in the fallback quietly reaches out either:
+a config that names its own provider keeps that choice for the fallback too.
 
 An **empty** `api_key_env` sends no `Authorization` header at all, which is the only
 correct spelling for a local server. Naming a variable is a promise that it holds
@@ -128,12 +134,44 @@ is rarely best at all of them:
 | `reducer_model` | handle a payload too big for the worker | a long context window |
 | `chat_model` | `mj ask`, `mj chat` | consistency — you are waiting on it, so a long tail hurts more than a slow median |
 | `agent_model` | `mj do`, `/agent` | tool calling and code. Empty reuses `chat_model` |
-| `fallback_model` | tried once when a role's model fails | being on a *different* provider from the rest |
+| `fallback_model` | tried once when a role's model fails | being on a *different* provider — see below |
 
 `fuser_model` is the one worth testing properly. It receives a list of things needing you
 and a list of things that don't, and must say "nothing needs you" when the first list is
 empty. A model that promotes something from the second list makes the whole tool
 untrustworthy — that is the single check to run against any candidate.
+
+#### The fallback is a second provider, not a second model id
+
+`brain` used to have one endpoint and one key, so `fallback_model` was only a different id
+sent to the same place. The point of a fallback is surviving one provider having a bad day,
+and a request to the same host cannot do that — when OpenRouter answered `400 Provider
+returned error`, the "fallback" failed in the same request to the same host.
+
+So the fallback has its own three lines, and **empty means inherit** the primary's:
+
+```yaml
+brain:
+  fallback_model: nvidia/nemotron-3-ultra-550b-a55b      # no `:free` — see below
+  fallback_provider: nvidia
+  fallback_base_url: https://integrate.api.nvidia.com/v1
+  fallback_api_key_env: NVIDIA_API_KEY
+```
+
+That is the shipped arrangement: OpenRouter primary, NVIDIA fallback. Two things about it
+are worth knowing.
+
+**It costs nothing until you add a key.** With `NVIDIA_API_KEY` unset the fallback counts
+as *not configured* rather than broken — you get your primary's real error plus one line
+naming the variable, never "set NVIDIA_API_KEY" in place of the failure that actually
+happened. `mj setup` offers to save one; `mj config` shows whether it is there.
+
+**The `:free` suffix is OpenRouter's, not the model's.** The same model NVIDIA serves as
+`nvidia/nemotron-3-ultra-550b-a55b` is listed by OpenRouter as
+`nvidia/nemotron-3-ultra-550b-a55b:free`. Sending the suffixed id to NVIDIA gets a flat
+`404` — which is why a config that already names a `fallback_model` keeps sending it where
+it was always sent, and adding `fallback_base_url` is how you opt in to the second
+provider.
 
 **The shipped defaults will go stale.** They are OpenRouter *free* model ids, and free ids
 appear and vanish. When one does, the failure says which role was pointing at it and which
@@ -174,18 +212,26 @@ step is one request, so a single task can spend a fifth of a day:
              shared by every :free model; one agent step is one request
 ```
 
-Both are OpenRouter's own API, so neither appears if you point `base_url` somewhere
-else — and your model names are never sent to OpenRouter when you do.
+Those are OpenRouter's own API, so none of them appears if you point `base_url`
+somewhere else — and your model names are never sent to OpenRouter when you do.
+`mj config --pick` reads the same registry, so it too is quiet on other providers.
 
 Setup does not ask you to pick models. Choosing between model ids is not a question
 anyone can answer in their first minute, and it is the same "know what you want before you
 arrive" problem the single front door removes.
+
+That is why the picker is a command rather than a question. `mj config --pick agent` lists
+the models that role can *actually* use — tool-calling for the agent, a long window for the
+reducer, free first, the one you are already using at the top so Enter changes nothing —
+with prices per million tokens and withdrawal dates where the registry publishes them. It
+belongs where you have a reason to be choosing, which is not your first minute.
 
 ### Three settings worth knowing about
 
 ```
 mj config --set brain.agent_reasoning=true     let the agent's model think first
 mj config --set brain.agent_shell=powershell   what the agent is told it runs
+mj config --set brain.agent_command_timeout=600  longer for slow installs
 mj config --set brain.chat_compact_threshold_tokens=64000
 ```
 
@@ -378,8 +424,8 @@ mj start <idea>           scaffold a repo, write a brief, open Claude Code
   --dry-run               print what would happen, create nothing
 ```
 
-The agent has eight tools: read, list, grep, write, edit, run a command, **git**, and
-**GitHub** via the `gh` CLI. So `mj do "commit this"`, `mj do "open a PR for this branch"`
+The agent has nine tools: read, list, grep, write, edit, delete, run a command,
+**git**, and **GitHub** via the `gh` CLI. So `mj do "commit this"`, `mj do "open a PR for this branch"`
 and `mj do "what do the comments on PR 12 say?"` all work.
 
 What it may do without asking is the interesting part, because it is not simply "reads":
@@ -387,10 +433,25 @@ What it may do without asking is the interesting part, because it is not simply 
 | | |
 |---|---|
 | runs freely | read, list, grep · `git status`, `log`, `diff --stat`, branch listings · `gh pr view`, `pr list`, `issue view`, and `gh api` for GET of a *named path* |
-| shown and confirmed | write, edit, any shell command · `git commit`, `add`, `checkout`, `push` · **and git commands that print file contents** — `show`, bare `diff`, anything with `-p` |
+| shown and confirmed | write, edit, delete, any shell command · `git commit`, `add`, `checkout`, `push` · **and git commands that print file contents** — `show`, bare `diff`, anything with `-p` |
+| stopped on a timer | any command past `brain.agent_command_timeout` (120s), killed with everything it started — raise it for slow installs, and do not start servers with it |
+| stopped on a budget | any task past `brain.agent_max_steps` (24 model calls); the run reports how many it used |
 | refused outright | credential files, however they are reached · force-pushing · `gh auth`, `gh secret` |
 
-Two of those rows are worth the explanation.
+Two of those rows are worth the explanation — and one thing about the first row is worth
+saying out loud, because the agent cannot read this file: **the free tools are the ones to
+reach for.** Measured on a real run, an agent asked to create a folder spent seven
+approvals on `ls -la`, `dir` and `mkdir` before writing anything, when `list_files` is free
+and `write_file` creates parent directories itself. Both facts now live in the tools' own
+descriptions, which is the only place the model will ever see them.
+
+**There is a tool that deletes, and `write_file` will not pretend to be one.** Asked to
+delete a file, an agent with no delete tool improvised: three failed `edit_file` calls and
+then an empty write. Zero bytes is not a deleted file — every `import` of it still resolved
+and now exported nothing, which is a worse error than the one it was sent to fix, and the
+project was not a git repository. So `delete_file` exists, takes one file and never a
+directory, and `write_file` refuses to write an empty string over a file that is not empty.
+Four approvals used to turn a fixable problem into an unrecoverable one.
 
 **Content-printing git commands are gated even though they only read.** `read_file`
 refuses `.env` outright — a read means the contents reach a model provider, and a leaked

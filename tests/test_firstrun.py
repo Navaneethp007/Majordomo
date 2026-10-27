@@ -15,6 +15,8 @@ in ``conftest`` is the belt to this file's braces.
 """
 from __future__ import annotations
 
+import os
+
 import pytest
 
 from majordomo import config as config_mod
@@ -213,6 +215,106 @@ def test_the_key_is_never_echoed_back(monkeypatch):
     lines = []
     firstrun.run(config=loaded(), write=collected(lines), ask=answers("sk-or-secret"))
     assert not any("sk-or-secret" in line for line in lines)
+
+
+# ---------------------------------------------------------------------------
+# The fallback provider's key
+#
+# Part of "a model to talk to" rather than a fifth question: the key questions
+# are adjacent because they are the same act, and the greeting's count stays
+# four. Without it a new install gets a fallback that can never fire — the
+# poolside lag in a new costume.
+# ---------------------------------------------------------------------------
+
+
+def test_a_second_key_is_offered_after_the_first(monkeypatch):
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("NVIDIA_API_KEY", raising=False)
+    lines: list[str] = []
+
+    report = firstrun.run(
+        config=loaded(),
+        write=collected(lines),
+        ask=answers("sk-or-typed", "nvapi-typed"),
+    )
+
+    text = "\n".join(lines)
+    assert "nvidia" in text
+    assert "fallback key" in report.did
+    assert os.environ["NVIDIA_API_KEY"] == "nvapi-typed"
+
+
+def test_declining_the_second_key_says_what_that_costs(monkeypatch):
+    """Enter skips it, and the consequence is specific rather than implied."""
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("NVIDIA_API_KEY", raising=False)
+    lines: list[str] = []
+
+    report = firstrun.run(
+        config=loaded(), write=collected(lines), ask=answers("sk-or-typed")
+    )
+
+    assert "fallback key" in report.skipped
+    assert "stays off until that key is set" in "\n".join(lines)
+
+
+def test_no_second_key_question_without_a_first(monkeypatch):
+    """Offering someone a second provider's key when they have not got a first
+    is nonsense — and it must not consume the Ollama answer."""
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("NVIDIA_API_KEY", raising=False)
+    lines: list[str] = []
+
+    report = firstrun.run(
+        config=loaded(),
+        write=collected(lines),
+        ask=answers("", "y"),            # no key, yes to Ollama
+        probe=lambda: "llama3.2",
+    )
+
+    assert "ollama" in report.did
+    assert not any("fallback key" in entry for entry in report.did + report.skipped)
+
+
+def test_an_already_set_second_key_is_not_asked_for(monkeypatch):
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.setenv("NVIDIA_API_KEY", "already-there")
+
+    report = firstrun.run(
+        config=loaded(), write=silent, ask=answers("sk-or-typed")
+    )
+
+    assert any("already set" in entry for entry in report.skipped)
+    assert os.environ["NVIDIA_API_KEY"] == "already-there"
+
+
+def test_a_local_setup_is_not_offered_a_cloud_fallback_key(monkeypatch, tmp_path):
+    """A keyless local brain has no second account to key, so there is nothing
+    to ask — the same rule `config._keep_fallback_together` enforces."""
+    import yaml
+
+    monkeypatch.delenv("NVIDIA_API_KEY", raising=False)
+    target = tmp_path / "config.yml"
+    target.write_text(
+        yaml.safe_dump(
+            {"brain": {"provider": "ollama", "base_url": "http://localhost:11434/v1",
+                       "api_key_env": ""}}
+        ),
+        encoding="utf-8",
+    )
+    lines: list[str] = []
+
+    report = firstrun.run(
+        config=config_mod.load(str(target)),
+        write=collected(lines),
+        ask=answers("sk-or-typed"),
+    )
+
+    # Scoped to this question's own wording rather than to the word "nvidia",
+    # which the *voice* section says legitimately — a global negative over a
+    # report that grows sections is a test that breaks for unrelated reasons.
+    assert "used only when" not in "\n".join(lines)
+    assert not any("fallback key" in entry for entry in report.did + report.skipped)
 
 
 # ---------------------------------------------------------------------------

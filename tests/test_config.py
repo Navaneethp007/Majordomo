@@ -1,6 +1,7 @@
 """Tests for majordomo.config — no file I/O beyond tmp_path, no network."""
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -178,6 +179,118 @@ def test_the_example_loads_and_agrees_with_the_defaults():
     assert from_example.scaffold == from_defaults.scaffold
     assert from_example.voice == from_defaults.voice
     assert from_example.sources == from_defaults.sources
+
+
+# ---------------------------------------------------------------------------
+# The fallback's endpoint travels with its model id
+#
+# Found by running it rather than by reading it. A config written by
+# `mj config --init` pins `fallback_model: nvidia/nemotron-3-ultra-550b-a55b:free`
+# — an OpenRouter id. The endpoint keys are new, so nothing pinned them and they
+# came from DEFAULTS, which name NVIDIA. The result was an OpenRouter-spelled id
+# posted to NVIDIA's own endpoint: `HTTP 404: 404 page not found`, for every
+# existing user, permanently.
+# ---------------------------------------------------------------------------
+
+
+def _loaded(tmp_path, brain: dict):
+    import yaml
+
+    target = tmp_path / "config.yml"
+    target.write_text(yaml.safe_dump({"brain": brain}), encoding="utf-8")
+    return config_module.load(str(target)).brain
+
+
+def test_a_pinned_fallback_model_keeps_the_endpoint_it_was_pinned_for(tmp_path):
+    """The id and the endpoint are one decision; merging them from two places
+    took them apart."""
+    brain = _loaded(tmp_path, {"fallback_model": "nvidia/nemotron-3-ultra-550b-a55b:free"})
+
+    leg = config_module.fallback_leg(brain)
+    assert leg.base_url == brain.base_url
+    assert leg.api_key_env == brain.api_key_env
+    assert config_module.same_account(config_module.primary_leg(brain), leg)
+
+
+def test_a_keyless_local_setup_does_not_get_a_cloud_fallback(tmp_path):
+    """Three lines whose whole point is that nothing leaves the machine. "It is
+    inert without a key" is not good enough when the config is a promise about
+    where data goes."""
+    brain = _loaded(
+        tmp_path,
+        {
+            "provider": "ollama",
+            "base_url": "http://localhost:11434/v1",
+            "api_key_env": "",
+        },
+    )
+
+    leg = config_module.fallback_leg(brain)
+    assert leg.base_url == "http://localhost:11434/v1"
+    assert leg.api_key_env == ""
+    assert "nvidia" not in leg.base_url
+
+
+def test_naming_the_fallback_endpoint_is_how_you_opt_in(tmp_path):
+    """The explicit line wins over all of the above — which is what the
+    annotated example writes, and what `mj config --set` adds."""
+    brain = _loaded(
+        tmp_path,
+        {
+            "fallback_model": "nvidia/nemotron-3-ultra-550b-a55b",
+            "fallback_base_url": "https://integrate.api.nvidia.com/v1",
+            "fallback_api_key_env": "NVIDIA_API_KEY",
+        },
+    )
+
+    leg = config_module.fallback_leg(brain)
+    assert leg.base_url == "https://integrate.api.nvidia.com/v1"
+    assert leg.api_key_env == "NVIDIA_API_KEY"
+
+
+def test_a_fresh_install_gets_the_second_provider(tmp_path):
+    """The whole point of the default. A config that says nothing about where
+    requests go has chosen nothing, so the shipped arrangement applies."""
+    brain = _loaded(tmp_path, {"chat_model": "something/else"})
+
+    leg = config_module.fallback_leg(brain)
+    assert leg.base_url == "https://integrate.api.nvidia.com/v1"
+    assert leg.api_key_env == "NVIDIA_API_KEY"
+    # And with no file at all.
+    assert config_module.fallback_leg(
+        config_module.build(config_module.DEFAULTS).brain
+    ) == leg
+
+
+def test_same_account_sees_through_two_names_for_one_key(monkeypatch):
+    """Writing `fallback_api_key_env: MY_OPENROUTER_KEY` beside
+    `api_key_env: OPENROUTER_API_KEY` is an ordinary thing to do, and an
+    identical secret at two hosts means one issuer — a proxy, not a second
+    account."""
+    monkeypatch.setenv("OPENROUTER_API_KEY", "same-secret")
+    monkeypatch.setenv("MY_OPENROUTER_KEY", "same-secret")
+    brain = config_module.build(config_module.DEFAULTS).brain
+    aliased = replace(
+        brain,
+        fallback_api_key_env="MY_OPENROUTER_KEY",
+        fallback_base_url="https://openrouter.ai/api/v1",
+    )
+
+    assert config_module.same_account(
+        config_module.primary_leg(aliased), config_module.fallback_leg(aliased)
+    )
+
+
+def test_two_unset_variables_are_not_one_account(monkeypatch):
+    """`resolve_api_key` returns None for named-but-unset, which is falsy — so
+    two unset variables must not collide into "the same key"."""
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("NVIDIA_API_KEY", raising=False)
+    brain = config_module.build(config_module.DEFAULTS).brain
+
+    assert not config_module.same_account(
+        config_module.primary_leg(brain), config_module.fallback_leg(brain)
+    )
 
 
 def test_the_example_documents_every_brain_role():

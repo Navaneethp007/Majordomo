@@ -18,7 +18,35 @@ BRAIN = config_module.build(config_module.DEFAULTS).brain
 #: off is a supported configuration, so they exercise the real entry point
 #: rather than a wrapper that existed only for them.
 NO_FALLBACK = replace(BRAIN, fallback_model="")
+
+#: A brain whose fallback inherits the primary's endpoint and key — one account,
+#: which is what the cap-skipping rule is actually about.
+#:
+#: The shipped defaults put the fallback on NVIDIA's own endpoint, so "the cap
+#: is shared, do not try the fallback" and "the fallback is on another account,
+#: do try it" are now two different tests. This is the first of them.
+SAME_ACCOUNT = replace(
+    BRAIN, fallback_provider="", fallback_base_url="", fallback_api_key_env=""
+)
 MSG = [{"role": "user", "content": "hi"}]
+
+
+def both_keys(monkeypatch):
+    """Key both legs, for a test whose point is that the fallback leg *runs*.
+
+    ``conftest.isolated_api_keys`` scrubs ``OPENROUTER_API_KEY`` **and**
+    ``NVIDIA_API_KEY``, so under the shipped cross-provider defaults a fallback
+    leg with no key counts as *not configured* and is never attempted. That is
+    the right production behaviour and it silently empties any test that meant
+    to exercise the second leg.
+
+    **Deliberately different values.** ``config.same_account`` treats one shared
+    secret at two hosts as one issuer — a proxy, not a second account — so two
+    legs both holding ``"k"`` would be judged the same pool and the fallback
+    skipped, which is the opposite of what these tests want.
+    """
+    monkeypatch.setenv("OPENROUTER_API_KEY", "primary-key")
+    monkeypatch.setenv("NVIDIA_API_KEY", "fallback-key")
 
 
 def response(payload, status=200):
@@ -248,9 +276,13 @@ def test_the_role_table_is_the_one_in_config():
     fields = {field for _label, field, _purpose in MODEL_ROLES}
     assert fields <= set(BRAIN.__dataclass_fields__)
 
-    # The shipped defaults point `fuser` and `fallback` at the same id, so both
-    # match — which is the behaviour wanted, since both are lines to edit.
-    assert [f for _l, f, _p in llm._roles_using(BRAIN, BRAIN.fuser_model)] == [
+    # Every role pointing at an id is named, because every one is a line to
+    # edit. Constructed rather than read off the shipped defaults: `fuser` and
+    # `fallback` used to be the same id and this assertion rode on that
+    # coincidence, so moving the fallback to NVIDIA's own spelling broke a test
+    # about `_roles_using` for a reason that had nothing to do with it.
+    shared = replace(BRAIN, fuser_model="vendor/both", fallback_model="vendor/both")
+    assert [f for _l, f, _p in llm._roles_using(shared, "vendor/both")] == [
         "fuser_model",
         "fallback_model",
     ]
@@ -264,7 +296,7 @@ def test_the_role_table_is_the_one_in_config():
 def test_a_daily_cap_on_the_fallback_keeps_its_own_sentence(monkeypatch):
     """It was wrapped in "X failed; fallback also failed", which buried the one
     message that says when it comes back."""
-    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-x")
+    both_keys(monkeypatch)
     calls = []
 
     def post(url, headers=None, json=None, **_kwargs):
@@ -501,7 +533,7 @@ def test_a_busy_primary_falls_back_to_the_reachable_model(monkeypatch):
     """The two axes pull apart: the model that follows the fuse prompt best sits
     behind the busiest free pool. Measured — GLM 429'd through every attempt
     even honouring retry-after, while minimax answered."""
-    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+    both_keys(monkeypatch)
     monkeypatch.setattr(llm.time, "sleep", lambda _s: None)
     brain = brain_with("vendor/reachable")
 
@@ -517,7 +549,7 @@ def test_a_busy_primary_falls_back_to_the_reachable_model(monkeypatch):
 def test_a_permanent_failure_still_falls_back(monkeypatch):
     """A 403 is permanent for *that model* — inkling is gated to partner apps —
     but says nothing about the fallback."""
-    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+    both_keys(monkeypatch)
     brain = brain_with("vendor/reachable")
 
     post = mock.Mock(side_effect=[failing(403), ok()])
@@ -528,7 +560,7 @@ def test_a_permanent_failure_still_falls_back(monkeypatch):
 
 
 def test_both_failing_names_both_in_the_error(monkeypatch):
-    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+    both_keys(monkeypatch)
     monkeypatch.setattr(llm.time, "sleep", lambda _s: None)
     brain = brain_with("vendor/reachable")
 
@@ -577,13 +609,261 @@ def test_a_working_primary_never_touches_the_fallback(monkeypatch):
     assert post.call_args.kwargs["json"]["model"] == "vendor/primary"
 
 
-def test_a_missing_key_is_not_retried_on_the_fallback(monkeypatch):
-    """MissingApiKey is unrecoverable and identical for every model."""
+def test_a_missing_primary_key_never_reaches_the_network(monkeypatch):
+    """The *primary's* key is resolved before any request, so an unset one costs
+    nothing and stops everything.
+
+    Renamed, because its old name — "not retried on the fallback" — rested on
+    MissingApiKey being "identical for every model", which stopped being true
+    the moment the fallback got its own key variable. The fallback's own unset
+    key is a different situation entirely, and it has its own test below.
+    """
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     with mock.patch.object(llm, "_post") as post:
         with pytest.raises(MissingApiKey):
             llm.complete(MSG, brain_with("vendor/reachable"), "vendor/primary")
     assert not post.called
+
+
+# ---------------------------------------------------------------------------
+# The fallback as a second provider
+#
+# `brain` had one base_url and one api_key_env, so `fallback_model` was only a
+# different id sent to the same endpoint on the same account — while the
+# annotated config promised, twice, that a fallback should live on a different
+# provider. When OpenRouter answered `400 Provider returned error`, the
+# "fallback" failed in the same request to the same host.
+# ---------------------------------------------------------------------------
+
+
+def test_the_fallback_goes_to_its_own_endpoint_with_its_own_key(monkeypatch):
+    """The whole feature, in one assertion about the second request."""
+    both_keys(monkeypatch)
+    seen = []
+
+    def post(url, headers=None, json=None, **_kwargs):
+        seen.append((url, headers.get("Authorization"), json["model"]))
+        return failing(404) if len(seen) == 1 else ok()
+
+    monkeypatch.setattr(llm, "_post", post)
+
+    assert llm.complete(MSG, BRAIN, "vendor/primary") == "ok"
+
+    first_url, first_auth, _ = seen[0]
+    second_url, second_auth, second_model = seen[1]
+    assert first_url.startswith("https://openrouter.ai/api/v1")
+    assert first_auth == "Bearer primary-key"
+    # NVIDIA's own endpoint, NVIDIA's own key, and the id without `:free` —
+    # which is OpenRouter's listing convention, not part of the model's name.
+    assert second_url == "https://integrate.api.nvidia.com/v1/chat/completions"
+    assert second_auth == "Bearer fallback-key"
+    assert second_model == "nvidia/nemotron-3-ultra-550b-a55b"
+
+
+def test_an_unkeyed_fallback_is_not_configured_rather_than_a_crash(monkeypatch):
+    """The day-one case: OpenRouter keyed, NVIDIA not.
+
+    `MissingApiKey` is not an `LLMError`, so without the catch it escapes
+    `_request` and *replaces* the primary's real failure — and `cli.cmd_brief`
+    exits 1 on it. A transient 503 would become "Set the NVIDIA_API_KEY
+    environment variable": a working command turned into a hard failure over a
+    default the user never chose.
+    """
+    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+    monkeypatch.delenv("NVIDIA_API_KEY", raising=False)
+    monkeypatch.setattr(llm.time, "sleep", lambda _s: None)
+    post = mock.Mock(return_value=failing(404))
+
+    with mock.patch.object(llm, "_post", post):
+        with pytest.raises(llm.LLMError) as caught:
+            llm.complete(MSG, BRAIN, "vendor/primary")
+
+    text = str(caught.value)
+    # Not a MissingApiKey, and the primary's own failure is still the headline —
+    # one short line, with nothing about a variable the user never chose.
+    assert not isinstance(caught.value, MissingApiKey)
+    assert caught.value.headline == "HTTP 404"
+    assert "NVIDIA" not in caught.value.headline
+    # But the feature is discoverable rather than silent.
+    assert "was not tried" in text
+    assert "NVIDIA_API_KEY" in text
+    # One attempt: a 404 is permanent, so it is not retried, and the leg that
+    # could not run cost nothing.
+    assert post.call_count == 1
+
+
+def test_an_unkeyed_fallback_keeps_a_quota_error_a_quota_error(monkeypatch):
+    """The class is load-bearing: rebuilt as a plain LLMError, a QuotaExhausted
+    loses the one sentence that says when the allowance comes back."""
+    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+    monkeypatch.delenv("NVIDIA_API_KEY", raising=False)
+    post = mock.Mock(return_value=limited(ACCOUNT_CAP, reset_in=6 * 3600))
+
+    with mock.patch.object(llm, "_post", post):
+        with pytest.raises(llm.QuotaExhausted) as caught:
+            llm.complete(MSG, BRAIN, "m")
+
+    assert "Out of free requests" in str(caught.value)
+    assert "was not tried" in str(caught.value)
+
+
+def test_a_cap_does_try_a_fallback_on_another_account(monkeypatch):
+    """The behavioural heart of the change, and it had no test at all.
+
+    Both cap types were raised straight past the fallback because "the cap is on
+    the account, so the fallback is exactly as exhausted as the primary". Sound
+    with one endpoint and one key; simply false with two accounts — and skipping
+    throws away the working half of the arrangement the fallback exists for.
+    """
+    both_keys(monkeypatch)
+    calls = []
+
+    def post(url, headers=None, json=None, **_kwargs):
+        calls.append(json["model"])
+        if len(calls) == 1:
+            return limited(ACCOUNT_CAP, reset_in=6 * 3600)
+        return ok()
+
+    monkeypatch.setattr(llm, "_post", post)
+
+    # It succeeds, rather than reporting a cap it could route around.
+    assert llm.complete(MSG, BRAIN, "m") == "ok"
+    assert calls == ["m", "nvidia/nemotron-3-ultra-550b-a55b"]
+
+
+def test_a_cap_still_skips_a_fallback_on_the_same_account(monkeypatch):
+    """The other half, unchanged: one pool means trying it spends a request to
+    learn what the primary already said."""
+    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+    post = mock.Mock(return_value=limited(ACCOUNT_CAP, reset_in=6 * 3600))
+    capped = replace(SAME_ACCOUNT, fallback_model="some/other-model:free")
+
+    with mock.patch.object(llm, "_post", post):
+        with pytest.raises(llm.QuotaExhausted):
+            llm.complete(MSG, capped, "m")
+
+    assert post.call_count == 1
+
+
+def test_one_per_minute_wait_covers_both_legs(monkeypatch):
+    """The defect the inversion would otherwise have introduced.
+
+    The wait flag was a local inside `_request_one`, which was free while a cap
+    could not cross to the fallback. Give the second leg its own allowance and
+    one call can sleep twice `MAX_RATE_LIMIT_WAIT` — re-creating the measured
+    failure where "one wait per attempt came to 52 seconds inside one agent
+    step". `test_it_waits_at_most_once_per_call` uses NO_FALLBACK, so it stays
+    green while this regresses.
+    """
+    both_keys(monkeypatch)
+    slept = []
+    monkeypatch.setattr(llm.time, "sleep", slept.append)
+    monkeypatch.setattr(llm, "_post", lambda *_a, **_k: per_minute())
+
+    with pytest.raises(llm.RateLimited):
+        llm.complete(MSG, BRAIN, "m")
+
+    long_waits = [s for s in slept if s > 10]
+    assert len(long_waits) == 1, f"slept {slept}"
+
+
+def test_the_same_id_on_two_endpoints_is_a_real_fallback(monkeypatch):
+    """The skip compared model ids, and the same id on two providers is two
+    different routes — which was live: the shipped `fuser_model` and
+    `fallback_model` were one OpenRouter id, so the role that writes the spoken
+    briefing had no fallback at all.
+    """
+    both_keys(monkeypatch)
+    shared = replace(BRAIN, fallback_model="vendor/same")
+    calls = []
+
+    def post(url, headers=None, json=None, **_kwargs):
+        calls.append(url)
+        return failing(404) if len(calls) == 1 else ok()
+
+    monkeypatch.setattr(llm, "_post", post)
+
+    assert llm.complete(MSG, shared, "vendor/same") == "ok"
+    assert len(calls) == 2
+    assert "openrouter" in calls[0] and "nvidia" in calls[1]
+
+
+def test_the_same_id_on_one_endpoint_is_still_skipped(monkeypatch):
+    """Otherwise the same busy pool is asked twice for no reason — the original
+    reasoning, which was right and only tested the id."""
+    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+    monkeypatch.setattr(llm.time, "sleep", lambda _s: None)
+    post = mock.Mock(return_value=failing(404))
+
+    with mock.patch.object(llm, "_post", post):
+        with pytest.raises(llm.LLMError):
+            llm.complete(
+                MSG, replace(SAME_ACCOUNT, fallback_model="vendor/same"), "vendor/same"
+            )
+
+    # One: the 404 is permanent so it is not retried, and the fallback is the
+    # same id on the same endpoint so it is skipped. Were it attempted anyway
+    # this would be two.
+    assert post.call_count == 1
+
+
+def test_the_shipped_fuser_now_has_a_fallback():
+    """It did not, and nothing said so. The ids were equal and the skip compared
+    ids, so the briefing's most important role was unprotected."""
+    assert BRAIN.fuser_model.startswith("nvidia/nemotron-3-ultra")
+    assert not config_module.same_account(
+        config_module.primary_leg(BRAIN), config_module.fallback_leg(BRAIN)
+    )
+
+
+def test_a_fallback_401_names_the_fallbacks_own_variable(monkeypatch):
+    """It used to say "Check OPENROUTER_API_KEY" however the fallback had been
+    configured — the wrong setting, stated with total confidence, which is the
+    failure the 400 branch's comment is about.
+
+    The primary fails *retryably* (503) on purpose: that is what leaves the
+    fallback's 401 as the only actionable status. A permanent primary failure is
+    explained from the primary, which is the right order — the role's own model
+    is the thing to fix first.
+    """
+    both_keys(monkeypatch)
+    calls = []
+
+    def post(url, headers=None, json=None, **_kwargs):
+        calls.append(url)
+        return failing(503) if len(calls) <= llm.MAX_ATTEMPTS else failing(401)
+
+    monkeypatch.setattr(llm, "_post", post)
+    monkeypatch.setattr(llm.time, "sleep", lambda _s: None)
+
+    with pytest.raises(llm.LLMError) as caught:
+        llm.complete(MSG, BRAIN, "vendor/primary")
+
+    text = str(caught.value)
+    assert "NVIDIA_API_KEY" in text
+    assert "OPENROUTER_API_KEY" not in text
+
+
+def test_the_failure_log_records_which_endpoint_answered(monkeypatch, tmp_path):
+    """A model id alone stopped being enough: the same id reached two ways gives
+    two different 404s."""
+    both_keys(monkeypatch)
+    target = tmp_path / "failures.jsonl"
+    monkeypatch.setattr("majordomo.paths.failures_path", lambda: target)
+    monkeypatch.setattr(llm.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(llm, "_post", lambda *_a, **_k: failing(404))
+
+    with pytest.raises(llm.LLMError):
+        llm.complete(MSG, BRAIN, "vendor/primary")
+
+    hosts = {
+        json.loads(line)["base_url"]
+        for line in target.read_text(encoding="utf-8").splitlines()
+    }
+    assert hosts == {
+        "https://openrouter.ai/api/v1",
+        "https://integrate.api.nvidia.com/v1",
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1101,7 +1381,7 @@ def test_it_waits_once_then_succeeds_when_the_window_rolls(monkeypatch):
     monkeypatch.setenv("OPENROUTER_API_KEY", "k")
     slept: list[float] = []
     calls: list[str] = []
-    with_fallback = replace(BRAIN, fallback_model="some/other-model:free")
+    with_fallback = replace(SAME_ACCOUNT, fallback_model="some/other-model:free")
 
     def post(url, headers=None, json=None, timeout=None):
         calls.append(json["model"])
@@ -1125,7 +1405,7 @@ def test_it_never_tries_the_fallback(monkeypatch):
     different remedy."""
     monkeypatch.setenv("OPENROUTER_API_KEY", "k")
     calls: list[str] = []
-    with_fallback = replace(BRAIN, fallback_model="some/other-model:free")
+    with_fallback = replace(SAME_ACCOUNT, fallback_model="some/other-model:free")
 
     def post(url, headers=None, json=None, timeout=None):
         calls.append(json["model"])
@@ -1210,7 +1490,7 @@ def test_a_near_reset_is_never_an_account_cap():
 def test_an_account_cap_costs_one_attempt_and_no_fallback(monkeypatch):
     monkeypatch.setenv("OPENROUTER_API_KEY", "k")
     post = mock.Mock(return_value=limited(ACCOUNT_CAP, reset_in=6 * 3600))
-    capped = replace(BRAIN, fallback_model="some/other-model:free")
+    capped = replace(SAME_ACCOUNT, fallback_model="some/other-model:free")
 
     with mock.patch.object(llm, "_post", post):
         with pytest.raises(llm.QuotaExhausted) as exc_info:
@@ -1223,9 +1503,9 @@ def test_an_account_cap_costs_one_attempt_and_no_fallback(monkeypatch):
 def test_a_long_pool_limit_stops_retrying_but_still_falls_back(monkeypatch):
     """The case that split this in two: deciding from the reset distance alone
     skipped the fallback that would have worked."""
-    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+    both_keys(monkeypatch)
     post = mock.Mock(return_value=limited("provider busy", headers={"retry-after": "600"}))
-    with_fallback = replace(BRAIN, fallback_model="some/other-model:free")
+    with_fallback = replace(SAME_ACCOUNT, fallback_model="some/other-model:free")
 
     with mock.patch.object(llm, "_post", post):
         with pytest.raises(llm.LLMError):
@@ -1236,9 +1516,9 @@ def test_a_long_pool_limit_stops_retrying_but_still_falls_back(monkeypatch):
 
 def test_a_busy_pool_still_retries_and_falls_back(monkeypatch):
     """The behaviour none of this may break."""
-    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+    both_keys(monkeypatch)
     post = mock.Mock(return_value=limited("busy", headers={"retry-after": "0"}))
-    with_fallback = replace(BRAIN, fallback_model="some/other-model:free")
+    with_fallback = replace(SAME_ACCOUNT, fallback_model="some/other-model:free")
 
     with mock.patch.object(llm, "_post", post):
         with pytest.raises(llm.LLMError):
@@ -1259,7 +1539,7 @@ def test_an_account_cap_wearing_a_200_is_caught_too(monkeypatch):
 
     with mock.patch.object(llm, "_post", post):
         with pytest.raises(llm.QuotaExhausted):
-            llm.complete(MSG, replace(BRAIN, fallback_model="other:free"), "m")
+            llm.complete(MSG, replace(SAME_ACCOUNT, fallback_model="other:free"), "m")
 
     assert post.call_count == 1
 
@@ -1295,7 +1575,7 @@ def test_the_cap_with_no_reset_costs_one_request(monkeypatch):
     monkeypatch.setenv("OPENROUTER_API_KEY", "k")
     body = '{"error":{"message":"free-models-per-day","code":429}}'
     post = mock.Mock(return_value=response_of(429, body))
-    capped = replace(BRAIN, fallback_model="other/model:free")
+    capped = replace(SAME_ACCOUNT, fallback_model="other/model:free")
 
     with mock.patch.object(llm, "_post", post):
         with pytest.raises(llm.QuotaExhausted):
@@ -2091,7 +2371,7 @@ def test_both_models_failing_reports_both_headlines_and_neither_body(monkeypatch
     """The worst case for message length in the package: two full failures,
     each with its own 300-character body and its own newlines, interpolated
     inside parentheses — and then `_explain` appends to that."""
-    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-x")
+    both_keys(monkeypatch)
     _responder(503, json.dumps({"error": {"message": "Upstream is on fire. " * 40}}), monkeypatch)
     monkeypatch.setattr(llm.time, "sleep", lambda _s: None)
 

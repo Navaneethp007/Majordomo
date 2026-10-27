@@ -495,6 +495,280 @@ def test_do_refuses_a_file_as_the_project_root(capsys, tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# mj config --pick
+#
+# `--set` works only if you already know an id to type. Nothing listed what was
+# available, what it cost, whether it did tool calling, or when it was due to be
+# withdrawn — while the registry publishes all four.
+#
+# Driven by patching `keys.choose` to return an index rather than by scripting
+# keystrokes, which is the pattern `pick_conversation`'s tests established: the
+# picker's own key handling is tested in test_asr_and_keys.py, and what matters
+# here is what the chosen index *does*.
+# ---------------------------------------------------------------------------
+
+
+CATALOGUE = {
+    "vendor/current:free": {"context": 256_000, "prompt": 0.0, "completion": 0.0,
+                            "tools": True, "text": True},
+    "vendor/roomy:free": {"context": 1_000_000, "prompt": 0.0, "completion": 0.0,
+                          "tools": True, "text": True},
+    "vendor/small:free": {"context": 8_000, "prompt": 0.0, "completion": 0.0,
+                          "tools": True, "text": True},
+    "vendor/no-tools:free": {"context": 512_000, "prompt": 0.0, "completion": 0.0,
+                             "tools": False, "text": True},
+    "vendor/paid": {"context": 512_000, "prompt": 2e-6, "completion": 1e-5,
+                    "tools": True, "text": True},
+    "vendor/sings": {"context": 512_000, "prompt": 0.0, "completion": 0.0,
+                     "tools": True, "text": False},
+    "vendor/expiring:free": {"context": 262_000, "prompt": 0.0, "completion": 0.0,
+                             "tools": True, "text": True,
+                             "expires": "2099-01-01"},
+}
+
+
+def _picking(monkeypatch, tmp_path, index, role="agent", extra=(), catalogue=None):
+    """Run `mj config --pick ROLE` with the registry stubbed and a chosen index."""
+    import yaml
+    from majordomo import keys, limits as limits_mod
+
+    target = tmp_path / "config.yml"
+    target.write_text(
+        yaml.safe_dump({"brain": {"agent_model": "vendor/current:free"}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        limits_mod, "catalogue", lambda *_a, **_k: dict(catalogue or CATALOGUE)
+    )
+    # Health is a separate request for the one chosen model; green unless a
+    # test says otherwise.
+    monkeypatch.setattr(limits_mod, "endpoint_health", lambda *_a, **_k: True)
+    offered = {}
+
+    def choose(prompt, options, stream=None):
+        offered["prompt"] = prompt
+        offered["options"] = options
+        return index
+
+    monkeypatch.setattr(keys, "choose", choose)
+    # The guard that makes `--pick` safe for scripts is the guard that keeps a
+    # test harness out — the `--resume` picker shipped broken for exactly this
+    # reason, so these tests patch it the way that test does.
+    monkeypatch.setattr(cli, "stdin_is_interactive", lambda: True)
+    run("--config", str(target), "config", "--pick", role, *extra)
+    offered["after"] = yaml.safe_load(target.read_text(encoding="utf-8"))["brain"]
+    return offered
+
+
+def test_the_current_model_is_offered_first_so_enter_changes_nothing(
+    monkeypatch, tmp_path, capsys
+):
+    """`keys.choose` starts on index 0 and Enter is the easiest key there is, so
+    whatever leads is what a mis-keystroke picks. Sorting by context would put
+    `thinkingmachines/inkling:free` there — which answers 403, and which this
+    project has already been caught by."""
+    offered = _picking(monkeypatch, tmp_path, 0)
+
+    assert offered["options"][0].startswith("vendor/current:free")
+    assert "(current)" in offered["options"][0]
+    assert offered["after"]["agent_model"] == "vendor/current:free"
+    assert "already" in capsys.readouterr().out
+
+
+def test_choosing_another_model_writes_it(monkeypatch, tmp_path, capsys):
+    offered = _picking(monkeypatch, tmp_path, 1)
+
+    assert offered["after"]["agent_model"] == "vendor/roomy:free"
+    assert "vendor/roomy:free" in capsys.readouterr().out
+
+
+def test_cancelling_writes_nothing(monkeypatch, tmp_path, capsys):
+    offered = _picking(monkeypatch, tmp_path, None)
+
+    assert offered["after"]["agent_model"] == "vendor/current:free"
+    assert "nothing changed" in capsys.readouterr().out
+
+
+def test_the_agent_role_is_offered_only_tool_calling_models(monkeypatch, tmp_path):
+    """A model without tool calling cannot do anything at all as the agent,
+    which is worth preventing at the point of choosing rather than discovering
+    mid-task."""
+    offered = _picking(monkeypatch, tmp_path, 0)
+
+    assert not any("no-tools" in label for label in offered["options"])
+
+
+def test_the_reducer_is_offered_only_long_context_models(monkeypatch, tmp_path):
+    """It exists *because* a payload was too big, so a small window is the one
+    disqualifying property."""
+    offered = _picking(monkeypatch, tmp_path, 0, role="reducer")
+
+    assert not any("vendor/small" in label for label in offered["options"])
+    # And it does not demand tool calling, which the reducer never uses.
+    assert any("no-tools" in label for label in offered["options"])
+
+
+def test_a_model_that_answers_in_audio_is_not_a_candidate(monkeypatch, tmp_path):
+    """`mj config --pick chat` offered `google/lyria-3-clip-preview` — a music
+    generator — because it publishes no price and so looked free."""
+    offered = _picking(monkeypatch, tmp_path, 0)
+
+    assert not any("sings" in label for label in offered["options"])
+
+
+def test_paid_models_are_withheld_until_asked_for(monkeypatch, tmp_path):
+    """Every shipped default is a `:free` id, and 399 entries in a window with
+    no search is not a real interface."""
+    free_only = _picking(monkeypatch, tmp_path, 0)
+    assert not any("vendor/paid" in label for label in free_only["options"])
+
+    with_paid = _picking(monkeypatch, tmp_path, 0, extra=("--all",))
+    assert any("vendor/paid" in label for label in with_paid["options"])
+
+
+def test_a_price_is_shown_per_million_tokens(monkeypatch, tmp_path):
+    """Per-token decimal strings are six leading zeros of nothing anyone can
+    read."""
+    offered = _picking(monkeypatch, tmp_path, 0, extra=("--all",))
+    paid = next(l for l in offered["options"] if "vendor/paid" in l)
+
+    assert "$2.00/$10.00 per M" in paid
+    assert any("free" in label for label in offered["options"])
+
+
+def test_every_label_fits_a_narrow_terminal_and_encodes_as_cp1252(
+    monkeypatch, tmp_path
+):
+    """`choose` truncates at the terminal width and writes straight to the
+    stream, so there is nothing to catch a UnicodeEncodeError — and a default
+    Windows console is cp1252."""
+    offered = _picking(monkeypatch, tmp_path, 0, extra=("--all",))
+
+    for label in offered["options"]:
+        assert len(label) <= 74, label
+        label.encode("cp1252")
+    offered["prompt"].encode("cp1252")
+
+
+def test_an_expiring_model_says_so_briefly(monkeypatch, tmp_path):
+    offered = _picking(monkeypatch, tmp_path, 0, extra=("--all",))
+    expiring = next(l for l in offered["options"] if "expiring" in l)
+
+    assert "expires" in expiring
+    # Not `_expiry_note`'s 48-character form, which would eat the row.
+    assert "may stop answering" not in expiring
+
+
+def test_a_dead_endpoint_is_refused_before_it_is_written(monkeypatch, tmp_path, capsys):
+    """The `nemotron-3-super-120b-a12b` case: free, no expiry, 262,144 context,
+    and `404 Not found for account` because every endpoint reports status -5. It
+    sat in the shipped defaults for weeks."""
+    from majordomo import limits as limits_mod
+
+    import yaml
+    target = tmp_path / "config.yml"
+    target.write_text(
+        yaml.safe_dump({"brain": {"agent_model": "vendor/current:free"}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(limits_mod, "catalogue", lambda *_a, **_k: dict(CATALOGUE))
+    monkeypatch.setattr(limits_mod, "endpoint_health", lambda *_a, **_k: False)
+    from majordomo import keys
+    monkeypatch.setattr(keys, "choose", lambda *_a, **_k: 1)
+    monkeypatch.setattr(cli, "stdin_is_interactive", lambda: True)
+
+    run("--config", str(target), "config", "--pick", "agent")
+
+    after = yaml.safe_load(target.read_text(encoding="utf-8"))["brain"]
+    assert after["agent_model"] == "vendor/current:free"
+    assert "nothing is serving it" in capsys.readouterr().out
+
+
+def test_an_unknown_endpoint_health_does_not_block_a_choice(monkeypatch, tmp_path):
+    """None means "cannot ask", and an unanswerable question must not stop
+    someone choosing."""
+    from majordomo import limits as limits_mod
+
+    monkeypatch.setattr(limits_mod, "endpoint_health", lambda *_a, **_k: None)
+    offered = _picking(monkeypatch, tmp_path, 1)
+
+    assert offered["after"]["agent_model"] == "vendor/roomy:free"
+
+
+def test_a_provider_with_no_registry_says_so_and_points_at_set(
+    monkeypatch, tmp_path, capsys
+):
+    from majordomo import limits as limits_mod
+
+    monkeypatch.setattr(limits_mod, "catalogue", lambda *_a, **_k: {})
+    import yaml
+    target = tmp_path / "config.yml"
+    target.write_text(yaml.safe_dump({"brain": {}}), encoding="utf-8")
+
+    run("--config", str(target), "config", "--pick", "agent")
+
+    out = capsys.readouterr().out
+    assert "No model registry" in out
+    assert "--set brain.agent_model" in out
+
+
+def test_pick_refuses_rather_than_dumping_the_list_to_a_pipe(
+    monkeypatch, tmp_path, capsys
+):
+    """`keys.choose`'s no-raw-reads fallback prints the list *unwindowed* — fine
+    for 17 free models, 399 lines with `--all`. And this guard is the one that
+    kept the `--resume` picker's crash invisible for a release, so it gets a
+    test of its own rather than only being patched around."""
+    import yaml
+    from majordomo import keys, limits as limits_mod
+
+    target = tmp_path / "config.yml"
+    target.write_text(yaml.safe_dump({"brain": {}}), encoding="utf-8")
+    monkeypatch.setattr(limits_mod, "catalogue", lambda *_a, **_k: dict(CATALOGUE))
+    monkeypatch.setattr(cli, "stdin_is_interactive", lambda: False)
+    monkeypatch.setattr(
+        keys, "choose", lambda *_a, **_k: pytest.fail("should not open a picker")
+    )
+
+    run("--config", str(target), "config", "--pick", "agent")
+
+    out = capsys.readouterr().out
+    assert "needs a terminal" in out
+    assert "--set brain.agent_model" in out
+
+
+def test_an_unknown_role_is_rejected_with_the_real_list(capsys):
+    with pytest.raises(SystemExit):
+        run("config", "--pick", "nonsense")
+
+    assert "agent" in capsys.readouterr().err
+
+
+def test_the_role_needs_cover_every_role():
+    """Two tables over one set of keys — the derived-not-duplicated discipline
+    without widening the tuple, which would break all three unpack sites."""
+    from majordomo import config as config_module
+
+    labels = {label for label, _f, _p in config_module.MODEL_ROLES}
+    assert set(config_module.ROLE_NEEDS) == labels
+
+
+def test_do_says_so_when_the_root_is_your_home_directory(capsys, tmp_path, monkeypatch):
+    """`mj do -C ~` used to warn about nothing, while the REPL's directory
+    question is the same decision. One predicate, both entry points — the
+    asymmetry `chat.is_home` exists to close.
+    """
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    with mock.patch("majordomo.agent.run", side_effect=SystemExit(0)):
+        with pytest.raises(SystemExit):
+            run("do", "say hello", "-C", str(tmp_path))
+
+    assert "home directory" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
 # mj mic
 # ---------------------------------------------------------------------------
 
@@ -920,7 +1194,11 @@ def test_both_sections_report_a_key_the_same_way(capsys, monkeypatch):
     run("config")
     out = capsys.readouterr().out
 
-    assert out.count("key from   ") == 3        # brain, speaking, listening
+    # brain, the fallback's own provider, speaking, listening. The number is
+    # incidental; what it checks is that every section goes through `_key_state`
+    # rather than growing its own wording — so a new section raises this count
+    # and must not introduce a fourth vocabulary.
+    assert out.count("key from   ") == 4
 
 
 # ---------------------------------------------------------------------------
@@ -1044,3 +1322,52 @@ def test_the_provider_names_come_from_the_adapter_tables(capsys, monkeypatch):
     assert len(riva_aliases) >= 2                      # nvidia and riva, today
     assert all(asr_mod.needs_function_id(name) for name in riva_aliases)
     assert not asr_mod.needs_function_id("openai")
+
+
+# ---------------------------------------------------------------------------
+# `mj do` says what a stopped run spent
+#
+# The exit status is 0 either way, so stderr is how a script notices — the rule
+# the declined-action count beside it already follows. Nothing reported the step
+# count on any path, so a run that spent five steps and one that spent
+# twenty-three were indistinguishable from outside.
+# ---------------------------------------------------------------------------
+
+
+def test_mj_do_reports_the_steps_a_stopped_run_spent(tmp_path, capsys):
+    from unittest import mock
+
+    from majordomo import agent as agent_mod, cli
+
+    stopped = agent_mod.Outcome(
+        steps=[agent_mod.Step("read_file", {"path": "a.ts"}, "BODY")],
+        stopped_because="reached the 24-step limit without finishing",
+        turns_used=24,
+        steps_allowed=24,
+    )
+
+    with mock.patch("majordomo.agent.run", return_value=stopped):
+        cli.main(["do", "rewrite it", "-C", str(tmp_path)])
+
+    captured = capsys.readouterr()
+    assert "24 of 24 steps used" in captured.err
+    # The stop line keeps working: the trail is chat-only, so nothing has put
+    # the reason into the report text on this path and the guard still fires.
+    assert "reached the 24-step limit" in captured.err
+
+
+def test_mj_do_stays_quiet_about_steps_when_the_run_finished(tmp_path, capsys):
+    """A run that finished has answered the question this line exists for, and
+    stdout is a contract: a script piping it wants the tool output."""
+    from unittest import mock
+
+    from majordomo import agent as agent_mod, cli
+
+    finished = agent_mod.Outcome(answer="Done.", turns_used=3, steps_allowed=24)
+
+    with mock.patch("majordomo.agent.run", return_value=finished):
+        cli.main(["do", "rewrite it", "-C", str(tmp_path)])
+
+    captured = capsys.readouterr()
+    assert "steps used" not in captured.err
+    assert "Done." in captured.out

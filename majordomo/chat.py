@@ -492,6 +492,60 @@ def agent_report(outcome) -> AgentReport:
     return AgentReport("(the agent finished without saying anything)")
 
 
+def agent_trail(outcome, report: AgentReport) -> str:
+    """The stop reason and the step trail, for the end of a stored report.
+
+    Composed here rather than inside ``agent_report`` for two reasons, and the
+    second is the load-bearing one.
+
+    First, ``cmd_do`` shares ``agent_report`` and its stdout is a contract:
+    "there is no transcript here, so stdout is the only copy — and a script
+    piping it wants the tool output, not a summary of it." A trail on that path
+    would also silence its stderr stop line, which is gated on the reason not
+    already being in the report text and is, by its own comment, "how a script
+    notices" because the exit status is 0 either way.
+
+    Second, ``agent_report``'s invariant is that the report is computed once so
+    shown and stored are the same string. That survives: the trail is appended
+    once, here, and both the stored turn and the screen are built from the
+    result. Store-full and show-less is already blessed for a salvaged body;
+    store-more and show-less would not be, so the screen gets the trail too.
+
+    Only for a run that did not finish cleanly. A run with its own ``answer``
+    and no stop reason has already said what it did, in better words than a
+    projection can, and appending a trail to every successful agent turn would
+    be noise on the common path.
+
+    The stop reason is included only when the report has not already carried it
+    — with nothing to salvage the report *is* the stop message. That
+    asymmetry is the whole defect: a stopped run with something salvageable
+    stored the salvage and printed the reason to the screen, so the user was
+    told the step cap was hit and the model never was. It then reported that the
+    agent "hasn't reported back yet" and re-issued the task from scratch.
+
+    ``compaction_failed`` and ``stopped_detail`` stay out, and the distinction
+    is not convenience. ``stopped_because`` is one line of majordomo's own prose
+    by construction — ``agent.Outcome`` says so, and the field exists
+    because an unbounded provider body used to share it. The two excluded facts
+    are a provider's words and a fact about this process; neither is bounded and
+    neither is about the task.
+    """
+    from majordomo import agent
+
+    if outcome.answer and not outcome.stopped_because:
+        return ""
+
+    parts = []
+    if outcome.stopped_because and outcome.stopped_because not in report.text:
+        # The same wording `agent_report`'s own last branch uses, so one run
+        # does not get two phrasings for one fact.
+        parts.append(f"(the agent stopped: {outcome.stopped_because})")
+    trail = agent.digest(outcome)
+    if trail:
+        parts.append(trail)
+    return "\n\n" + "\n\n".join(parts) if parts else ""
+
+
 #: Marks a turn whose content the user pasted. See ``session.Turn.kind``.
 PASTE = "paste"
 
@@ -715,6 +769,24 @@ def agent_briefing(session: Session, budget: int = AGENT_BRIEFING_CHARS, skip: s
 MAX_DIRECTORY_ATTEMPTS = 3
 
 
+def is_home(directory: str | Path) -> bool:
+    """Is this the user's home directory itself, rather than a project in it?
+
+    Here rather than in ``cli`` because both entry points ask it — the REPL's
+    directory question and ``mj do -C`` — and the asymmetry between those two is
+    something this module already apologises for twice. One answer, asked in
+    both places.
+
+    Compared resolved, because on Windows a lowercase drive letter makes
+    ``c:\\users\\x`` and ``C:\\Users\\x`` different strings for one directory —
+    the same trap that made ``project_directory``'s own test flaky.
+    """
+    try:
+        return Path(directory).resolve() == Path.home().resolve()
+    except OSError:
+        return False
+
+
 def project_directory(
     session: Session, terminal: Terminal = HEADLESS
 ) -> str | None:
@@ -756,6 +828,18 @@ def project_directory(
         target = Path(answer).expanduser() if answer else Path(here)
         if target.is_dir():
             session.directory = str(target.resolve())
+            # Said at the moment of choosing, which is the only moment it can
+            # change anything — and once per conversation, because the answer is
+            # saved. A home directory is a legal project root and `resolve`'s
+            # containment check will honour it faithfully, which is the problem:
+            # `~/.ssh` is *inside* it. `is_sensitive` still refuses credential
+            # files by name, but that is a narrower promise than "outside the
+            # project" and the two are easy to confuse.
+            if is_home(session.directory):
+                terminal.write(
+                    "  note: that is your home directory, so the agent may "
+                    "read or change anything in it."
+                )
             # Saved with the conversation, so `--resume` comes back to the same
             # project rather than to wherever `mj` happened to start.
             save(session)
@@ -819,6 +903,13 @@ def run_agent(
     # One string, decided first, then both shown and stored. Anything else
     # reintroduces the gap this exists to close.
     report = agent_report(outcome)
+    # What the run did, and why it ended, appended once. Last, because
+    # `agent_briefing` clips a long turn from the front: "the end of a turn is
+    # the part the next one answers", so the trail survives and the tool body in
+    # front of it is what gets eaten. Trail-first would be the worst ordering
+    # available.
+    trail = agent_trail(outcome, report)
+    stored = report.text + trail
 
     # Fold the result back in. Without this the agent's work is invisible to the
     # next turn, and you would have to re-explain what just happened to the
@@ -826,7 +917,7 @@ def run_agent(
     asked = Turn(
         role="user", content=f"[I asked the agent to: {label or task}]", at=_now()
     )
-    answered = Turn(role="assistant", content=report.text, at=_now())
+    answered = Turn(role="assistant", content=stored, at=_now())
     # Both lists: `turns` is the working context, `log` is what gets saved.
     # Appending to `turns` alone silently dropped these from the transcript.
     session.turns.extend((asked, answered))
@@ -855,7 +946,11 @@ def run_agent(
     #   model is given all of it on the next turn and `--resume` restores it.
     #   That last point is why `cmd_do` does *not* do this: it has no
     #   transcript, so a preview there would be the only copy.
-    shown = _preview(report.text) if report.salvaged else report.text
+    # The preview applies to the salvaged *body* only. The trail is appended
+    # after it, because a stop reason buried under eight lines of a cut-off tool
+    # result is the problem this preview exists to solve, not a second instance
+    # of it.
+    shown = _preview(report.text) + trail if report.salvaged else stored
     terminal.write(f"\n{render_mod.render(shown)}\n")
     # Said, not swallowed. A fold that could not happen means every step after
     # it was larger than the last, and the eventual symptom — the provider
@@ -876,8 +971,20 @@ def run_agent(
     # Only when the report has not already carried it — with nothing to
     # salvage the report *is* the stop message, and saying it twice reads
     # as two separate problems.
-    if outcome.stopped_because and outcome.stopped_because not in report.text:
+    # Asked of `stored`, not `report.text`: the trail may have carried the
+    # reason, and the "said once" rule is about what the reader has in front of
+    # them rather than about which string it came from.
+    if outcome.stopped_because and outcome.stopped_because not in stored:
         terminal.write(f"[stopped: {outcome.stopped_because}]")
+    # On screen only, and only for a run that stopped: a run that finished has
+    # answered the question this line exists for. Nothing reported this before,
+    # so a run that spent five steps and one that spent twenty-three looked
+    # identical, and "it stops in between tasks" was the only description of the
+    # symptom available to anyone watching.
+    if outcome.stopped_because and outcome.steps_allowed:
+        terminal.write(
+            f"[used {outcome.turns_used} of {outcome.steps_allowed} steps]"
+        )
     # On screen only, and after the headline rather than instead of it. A
     # provider's raw body is sometimes the only diagnostic there is — a
     # reverse-proxy 429 answers with HTML — so it is worth showing once. What it

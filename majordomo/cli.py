@@ -700,6 +700,18 @@ def cmd_do(args) -> None:
         print(f"error: no directory at {root}", file=sys.stderr)
         sys.exit(1)
 
+    # The same note the REPL's directory question gives, through the same
+    # predicate — `mj do -C ~` used to run with no warning at all, which is the
+    # entry-point asymmetry `chat.is_home`'s docstring is about. Imported here
+    # rather than at the top, as every other use of `chat` in this module is.
+    from majordomo import chat as chat_mod
+
+    if chat_mod.is_home(root):
+        safe_print(
+            "note: that is your home directory, so the agent may read or "
+            "change anything in it."
+        )
+
     confirm = _approve_everything if args.yes else confirm_action
 
     if args.yes:
@@ -757,6 +769,15 @@ def cmd_do(args) -> None:
     if declined:
         print(f"({len(declined)} action(s) declined)", file=sys.stderr)
 
+    # Beside the declined count, on the same stream and for the same reason: the
+    # exit status is 0 either way, so stderr is how a script notices. Only for a
+    # run that stopped, because a run that finished has already said so.
+    if outcome.stopped_because and outcome.steps_allowed:
+        print(
+            f"({outcome.turns_used} of {outcome.steps_allowed} steps used)",
+            file=sys.stderr,
+        )
+
 
 def cmd_config(args) -> None:
     """Show what configuration is in force, or install the annotated example.
@@ -797,6 +818,13 @@ def cmd_config(args) -> None:
         _print_settings()
         return
 
+    # Before `--set`, so the branch that writes a value the user typed stays
+    # last. `--init` is above both because it writes a whole file and does not
+    # need a loaded config at all.
+    if getattr(args, "pick_role", None):
+        _pick_model(target, args.pick_role, _load_config(args), all_models=args.all)
+        return
+
     if getattr(args, "set_value", None):
         _apply_setting(target, args.set_value)
         return
@@ -813,6 +841,28 @@ def cmd_config(args) -> None:
     from majordomo import config as config_mod
 
     safe_print("  " + _key_state(brain.api_key_env, config_mod.resolve_api_key(brain.api_key_env)))
+    # The fallback's leg, when it is a different one. Shown the way the speech
+    # section grew its `asr_*` rows, and for the same reason: a report that
+    # describes one provider while two are configured is a report that lies.
+    #
+    # Resolved through `config.fallback_leg`, not re-derived from the raw fields
+    # here — `_print_voice`'s docstring says why: "re-deriving them here from the
+    # raw fields would let the report disagree with the code".
+    fallback = config_mod.fallback_leg(brain)
+    fallback_is_primary = config_mod.same_account(
+        config_mod.primary_leg(brain), fallback
+    )
+    if not fallback_is_primary:
+        safe_print(f"  fallback   {fallback.provider}  ->  {fallback.base_url}")
+        state = _key_state(
+            fallback.api_key_env, config_mod.resolve_api_key(fallback.api_key_env)
+        )
+        unset = config_mod.resolve_api_key(fallback.api_key_env) is None
+        # Said here rather than left to be inferred from "NOT SET", because the
+        # consequence is specific: the fallback is skipped and you see the
+        # primary's own error, which is not a failure state.
+        note = "  (so the fallback is not tried)" if unset else ""
+        safe_print(f"  {state}{note}")
     safe_print("")
     safe_print("  Models, by role:")
     # From `config.MODEL_ROLES`, which `llm` also reads — given a model a provider
@@ -836,7 +886,13 @@ def cmd_config(args) -> None:
             resolved, model = "", "(none)"
         else:
             resolved = model
-        safe_print(f"    {role:<9} {model}{_expiry_note(expiries, resolved)}")
+        # The expiry dates come from OpenRouter's registry, so they can only
+        # describe models reached through it. A fallback on another provider is
+        # simply absent from that listing, and `_expiry_note` returning "" for an
+        # absent id would read as "no withdrawal date published" — which is a
+        # claim, not a silence. The column is left off that row instead.
+        dated = expiries if field != "fallback_model" or fallback_is_primary else {}
+        safe_print(f"    {role:<9} {model}{_expiry_note(dated, resolved)}")
         safe_print(f"    {'':<9}   {purpose}")
     # Shown because the default is "off" and that is surprising for a reasoning
     # model — someone comparing majordomo's output to the same model in a
@@ -865,6 +921,13 @@ def cmd_config(args) -> None:
             else "reasoning spends the reply budget and is discarded "
             "(brain.agent_reasoning)"
         )
+    )
+    # Beside the other two agent facts, because this is where someone whose
+    # install keeps being killed will look for the number to change.
+    safe_print(f"    {'commands':<9} stopped after {brain.agent_command_timeout}s")
+    safe_print(
+        f"    {'':<9}   "
+        "raise brain.agent_command_timeout if installs need longer"
     )
     _print_folding(config)
     _print_quota(config)
@@ -1026,6 +1089,211 @@ def _print_settings() -> None:
         safe_print(f"  {dotted:<44} {shown}")
 
 
+def _price_label(entry: dict) -> str:
+    """What a model costs, per million tokens, in ASCII.
+
+    OpenRouter publishes per-token decimal strings — ``{"prompt": "0.000002"}``
+    — which is six leading zeros of nothing anyone can read. Per million is the
+    unit the rest of the industry quotes and the one that fits a column.
+    """
+    prompt, completion = entry.get("prompt", 0.0), entry.get("completion", 0.0)
+    if not prompt and not completion:
+        return "free"
+    return f"${prompt * 1e6:.2f}/${completion * 1e6:.2f} per M"
+
+
+def _short_expiry(entry: dict) -> str:
+    """``EXPIRES 12d`` and nothing longer.
+
+    Not `_expiry_note`, whose "EXPIRED … — it may stop answering at any time"
+    branch is 48 characters: `keys.choose` truncates every row at the terminal
+    width and a label that spends its budget on one column loses the others.
+    Same thresholds, shorter words.
+    """
+    from majordomo import limits as limits_mod
+
+    date_text = entry.get("expires")
+    if not date_text:
+        return ""
+    days = limits_mod.days_until(str(date_text))
+    if days is None:
+        return "EXPIRES?"
+    if days < 0:
+        return "EXPIRED"
+    if days <= 30:
+        return f"EXPIRES {days}d"
+    return f"expires {days}d"
+
+
+def _candidates(listing: dict, needs, current: str, all_models: bool) -> list[str]:
+    """Model ids this role can use, best first.
+
+    **The current value leads.** ``keys.choose`` starts with the cursor on index
+    0 and Enter is the easiest key in the world to press, so whatever is first
+    is what a mis-keystroke selects. Sorting by context would put
+    ``thinkingmachines/inkling:free`` there — which answers *403, only available
+    on agentic harnesses*, and which this project has already been caught by. So
+    Enter changes nothing, and `_apply_setting`'s "was already that" path says
+    so.
+
+    Then free before paid, then cheaper before dearer, then longer context, then
+    alphabetical so the order is stable between runs.
+    """
+    usable = []
+    for model, entry in listing.items():
+        if model == current:
+            continue
+        # Every role here reads text and writes text, so a model that answers in
+        # audio or images is not a candidate for any of them.
+        if not entry.get("text", True):
+            continue
+        if needs.tools and not entry.get("tools"):
+            continue
+        if needs.min_context and (entry.get("context") or 0) < needs.min_context:
+            continue
+        paid = bool(entry.get("prompt") or entry.get("completion"))
+        if paid and not all_models:
+            continue
+        usable.append((paid, entry.get("prompt") or 0.0, -(entry.get("context") or 0), model))
+    usable.sort()
+    return ([current] if current else []) + [model for *_rest, model in usable]
+
+
+def _pick_model(target: Path, role: str, config, all_models: bool = False) -> None:
+    """``mj config --pick <role>``: choose a model from what the role can use.
+
+    ``--set`` works only if you already know an id to type. Nothing listed what
+    was available, what it cost, whether it did tool calling, or when it was due
+    to be withdrawn — while the registry publishes all four.
+
+    Deliberately **not** in first run, which states the models rather than asking
+    because *"'Which model should write your spoken briefing?' is unanswerable by
+    someone who installed this a minute ago"*. A picker belongs where somebody
+    has a reason to be choosing.
+    """
+    from majordomo import config as config_mod, keys, limits as limits_mod
+
+    field = dict((label, f) for label, f, _p in config_mod.MODEL_ROLES).get(role, "")
+    purpose = dict((label, p) for label, _f, p in config_mod.MODEL_ROLES).get(role, "")
+    needs = config_mod.ROLE_NEEDS.get(role, config_mod.RoleNeeds())
+    brain = config.brain
+
+    # Which registry to ask: the leg this role's requests actually go to. For
+    # `fallback` on a second provider that is a different catalogue, which is
+    # the whole reason `config.Leg` exists.
+    leg = (
+        config_mod.fallback_leg(brain)
+        if field == "fallback_model"
+        else config_mod.primary_leg(brain)
+    )
+    listing = limits_mod.catalogue(leg.base_url)
+    if not listing:
+        # The sentence `limits.describe` already uses, for the same situation.
+        safe_print(f"No model registry for this provider ({leg.provider}).")
+        safe_print(f"  `mj config --set brain.{field}=<id>` sets it directly.")
+        return
+
+    current = getattr(brain, field, "") or ""
+    options = _candidates(listing, needs, current, all_models)
+    if options and not stdin_is_interactive():
+        # The `--resume` precedent: a picker needs somebody to answer it. Worth
+        # refusing rather than degrading, because `keys.choose`'s no-raw-reads
+        # fallback prints the list *unwindowed* — fine for 17 free models, 399
+        # lines with `--all`. Note this guard is also what hid the `--resume`
+        # picker's crash for a release: the condition that makes it safe is the
+        # condition that keeps a test harness out, which is why the tests below
+        # patch `keys.choose` instead of driving a console.
+        safe_print(f"--pick needs a terminal. {len(options)} models match {role};")
+        safe_print(f"  `mj config --set brain.{field}=<id>` sets one directly.")
+        return
+    if not options:
+        safe_print(f"No models match what {role} needs.")
+        return
+
+    labels = []
+    for model in options:
+        entry = listing.get(model, {})
+        context = entry.get("context") or 0
+        marks = " ".join(
+            part
+            for part in (
+                f"{context // 1000}k" if context else "",
+                _price_label(entry),
+                _short_expiry(entry),
+                "(current)" if model == current else "",
+            )
+            if part
+        )
+        labels.append(f"{model}  {marks}")
+
+    try:
+        index = keys.choose(f"Which model for {role} ({purpose})?", labels)
+    except KeyboardInterrupt:
+        # Re-raised by `choose` on purpose so a caller can tell "I changed my
+        # mind" from "I picked nothing". `cmd_setup` handles it the same way.
+        safe_print("")
+        return
+    if index is None:
+        safe_print("(nothing changed)")
+        return
+
+    chosen = options[index]
+    if not all_models and listing.get(chosen, {}).get("prompt"):
+        safe_print("(that one is not free — pass --all to choose paid models)")
+        return
+    if not _endpoint_serves(chosen, leg):
+        return
+    _apply_setting(target, f"brain.{field}={chosen}")
+
+
+def _endpoint_serves(model: str, leg) -> bool:
+    """Is anything actually serving this model? Said before it is written.
+
+    One request, for the one model that was chosen — endpoint health is only on
+    ``/models/{id}/endpoints``, so a whole list cannot be checked but a single
+    pick can. This is the `nemotron-3-super-120b-a12b` case: free, no expiry
+    date, 262,144 context, and `404 Not found for account` because every
+    endpoint reports `status: -5`. It sat in the defaults for weeks.
+
+    **What this cannot catch, said rather than hoped:** `inkling:free` reports
+    `status: 0` and still answers *403, only available on agentic harnesses* —
+    `status` means the endpoint serves, not that you may use it. Only calling it
+    reveals that, and a list of known-gated ids would be the blocklist-over-
+    verification inversion `set_in_file`'s round-trip already rejects. So the
+    residue stays, and the only honest thing to do about it is name it here.
+    """
+    from majordomo import limits as limits_mod
+
+    health = limits_mod.endpoint_health(model, leg.base_url)
+    if health is False:
+        safe_print(f"{model} is listed but nothing is serving it right now.")
+        safe_print("  (that is what happened to nemotron-3-super-120b — pick another)")
+        return False
+    return True
+
+
+def _discard_unused_backup(backup: Path | None, target: Path) -> None:
+    """Remove a backup that backs up nothing.
+
+    ``--set`` copies the file before writing, which is right, and then
+    ``set_in_file`` may rewrite it byte for byte. Every no-op ``--set`` left a
+    dated ``.bak`` behind, so a config directory accumulated copies that differ
+    from each other in nothing at all — and a real backup became harder to
+    find among them, which is the opposite of what keeping one is for.
+
+    Only ever a file this function's caller created moments earlier, and only
+    when it is identical to what it copied.
+    """
+    if backup is None:
+        return
+    try:
+        if backup.read_text(encoding="utf-8") == target.read_text(encoding="utf-8"):
+            backup.unlink()
+    except OSError:
+        # A backup we could not tidy away is not a reason to fail the command.
+        pass
+
+
 def _apply_setting(target: Path, assignment: str) -> None:
     """``--set KEY=VALUE``: change one line and say what changed.
 
@@ -1039,7 +1307,7 @@ def _apply_setting(target: Path, assignment: str) -> None:
     line edit that matched the wrong line, or no line, would otherwise report
     success for a file that still says what it said.
     """
-    from majordomo.config import NoSuchSetting, set_in_file
+    from majordomo.config import NoSuchSetting, names_setting, set_in_file
 
     key, sep, raw = assignment.partition("=")
     if not sep:
@@ -1064,6 +1332,9 @@ def _apply_setting(target: Path, assignment: str) -> None:
             print(f"error: could not back up {target}: {exc}", file=sys.stderr)
             sys.exit(1)
 
+    # Asked before the write, because the write is what changes the answer.
+    named_before = names_setting(target, key.strip())
+
     try:
         before, after = set_in_file(target, key.strip(), raw)
     except NoSuchSetting as exc:
@@ -1074,10 +1345,22 @@ def _apply_setting(target: Path, assignment: str) -> None:
         print(f"error: could not write {target}: {exc}", file=sys.stderr)
         sys.exit(1)
 
-    if before == after:
+    if before == after and named_before:
         safe_print(f"{key.strip()} was already {after!r} — nothing changed.")
+        _discard_unused_backup(backup, target)
         return
-    safe_print(f"{key.strip()}: {before!r} -> {after!r}")
+    if before == after:
+        # The value matches the default, so nothing is "in force" differently —
+        # but the file now says so itself, and for some keys that *is* the
+        # change. `config.names_setting` has the measured case: writing
+        # `fallback_base_url` at its default value is what opts a config out of
+        # inheriting the primary's endpoint, and this branch used to report it
+        # as a no-op.
+        safe_print(f"{key.strip()}: now set to {after!r} in the file.")
+        safe_print(f"  it was relying on the default, which is the same value —")
+        safe_print("  but a setting the file names is one it keeps.")
+    else:
+        safe_print(f"{key.strip()}: {before!r} -> {after!r}")
     safe_print(f"  written to {target}")
     if backup is not None:
         safe_print(f"  previous version kept as {backup.name}")
@@ -1721,6 +2004,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_review.set_defaults(func=cmd_review)
 
+    # For `--pick`'s choices. Imported here rather than at module scope, as
+    # every other use of `config` in this file is.
+    from majordomo.config import MODEL_ROLES
+
     p_config = sub.add_parser(
         "config", help="show the active configuration, or install the example"
     )
@@ -1741,6 +2028,20 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         dest="list_settings",
         help="every setting that --set accepts, with its default",
+    )
+    p_config.add_argument(
+        "--pick",
+        metavar="ROLE",
+        dest="pick_role",
+        # From MODEL_ROLES, so argparse rejects a typo with the real list and
+        # there is no second copy of the role names to drift.
+        choices=[label for label, _field, _purpose in MODEL_ROLES],
+        help="choose a model for one role, with the arrow keys",
+    )
+    p_config.add_argument(
+        "--all",
+        action="store_true",
+        help="with --pick, include paid models (free only by default)",
     )
     p_config.set_defaults(func=cmd_config)
 

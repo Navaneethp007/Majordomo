@@ -92,6 +92,7 @@ def record_failure(
     *,
     messages: list[dict] | None = None,
     tools: bool = False,
+    base_url: str = "",
     path: Path | None = None,
     now: datetime | None = None,
 ) -> None:
@@ -122,6 +123,11 @@ def record_failure(
         "body": body[:FAILURE_BODY_CHARS],
         # The shape, not the content. Enough to tell "the conversation was too
         # big" from "the conversation was malformed" from "the key is wrong".
+        # Which endpoint answered. A model id alone stopped being enough once
+        # the fallback could live on a second provider: the same id reached two
+        # ways gives two different 404s, and "whose registry said this?" is the
+        # first question anyone opening this file will have.
+        "base_url": base_url,
         "messages": len(messages) if messages is not None else None,
         "chars": sum(len(json.dumps(m, default=str)) for m in messages)
         if messages is not None
@@ -306,6 +312,60 @@ _PER_MINUTE_MARKERS = ("free-models-per-min", _PER_MINUTE_SOURCE, "per-minute")
 #: caps *backoff*, which is a guess about an unknown reset, and this is a wait
 #: for a reset the provider stated.
 MAX_RATE_LIMIT_WAIT = 65.0
+
+
+@dataclass
+class _WaitBudget:
+    """One per-minute wait per *call*, shared by both legs.
+
+    It used to be a local inside ``_request_one``, which was free while a cap
+    was raised straight past the fallback: only one leg could ever reach the
+    sleep. Now that a cross-account fallback *is* tried, a per-leg flag would
+    give the second leg its own fresh allowance and let one call sleep twice
+    ``MAX_RATE_LIMIT_WAIT`` — re-creating the measured failure that put this
+    rule here in the first place, where "one wait per attempt came to 52
+    seconds inside one agent step".
+
+    Mutable and passed by reference on purpose: the alternative is returning it
+    alongside the choice, and ``_request_one`` already returns the provider's
+    payload.
+    """
+
+    spent: bool = False
+
+
+def _as_primary(primary: LLMError, message: str, headline: str = "") -> LLMError:
+    """``primary`` re-stated with a fuller message, keeping its *class*.
+
+    ``type(primary)`` rather than ``LLMError``, because the class is load-bearing
+    for exactly the two failures where it matters most. A ``QuotaExhausted``
+    rebuilt as a plain ``LLMError`` loses the one sentence in this package that
+    says when the allowance comes back, and a ``RateLimited`` loses "wait a few
+    seconds" in favour of nothing — and callers branch on both.
+
+    This did not arise while a cap was raised straight past the fallback: the
+    only paths that re-stated an error were ordinary ones. It arises now that a
+    capped primary can continue to a second account and come back here.
+    """
+    return type(primary)(message, primary.status, headline=headline or primary.headline)
+
+
+def _not_tried(model: str, leg: config_mod.Leg) -> str:
+    """Why there was a fallback configured and no fallback attempted.
+
+    In the message rather than the headline, which has to stay one short line
+    for the transcript and the fixed-width surfaces. It says the fallback was
+    not tried, why, which variable to set, and names the provider so the reader
+    knows where a key would come from — and deliberately does not imply the
+    primary's failure had anything to do with the key.
+    """
+    return (
+        f"  The fallback {model} was not tried: it is on a different account "
+        f"({leg.provider})\n"
+        f"  and {leg.api_key_env} is not set.\n"
+        f"  (`mj config` shows the fallback's endpoint and whether its key is "
+        f"set.)"
+    )
 
 #: The reset stamp, wherever it is written. OpenRouter sends no ``X-RateLimit-*``
 #: as real HTTP headers — confirmed against a live response — so the only copy
@@ -1111,7 +1171,13 @@ def _stated_message(response: httpx.Response) -> str:
     return ""
 
 
-def _explain(message: str, brain: BrainConfig, model: str, status: int | None) -> str:
+def _explain(
+    message: str,
+    brain: BrainConfig,
+    leg: config_mod.Leg,
+    model: str,
+    status: int | None,
+) -> str:
     """Append what to do about it, when there is something to do.
 
     The failure this project is most likely to hand someone is a default going
@@ -1131,23 +1197,33 @@ def _explain(message: str, brain: BrainConfig, model: str, status: int | None) -
         return message
 
     if status == 401:
-        if not brain.api_key_env:
+        # The *failing leg's* variable, not `brain`'s. A fallback 401 used to be
+        # explained as "Check OPENROUTER_API_KEY" however the fallback had been
+        # configured — naming the wrong setting with total confidence, which is
+        # the failure the 400 branch below was written about.
+        settings = (
+            "brain.api_key_env",
+            "brain.base_url",
+        )
+        if leg != config_mod.primary_leg(brain):
+            settings = ("brain.fallback_api_key_env", "brain.fallback_base_url")
+        if not leg.api_key_env:
             # A keyless config meeting a 401 is not a missing key — it is a
             # disagreement. The config says this endpoint wants no auth and the
             # server says otherwise, so "check your key variable" would name a
             # variable that deliberately does not exist.
             return (
                 f"{message}\n"
-                f"  This endpoint wants credentials, but `brain.api_key_env` is "
+                f"  This endpoint wants credentials, but `{settings[0]}` is "
                 f"empty, which means\n"
                 f"  \"no key needed\" — so none was sent. Either point it at a "
                 f"variable holding a\n"
-                f"  key, or check that `brain.base_url` is the local server you "
+                f"  key, or check that `{settings[1]}` is the local server you "
                 f"meant."
             )
         return (
             f"{message}\n"
-            f"  The provider rejected the credentials. Check {brain.api_key_env} in "
+            f"  The provider rejected the credentials. Check {leg.api_key_env} in "
             f"~/.majordomo/.env.\n"
             f"  (`mj config` shows which variable is in use, and whether it is set.)"
         )
@@ -1205,21 +1281,22 @@ def _request(
     them and one that only wants prose can ignore them. Both go through the same
     retry and fallback path, because a busy pool is a busy pool either way.
     """
-    try:
-        return _request_one(messages, brain, model, extra)
-    except (QuotaExhausted, RateLimited):
-        # The cap is on the account, so the fallback is exactly as exhausted as
-        # the primary. Trying it spends nothing but time and turns one clear
-        # sentence into two copies of it.
-        #
-        # `RateLimited` joins it for the same reason and not the same remedy:
-        # the per-minute pool is shared by every free model, so a fallback is
-        # already limited too — but the wait is seconds, so the sentence says
-        # when rather than saying stop.
-        raise
-    except LLMError as primary:
-        fallback = (brain.fallback_model or "").strip()
-        if not fallback or fallback == model:
+    primary_leg = config_mod.primary_leg(brain)
+    fallback_leg = config_mod.fallback_leg(brain)
+    fallback = (brain.fallback_model or "").strip()
+    # Same endpoint *and* same credential means one pool, which is the premise
+    # every decision below turns on. Asked once, here, so the cap rule and the
+    # same-model rule cannot disagree about it.
+    shared_pool = config_mod.same_account(primary_leg, fallback_leg)
+    # One per-minute wait per *call*, not per leg. Trying the fallback used to be
+    # impossible, so each leg having its own budget was free; now it would mean
+    # one call could sleep twice `MAX_RATE_LIMIT_WAIT`, which is the measured
+    # failure `test_it_waits_at_most_once_per_call` exists to prevent.
+    budget = _WaitBudget()
+
+    def with_fallback(primary: LLMError) -> dict:
+        """Try the other leg, or explain why there was not one to try."""
+        if not fallback or (fallback == model and shared_pool):
             # Enriched here rather than where it was raised, so the advice is
             # composed exactly once however the request gave up.
             #
@@ -1227,13 +1304,37 @@ def _request(
             # headline has to be carried across rather than recomputed from the
             # result — this is precisely the site where the message stops being
             # one line.
-            raise LLMError(
-                _explain(str(primary), brain, model, primary.status),
-                primary.status,
-                headline=primary.headline,
+            raise _as_primary(
+                primary,
+                _explain(str(primary), brain, primary_leg, model, primary.status),
             ) from primary
         try:
-            return _request_one(messages, brain, fallback, extra)
+            return _request_one(
+                messages, brain, fallback_leg, fallback, extra, budget
+            )
+        except MissingApiKey:
+            # An unkeyed fallback leg is **not configured**, not a failure.
+            #
+            # The key is resolved before any request, so nothing was spent — and
+            # `MissingApiKey` is not an `LLMError`, so without this it would
+            # escape `_request` entirely and *replace* the primary's real error.
+            # With the shipped defaults that is the common case on day one:
+            # OpenRouter keyed, NVIDIA not, and a transient 503 would come back
+            # as "Set the NVIDIA_API_KEY environment variable" — which
+            # `cli.cmd_brief` exits 1 on. A working command becoming a hard
+            # failure over a default the user never chose.
+            #
+            # Note this branch is unreachable for an *inheriting* fallback: it
+            # shares the primary's variable, which must already have resolved
+            # for the primary to have sent a request at all. So it only ever
+            # fires for a genuinely cross-account fallback, which is why the
+            # sentence can state that as a fact.
+            raise _as_primary(
+                primary,
+                _explain(str(primary), brain, primary_leg, model, primary.status)
+                + "\n"
+                + _not_tried(fallback, fallback_leg),
+            ) from primary
         except (QuotaExhausted, RateLimited):
             # The fallback hitting an account-wide cap is the same clear sentence
             # the primary's would have been. Wrapping it in "X failed; fallback
@@ -1244,40 +1345,102 @@ def _request(
                 f"{model} failed ({primary}); fallback {fallback} also failed "
                 f"({secondary})"
             )
+            # Explained from whichever leg has something actionable to say. It
+            # used to be the primary's status always, so a primary 503 plus a
+            # fallback 401 produced *no advice at all* — 503 is retryable, and
+            # the retryable branch returns the message untouched.
+            # The leg, the status *and* the model move together. Explaining a
+            # fallback's 404 while naming the primary's id would be the same
+            # class of confidently-wrong advice this is fixing.
+            if primary.status is None or primary.status in RETRYABLE_STATUS:
+                leg, status, blamed = fallback_leg, secondary.status, fallback
+            else:
+                leg, status, blamed = primary_leg, primary.status, model
             # The worst case for message length in the package: two full
             # failures, each with its own 300-character body and its own
             # newlines, interpolated inside parentheses, and then `_explain`
             # appends to that. The headline is the same sentence built from the
             # two headlines, which is how a reader finds out that both models
             # failed without being handed both bodies to do it.
-            raise LLMError(
-                _explain(combined, brain, model, primary.status),
-                primary.status,
+            #
+            # The provider is named only when the legs differ, because under the
+            # shipped defaults the two ids can look alike and an identical-
+            # looking pair reads as a bug in the retry loop.
+            where = "" if shared_pool else f" on {fallback_leg.provider}"
+            raise _as_primary(
+                primary,
+                _explain(combined, brain, leg, blamed, status),
                 headline=(
-                    f"{model} failed ({primary.headline}); fallback {fallback} "
-                    f"also failed ({secondary.headline})"
+                    f"{model} failed ({primary.headline}); fallback {fallback}"
+                    f"{where} also failed ({secondary.headline})"
                 ),
             ) from secondary
 
+    try:
+        return _request_one(messages, brain, primary_leg, model, extra, budget)
+    except (QuotaExhausted, RateLimited) as capped:
+        # The cap is on the *account*. When the fallback shares that account the
+        # fallback is exactly as exhausted as the primary, so trying it spends
+        # nothing but time and turns one clear sentence into two copies of it.
+        #
+        # Both exception types were raised straight past the fallback on that
+        # reasoning, which was sound while `brain` had one endpoint and one key.
+        # With two accounts the premise is simply false, and skipping would
+        # throw away the working half of the arrangement the fallback exists to
+        # provide.
+        if shared_pool:
+            raise
+        # Crossing to another account keeps the *primary's* class and headline:
+        # a `QuotaExhausted` that came back as a plain `LLMError` would lose the
+        # one sentence in the package that says when the allowance returns, and
+        # the symmetric "X failed; fallback also failed" form would bury it —
+        # the regression `test_a_daily_cap_on_the_fallback_keeps_its_own_sentence`
+        # was written for.
+        return with_fallback(capped)
+    except LLMError as primary:
+        return with_fallback(primary)
+
 
 def _request_one(
-    messages: list[dict], brain: BrainConfig, model: str, extra: dict
+    messages: list[dict],
+    brain: BrainConfig,
+    leg: config_mod.Leg,
+    model: str,
+    extra: dict,
+    budget: _WaitBudget | None = None,
 ) -> dict:
-    """One model, with retries. See ``_request`` for the fallback layer."""
+    """One model on one endpoint, with retries. See ``_request`` for the rest.
+
+    ``leg`` is where this goes — resolved once by ``config.primary_leg`` or
+    ``config.fallback_leg`` rather than read off ``brain`` here, because there
+    are now two answers and re-deriving them per use site is how a report starts
+    disagreeing with the code.
+
+    ``brain`` stays for ``temperature`` and ``timeout``, which are deliberately
+    *not* per-leg: those describe our patience and our taste, not the provider.
+
+    ``budget`` is the per-minute wait allowance, shared across both legs of one
+    call. ``None`` means this call owns it, which keeps every direct caller and
+    test working.
+    """
     # The rule lives in `config.resolve_api_key` — empty name means keyless,
     # named-but-unset is an error. It was stated correctly here and nowhere
     # else, so `tts.speak` and `asr.listen` kept raising on a keyless config.
-    api_key = config_mod.resolve_api_key(brain.api_key_env)
+    api_key = config_mod.resolve_api_key(leg.api_key_env)
     if api_key is None:
         raise MissingApiKey(
-            f"Set the {brain.api_key_env} environment variable with your "
-            f"{brain.provider} API key."
+            f"Set the {leg.api_key_env} environment variable with your "
+            f"{leg.provider} API key."
         )
+    if budget is None:
+        budget = _WaitBudget()
 
-    url = f"{brain.base_url}/chat/completions"
+    url = f"{leg.base_url}/chat/completions"
     headers = {
         "Accept": "application/json",
-        # OpenRouter uses these for attribution on free-tier models.
+        # OpenRouter uses these for attribution on free-tier models. Sent to
+        # every leg, including one that is not OpenRouter, where they are
+        # simply ignored headers.
         "HTTP-Referer": "https://github.com/Navaneethp007/majordomo",
         "X-Title": "Majordomo",
     }
@@ -1304,7 +1467,6 @@ def _request_one(
     # a second 26-second pause only makes a failed step slower. Measured
     # against a stub that always refuses: two waits came to 52 seconds inside
     # one agent step.
-    waited_out_rate_limit = False
     last_exc: Exception | None = None
     # The status of the last HTTP response, so the caller can tell a permanent
     # failure from a retried one. None means it never got that far.
@@ -1330,6 +1492,7 @@ def _request_one(
                     response.text,
                     messages=messages,
                     tools=bool(extra.get("tools")),
+                    base_url=leg.base_url,
                 )
 
                 # Permanent failures are not worth a second look. A 403 on
@@ -1357,8 +1520,8 @@ def _request_one(
                 # seconds — against the same allowance it was waiting out.
                 if _per_minute(response):
                     delay = _rate_limit_wait(response)
-                    if not waited_out_rate_limit and attempt < MAX_ATTEMPTS - 1:
-                        waited_out_rate_limit = True
+                    if not budget.spent and attempt < MAX_ATTEMPTS - 1:
+                        budget.spent = True
                         time.sleep(delay)
                         continue
                     # Raised past the fallback for the reason a daily cap is:
@@ -1402,8 +1565,8 @@ def _request_one(
                 # above gives: the cap can arrive wearing either code.
                 if _per_minute(response):
                     delay = _rate_limit_wait(response)
-                    if not waited_out_rate_limit and attempt < MAX_ATTEMPTS - 1:
-                        waited_out_rate_limit = True
+                    if not budget.spent and attempt < MAX_ATTEMPTS - 1:
+                        budget.spent = True
                         time.sleep(delay)
                         continue
                     raise RateLimited(

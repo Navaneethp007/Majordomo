@@ -106,15 +106,27 @@ MAX_REPLY_TOKENS = 8_192
 #:
 #: Measured rather than guessed, and expressed as arithmetic so the reply budget
 #: cannot drift out of them. Chat carries the frozen system prefix (~3,485
-#: tokens) and a reply. The agent carries its system prompt (589), its eight
-#: tool schemas (1,260), a reply, and then tool results — the term that cannot
+#: tokens) and a reply. The agent carries its system prompt (589), its nine
+#: tool schemas (1,552), a reply, and then tool results — the term that cannot
 #: be derived, because ``for call in reply.tool_calls`` is unbounded and each
 #: result can be ``tools.MAX_RESULT_CHARS``. Six of those is ~12,000 tokens.
 #:
 #: What keeps the unbounded term from mattering is that the agent's check runs
 #: before *every* step, so an overshoot is at most one turn's worth.
+#:
+#: The prefix term was 2,000 and became 2,200 when ``delete_file`` was added on
+#: 2026-10-27. Re-measuring found it had already drifted: the schemas were
+#: 1,260 tokens when this was written and 1,447 before the ninth, because
+#: earlier work lengthened ``write_file``'s and ``run_command``'s descriptions
+#: to say things the model had been guessing at. 589 + 1,447 is 2,036, so the
+#: term was overcommitted by 36 tokens before this change and by 141 after it.
+#:
+#: Harmless at these sizes against a 128,000-token threshold, and recorded
+#: anyway, because "measured rather than guessed" is only true while someone
+#: re-measures. A description is the cheapest thing in this package to lengthen
+#: and the figure above is the one thing that notices.
 CHAT_RESERVE = 4_000 + MAX_REPLY_TOKENS
-AGENT_RESERVE = 2_000 + 12_000 + MAX_REPLY_TOKENS
+AGENT_RESERVE = 2_200 + 12_000 + MAX_REPLY_TOKENS
 
 #: How long a cached window is trusted. A context window changes when a model is
 #: replaced, which is a thing that happens on the scale of months.
@@ -309,6 +321,14 @@ def context_window(
 
     Memory, then disk, then the network — and whatever the answer, it is
     remembered for the process so the per-step callers below ask once.
+
+    ``_windows`` is keyed by model id with **no endpoint in the key**, which
+    looks wrong now that `brain` has two legs and is not: the gate below returns
+    ``None`` before the memo is touched for anything that is not OpenRouter, so
+    every entry in it is an answer *from* OpenRouter by construction. Adding a
+    ``base_url`` to the key would be dead complexity guarding a case that cannot
+    arrive. Stated because the next reader will wonder, and because the
+    invariant lives in the gate rather than in the cache.
     """
     if not model or not _asks_openrouter(base_url):
         return None
@@ -401,7 +421,7 @@ def describe(config: Config, role: str) -> tuple[int, str]:
     return resolved, f"derived from a {window:,}-token window"
 
 
-#: Fetched into the same cache file as the windows, under its own key and its
+#: The slim model listing, in the same cache file as the windows under its own
 #: own stamp.
 #:
 #: Separately, because the two come from different endpoints for different
@@ -409,19 +429,28 @@ def describe(config: Config, role: str) -> tuple[int, str]:
 #: from ``/models/{id}/endpoints``, while an expiry date appears **only** in the
 #: 766 KB full listing and is wanted by one human-facing command. Sharing one
 #: stamp would make a `mj config` run look like it had re-verified the windows.
-_EXPIRY_KEY = "expiries"
-_EXPIRY_STAMP = "expiries_fetched"
+_CATALOGUE_KEY = "catalogue"
+_CATALOGUE_STAMP = "catalogue_fetched"
 
 
-def _fetch_expiries(client=None) -> dict[str, str] | None:
-    """Withdrawal dates for every listed model, or ``None``.
+def _fetch_catalogue(client=None) -> dict[str, dict] | None:
+    """Every listed model, slimmed to the fields anything here needs.
 
-    The whole listing, because ``expiration_date`` is not on the per-model
-    route — checked, and it carries only architecture, pricing and endpoints.
+    One fetch, because there is one 766 KB payload and two callers wanted
+    different parts of it. ``_fetch_expiries`` used to pull the whole listing and
+    throw away all but ``id -> expiration_date``; the picker needs pricing,
+    tool-calling support and a context length from the same response. Fetching
+    it twice to read it twice would be the mistake, and keeping two cached copies
+    of one payload would be two encodings of one fact.
+
+    Slimmed rather than stored whole: ~470 models at five fields is tens of KB,
+    the raw payload is three quarters of a megabyte, and `models.json` is
+    documented as safe to delete rather than as an archive.
 
     Same shape as ``_fetch_window``: lazy import, injectable client, and
     ``except Exception`` because ``conftest.no_real_network`` raises
-    ``RuntimeError``.
+    ``RuntimeError`` and an ``httpx.HTTPError`` clause would let that escape
+    into the suite.
     """
     try:
         if client is None:
@@ -432,13 +461,109 @@ def _fetch_expiries(client=None) -> dict[str, str] | None:
         if getattr(response, "status_code", 0) != 200:
             return None
         listed = (response.json() or {}).get("data") or []
-        return {
-            str(m.get("id")): str(m.get("expiration_date"))
-            for m in listed
-            if isinstance(m, dict) and m.get("id") and m.get("expiration_date")
-        }
+        slim: dict[str, dict] = {}
+        for model in listed:
+            if not isinstance(model, dict) or not model.get("id"):
+                continue
+            pricing = model.get("pricing") or {}
+            provider = model.get("top_provider") or {}
+            entry = {
+                # `top_provider.context_length` is the *advertised* figure and is
+                # deliberately not what `_fetch_window` trusts — that takes the
+                # smallest across endpoints, because a request is routed to one
+                # provider and we do not get to choose which. Two different
+                # facts, so they stay two fields with two sources.
+                "context": provider.get("context_length")
+                or model.get("context_length")
+                or 0,
+                "prompt": _as_price(pricing.get("prompt")),
+                "completion": _as_price(pricing.get("completion")),
+                "tools": "tools" in (model.get("supported_parameters") or []),
+                # Does it answer in text at all?
+                #
+                # Found by looking at what the picker offered: `mj config --pick
+                # chat` listed `google/lyria-3-clip-preview`, a *music*
+                # generator, because it publishes no price and so looked free.
+                # Its modality is `text+image->text+audio`, so the discriminator
+                # is a non-text **output** rather than the inputs — a vision
+                # model like `nemotron-3.5-super-vl` takes images and answers in
+                # text, which is a perfectly good agent.
+                #
+                # Conservative in the safe direction: absent metadata counts as
+                # usable, and only a positively-declared audio or image output
+                # disqualifies. Excluding on absence would hide real models over
+                # a field the registry simply did not fill in.
+                "text": _answers_in_text(model.get("architecture") or {}),
+            }
+            if model.get("expiration_date"):
+                # Present only when there is one, so `expiry_dates` can stay a
+                # straight projection and a model with no date is *absent*
+                # rather than carrying a null that reads as a claim.
+                entry["expires"] = str(model["expiration_date"])
+            slim[str(model["id"])] = entry
+        return slim
     except Exception:
         return None
+
+
+def _answers_in_text(architecture: dict) -> bool:
+    """Is every declared output text? See ``_fetch_catalogue`` for why."""
+    outputs = architecture.get("output_modalities") or []
+    return not [kind for kind in outputs if kind != "text"]
+
+
+def _as_price(value) -> float:
+    """A published per-token price as a float. Unparseable means free.
+
+    OpenRouter publishes these as decimal *strings* — ``{"prompt": "0.000002"}``
+    — and a missing or malformed one is treated as 0 rather than as unknown,
+    because the only consumer is a label and "free" beside a paid model would be
+    a visible lie that someone would notice, where a blank would not.
+    """
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def catalogue(
+    base_url: str,
+    client=None,
+    path: Path | None = None,
+    now: datetime | None = None,
+) -> dict[str, dict]:
+    """The slim model listing, cached. Empty when it cannot be found out.
+
+    Its own ``_KEY``/``_STAMP`` pair beside ``windows``, for the reason the
+    comment above them gives: sharing one stamp would make a run that only
+    needed one of them look as though it had re-verified the other.
+    """
+    if not _asks_openrouter(base_url):
+        return {}
+
+    target = Path(path) if path is not None else models_cache_path()
+    document = _read_document(target)
+    stamp = _parse_at(str(document.get(_CATALOGUE_STAMP) or ""))
+    moment = now or datetime.now(timezone.utc)
+    fresh = stamp is not None and (moment - stamp) <= timedelta(
+        hours=CACHE_MAX_AGE_HOURS
+    )
+    cached = document.get(_CATALOGUE_KEY)
+    if fresh and isinstance(cached, dict):
+        return {str(k): dict(v) for k, v in cached.items() if isinstance(v, dict)}
+
+    fetched = _fetch_catalogue(client=client)
+    if fetched is None:
+        # The stale copy beats nothing: a withdrawal date does not move, and a
+        # week-old price is nearer the truth than no price.
+        if isinstance(cached, dict):
+            return {str(k): dict(v) for k, v in cached.items() if isinstance(v, dict)}
+        return {}
+
+    document[_CATALOGUE_KEY] = fetched
+    document[_CATALOGUE_STAMP] = moment.isoformat()
+    _write_document(document, target)
+    return fetched
 
 
 def expiry_dates(
@@ -449,41 +574,65 @@ def expiry_dates(
 ) -> dict[str, str]:
     """When each model is due to be withdrawn, for the models that say.
 
-    Empty when it cannot be found out, which reads the same as "nothing is
-    expiring" — deliberately, because a report that cannot reach the registry
-    should say less rather than guess.
+    A projection over ``catalogue`` rather than its own fetch, since the date
+    only ever came from the same listing. The contract is unchanged, including
+    the one that matters: empty when it cannot be found out, which reads the
+    same as "nothing is expiring" — deliberately, because a report that cannot
+    reach the registry should say less rather than guess.
 
     This exists because the alternative was measured: a model was swapped in
     the defaults three weeks before its withdrawal date, the user's config
     pinned the old one, and nothing anywhere could have told them apart. The
     date was in the registry the whole time.
     """
-    if not _asks_openrouter(base_url):
-        return {}
+    listing = catalogue(base_url, client=client, path=path, now=now)
+    return {
+        model: str(entry["expires"])
+        for model, entry in listing.items()
+        if entry.get("expires")
+    }
 
-    target = Path(path) if path is not None else models_cache_path()
-    document = _read_document(target)
-    stamp = _parse_at(str(document.get(_EXPIRY_STAMP) or ""))
-    moment = now or datetime.now(timezone.utc)
-    fresh = stamp is not None and (moment - stamp) <= timedelta(
-        hours=CACHE_MAX_AGE_HOURS
-    )
-    cached = document.get(_EXPIRY_KEY)
-    if fresh and isinstance(cached, dict):
-        return {str(k): str(v) for k, v in cached.items()}
 
-    fetched = _fetch_expiries(client=client)
-    if fetched is None:
-        # The stale copy beats nothing: a withdrawal date does not move, so a
-        # week-old answer is still the right answer.
-        return {str(k): str(v) for k, v in cached.items()} if isinstance(
-            cached, dict
-        ) else {}
+def endpoint_health(model: str, base_url: str, client=None) -> bool | None:
+    """Is any endpoint serving this model? ``None`` when it cannot be asked.
 
-    document[_EXPIRY_KEY] = fetched
-    document[_EXPIRY_STAMP] = moment.isoformat()
-    _write_document(document, target)
-    return fetched
+    ``None`` rather than ``False`` for "do not know", because the caller's
+    answer differs: an unanswerable question must not block a choice, and a
+    definite "nothing is serving this" should.
+
+    The per-model route, which is the only place per-provider ``status`` lives —
+    so this is affordable for one chosen model and impossible for a whole list.
+
+    ``status: 0`` means serving. The other values are undocumented; OpenRouter's
+    SDKs define the enum (0, -1, -2, -3, -5, -10) and name the constants
+    ``EndpointStatusMinus5`` and so on, which says nothing. ``-5`` was
+    established by asking: of 17 sampled free endpoints 14 were 0 and 3 were -5,
+    and the one that could be tested answered ``404 Function '...': Not found for
+    account``. That was `nemotron-3-super-120b-a12b`, which sat in the shipped
+    defaults for weeks while its listing looked perfect.
+    """
+    if not model or not _asks_openrouter(base_url):
+        return None
+    try:
+        if client is None:
+            import httpx
+
+            client = httpx
+        response = client.get(
+            f"{_REGISTRY_URL}/{model}/endpoints", timeout=REGISTRY_TIMEOUT
+        )
+        if getattr(response, "status_code", 0) != 200:
+            return None
+        endpoints = ((response.json() or {}).get("data") or {}).get("endpoints") or []
+        if not endpoints:
+            return None
+        return any(
+            endpoint.get("status", 0) == 0
+            for endpoint in endpoints
+            if isinstance(endpoint, dict)
+        )
+    except Exception:
+        return None
 
 
 def days_until(date_text: str, today: datetime | None = None) -> int | None:

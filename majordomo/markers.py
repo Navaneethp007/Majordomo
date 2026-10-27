@@ -120,6 +120,19 @@ DECLINED_HANDOFF = "[Not handed to the agent - /agent to run it.]"
 #: shared now is that a stored sentence is what became load-bearing.
 OFFER_SENTENCE = "That needs the agent, which can read and change files here."
 
+#: Heads the trail ``agent.digest`` builds, inside the stored agent report.
+#:
+#: Square brackets for the reason ``HANDED_OFF`` gives: this package's mark for
+#: a fact about the process rather than something said. Lowercase and plain
+#: because it is read by the *next* agent run, which arrives through
+#: ``chat.agent_briefing`` as prose and has no parser to satisfy.
+#:
+#: It exists because a stopped run reached the next one as nothing at all. The
+#: step cap was reported to the user's screen and never stored, so the chat
+#: model saw a bare tool result, concluded the agent "hasn't reported back yet",
+#: and re-issued a 400-word briefing that re-read twelve files.
+DIGEST_MARKER = "[what the run did]"
+
 #: ``Turn.kind`` for the turn ``session.compact`` writes.
 #:
 #: The marker string is for the *model* to read; this is how Python recognises
@@ -268,6 +281,20 @@ MARKERS: tuple[Marker, ...] = (
             "because declining has to leave a real second chance rather than a "
             "dead end, and that sentence is for the reader and the model to "
             "see — not for anything to match on."
+        ),
+    ),
+    Marker(
+        DIGEST_MARKER,
+        WRITE_ONLY,
+        defanged=False,
+        exempt_because=(
+            "Written by agent.digest into the stored report and never matched "
+            "again. The facts it carries are derived from Outcome.steps on "
+            "every call, so a conversation that quotes the heading gets a turn "
+            "that reads oddly and changes no control flow ""— the same "
+            "reason HANDED_OFF is a sentence rather than a token. Nothing "
+            "splits the report back apart on it, which is the mistake "
+            "SUMMARY_KIND exists to record."
         ),
     ),
     Marker(

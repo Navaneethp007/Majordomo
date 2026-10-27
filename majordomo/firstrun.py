@@ -299,6 +299,57 @@ def run(*, write, ask, config, config_path=None, settings_path=None, probe=None)
 
     key_env = config.brain.api_key_env
 
+    def _question_fallback_key() -> None:
+        """A key for the second provider, if the fallback uses one.
+
+        Part of "a model to talk to" rather than a question of its own, which is
+        what the order comment below argues for: the key questions are adjacent
+        *because they are the same act*, and this is the same act again. It also
+        keeps the greeting's derived count honest at four — a fifth top-level
+        question would be a fifth thing to decline before getting started.
+
+        Asked only when there is something to ask: a fallback that is configured,
+        on a different account, whose variable is not already set. And only after
+        the primary key succeeded, because offering someone a *second* provider's
+        key when they have not got a first is nonsense.
+
+        Without this a new install gets a fallback that can never fire — the
+        poolside lag in a new costume, where a default moved and nobody's config
+        ever heard about it.
+        """
+        from majordomo import config as config_mod
+
+        brain = config.brain
+        if not (brain.fallback_model or "").strip():
+            return
+        leg = config_mod.fallback_leg(brain)
+        if config_mod.same_account(config_mod.primary_leg(brain), leg):
+            return
+        if not leg.api_key_env:
+            return
+        if os.environ.get(leg.api_key_env):
+            report.skipped.append(f"fallback key ({leg.api_key_env} already set)")
+            return
+
+        write("")
+        write(f"  One more, optional: a key for {leg.provider}, used only when")
+        write(f"  {brain.provider} is having a bad day. Enter to skip.")
+        typed = ask("  key: ").strip()
+        if not typed:
+            write("  skipped — the fallback stays off until that key is set.")
+            report.skipped.append("fallback key")
+            return
+        try:
+            _write_env(leg.api_key_env, typed)
+        except OSError as exc:
+            write(f"  could not write it: {exc}")
+            report.failed.append("fallback key")
+            return
+        # Disk *and* environment, for the reason the primary key records.
+        os.environ[leg.api_key_env] = typed
+        write(f"  saved. {brain.provider} failing now falls back to {leg.provider}.")
+        report.did.append("fallback key")
+
     def _question_model() -> None:
         """A model to talk to."""
         if not key_env:
@@ -329,11 +380,12 @@ def run(*, write, ask, config, config_path=None, settings_path=None, probe=None)
                     # door removed — needing to know something before you arrive. One
                     # line and a pointer costs nothing and is findable later.
                     write(
-                        f"  Using {config.brain.provider}'s defaults for all six model "
-                        f"roles."
+                        f"  Using {config.brain.provider}'s defaults for the six "
+                        f"model roles."
                     )
                     write("  `mj config` shows them; edit the config file to change any.")
                     report.did.append("key")
+                    _question_fallback_key()
             else:
                 found = probe()
                 if found:

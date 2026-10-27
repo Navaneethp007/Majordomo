@@ -65,7 +65,30 @@ brain:
   reducer_model: nvidia/nemotron-3.5-lightning:free
   chat_model: dots-studio/dots-3-note-preview:free
   agent_model: cohere/north-mini-code:free
-  fallback_model: nvidia/nemotron-3-ultra-550b-a55b:free
+
+  # NVIDIA's own spelling — the OpenRouter id without `:free`, because the three
+  # lines below point the fallback at NVIDIA's endpoint. The suffix is
+  # OpenRouter's listing convention, not part of the model's name.
+  fallback_model: nvidia/nemotron-3-ultra-550b-a55b
+
+  # Where the fallback goes. EMPTY MEANS INHERIT the three primary lines above,
+  # the way voice.asr_* inherits voice's — and, as there, empty means *inherit*
+  # and not *keyless*. Keyless is spelled by blanking `api_key_env` itself.
+  #
+  # A fallback on the same host as the primary is not really a fallback: when
+  # OpenRouter answered `400 Provider returned error`, the "fallback" failed in
+  # the same request to the same host.
+  #
+  # If NVIDIA_API_KEY is unset the fallback counts as NOT CONFIGURED rather than
+  # broken — you get the primary's real error plus one line naming the variable.
+  # So this costs nothing until you add a key, and then you have a second
+  # provider. Get one at build.nvidia.com; it is the same variable voice uses.
+  #
+  # Point them anywhere, or blank all three to put the fallback back on your
+  # primary provider.
+  fallback_provider: nvidia
+  fallback_base_url: https://integrate.api.nvidia.com/v1
+  fallback_api_key_env: NVIDIA_API_KEY
 
   # Fold the oldest turns of a conversation into a summary past this size,
   # keeping recent ones verbatim.
@@ -86,7 +109,7 @@ brain:
   #
   # Derived from the same window, it comes out *lower* than chat's — the
   # opposite of the two constants this replaced. That is the correction, not an
-  # accident: an agent step has to fit a reply, eight tool schemas and however
+  # accident: an agent step has to fit a reply, nine tool schemas and however
   # many tool results the model asked for, where a chat turn fits a reply. More
   # to leave room for means folding sooner.
   agent_compact_threshold_tokens: 0
@@ -125,6 +148,35 @@ brain:
   # shell is worse than leaving this empty.
   agent_shell: ""
 
+  # Seconds `run_command` gives a command before killing it.
+  #
+  # 120 suits what this was written for — a stuck test run — and not an install.
+  # `npm install` on a cold cache routinely passes two minutes, which meant an
+  # agent asked to set up a Node project could not finish one. Worse than the
+  # failure was the shape of it: the only inference available from "exceeded
+  # 120s" is to bound the runtime, so the model tried `timeout 60 npm install`
+  # — and on cmd.exe `timeout` is a *sleep* with different syntax — twice, then
+  # ran out of steps. The message now says whose limit it is.
+  #
+  # Raise it if your ecosystem installs slowly. Do not raise it to run a dev
+  # server: those never exit, so a bigger number only means waiting longer for
+  # the same kill.
+  agent_command_timeout: 120
+
+  # How many model calls one agent task may take before it stops and
+  # reports.
+  #
+  # Not seconds and not tokens — steps. One step is one call to the
+  # model, which may run several tools. The run reports how many it used,
+  # so you can tell a task that was too large from one that went round in
+  # circles.
+  #
+  # 24 is the shipped value. Raise it for a job that genuinely has more
+  # than two dozen steps of work in it; do not raise it hoping to escape a
+  # loop, because a loop at 60 steps costs two and a half times what the
+  # same loop cost at 24.
+  agent_max_steps: 24
+
   timeout: 120.0
   # Low on purpose. Every role here reports facts; none of them is writing
   # prose you want surprised by.
@@ -132,8 +184,16 @@ brain:
 
 # --- OTHER PROVIDERS -------------------------------------------------------
 #
-# Anything speaking the OpenAI /chat/completions shape works. Replace the three
-# lines above with one of these.
+# Anything speaking the OpenAI /chat/completions shape works. Replace the
+# provider/base_url/api_key_env lines above with one of these.
+#
+# You do NOT need to touch the four `fallback_*` lines to do it. Naming any of
+# `provider`, `base_url`, `api_key_env` or `fallback_model` means you have
+# chosen where your requests go, and the fallback then inherits that choice
+# instead of the shipped NVIDIA one — so none of the examples below quietly
+# reaches a cloud provider, and the Ollama one keeps its "nothing leaves the
+# machine" promise. Add a `fallback_base_url` line when you *want* a second
+# provider.
 #
 # An EMPTY api_key_env means "this endpoint needs no key": no Authorization
 # header is sent at all. That is the only correct spelling for a local server.

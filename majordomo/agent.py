@@ -22,7 +22,7 @@ you want. Aborting on a "no" teaches nothing and loses the work so far.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from majordomo import limits, tools
@@ -32,6 +32,7 @@ from majordomo.config import Config
 from majordomo.markers import (  # noqa: F401
     BACKGROUND_CLOSE,
     BACKGROUND_OPEN,
+    DIGEST_MARKER,
     TASK_SUMMARY_MARKER,
 )
 
@@ -241,6 +242,24 @@ class Outcome:
     #: pattern, for the same reason it exists there: the detail is worth having
     #: and the short surface cannot hold it. Printed once; never stored.
     stopped_detail: str = ""
+    #: Model calls this run spent, of the budget it was given.
+    #:
+    #: Not ``len(steps)``, which counts *tool calls*: one reply can carry
+    #: several, so a 24-step run routinely has more than 24 steps in it,
+    #: and reporting that number would read as having overrun the cap.
+    #: Folding deliberately does not consume a turn, so this is the loop
+    #: index rather than a count of anything that happened inside one.
+    turns_used: int = 0
+
+    #: The budget it was given, so a reader can see the fraction.
+    #:
+    #: Recorded rather than looked up again by whoever reports it. The
+    #: number comes from a parameter, a config field or a module constant
+    #: depending on the call, and a reporter re-deriving it would be free to
+    #: disagree with the run it is describing — the defect `cli` already
+    #: names about the config report.
+    steps_allowed: int = 0
+
     #: How many times the history was folded into notes.
     compactions: int = 0
     #: A fold was needed and could not be done.
@@ -293,6 +312,151 @@ def last_result(outcome) -> str:
         if step.approved and step.result and not step.result.startswith("ERROR"):
             return step.result
     return ""
+
+
+#: How much of a run's trail is worth carrying into the next one.
+#:
+#: The digest reaches the next run through the stored report and
+#: ``chat.agent_briefing``, whose entire budget is 6,000 characters. A trail
+#: that filled it would push out the conversation it is meant to accompany, so
+#: this is a share of that budget rather than a guess about readability.
+MAX_DIGEST_CHARS = 1_200
+
+#: Paths listed under one verb before the rest become a count.
+MAX_DIGEST_SUBJECTS = 8
+
+#: Which verb a tool's steps are grouped under.
+#:
+#: The three read tools share one line because "what did it look at" is one
+#: question. The writing tools do not share theirs: replacing a file, editing it
+#: and deleting it are different things for the next run to inherit, and a run
+#: that deleted something should not be able to report that as having edited it.
+_VERBS = {
+    "read_file": "read",
+    "list_files": "read",
+    "grep": "read",
+    "write_file": "wrote",
+    "edit_file": "edited",
+    "delete_file": "deleted",
+    "run_command": "ran",
+    "git": "ran",
+    "github": "ran",
+}
+
+
+def _subject(step: Step) -> str:
+    """The one thing a step was about, for a digest line.
+
+    Reads carry their window and whether the result was cut, because that is
+    the difference between "this file has been seen" and "the first 210 lines
+    of it have". Both facts are *asked* — ``tools.was_truncated`` of the
+    result, ``_window_label`` of the arguments — rather than read back out
+    of the notice that formatted them in, which is how two renderings of one
+    fact come to disagree.
+    """
+    arguments = step.arguments or {}
+    if step.name == "run_command":
+        return tools.as_text(arguments.get("command")).strip() or "(no command)"
+    if step.name in ("git", "github"):
+        program = "git" if step.name == "git" else "gh"
+        args = arguments.get("args")
+        spelled = " ".join(str(a) for a in args) if isinstance(args, list) else ""
+        return f"{program} {spelled}".strip()
+    if step.name == "grep":
+        where = arguments.get("directory") or "."
+        return f"{arguments.get('pattern')!r} in {where}"
+    if step.name == "list_files":
+        return str(arguments.get("directory") or ".")
+    subject = str(arguments.get("path") or "?")
+    if step.name == "read_file":
+        subject += tools._window_label(arguments)
+        if tools.was_truncated(step.result):
+            subject += " (cut short)"
+    return subject
+
+
+def _digest_line(verb: str, subjects: list[str]) -> str:
+    """One ``verb: a, b, c`` line, with a count once the list gets long."""
+    shown = subjects[:MAX_DIGEST_SUBJECTS]
+    rest = len(subjects) - len(shown)
+    joined = ", ".join(shown)
+    if rest:
+        joined += f", and {rest} more"
+    return f"{verb}: {joined}"
+
+
+def digest(outcome) -> str:
+    """What the run did, derived from its steps. ``""`` when it did nothing.
+
+    A stopped run used to reach the next one as nothing at all: ``Outcome`` is a
+    local of ``run``, so the second agent re-read twelve files to re-learn what
+    the first already knew, having been told only that there was no summary. The
+    steps were never the problem — ``compact`` rewrites ``messages`` and
+    leaves ``outcome.steps`` whole, which is the same property ``last_result``
+    relies on. The facts were in memory and nothing carried them.
+
+    Derived, never restated. The alternative — having ``run`` accumulate a
+    description as it goes — is the shape ``cli`` already rejected for the
+    config report: "re-deriving them here from the raw fields would let the
+    report disagree with the code, which is worse than no report." A projection
+    cannot disagree with what it projects over.
+
+    Grouped by verb and deduplicated, so a run that read one file six times says
+    so once. Bounded by ``MAX_DIGEST_CHARS``, because this travels inside a
+    6,000-character briefing.
+
+    A declined step is only ever declined: it appears in that group and no
+    other, so an edit the user refused can never read as an edit that happened.
+    Asked of ``step.approved`` rather than of the tool name, for the reason
+    ``Outcome.changed_anything`` gives about one predicate deciding once.
+    """
+    groups: dict[str, list[str]] = {}
+    failures: list[str] = []
+    declined = 0
+
+    for step in outcome.steps:
+        if step.gated and not step.approved:
+            declined += 1
+            continue
+        if step.result.startswith("ERROR"):
+            # The first line only. The rest can be a provider's whole body, and
+            # `stopped_because` against `stopped_detail` already settled that a
+            # trail carries the headline and not the paragraph.
+            why = step.result.split("\n", 1)[0][len("ERROR: ") :].strip()
+            trail = f" — {why}" if why else ""
+            entry = f"{step.name} {_subject(step)}{trail}"
+            if entry not in failures:
+                failures.append(entry)
+            continue
+        verb = _VERBS.get(step.name)
+        if verb is None:
+            # An unknown tool or a malformed call. It did something, or tried to,
+            # and silently dropping it would make the trail a claim rather than a
+            # record.
+            verb = "tried"
+        subject = _subject(step)
+        seen = groups.setdefault(verb, [])
+        if subject not in seen:
+            seen.append(subject)
+
+    lines = [
+        _digest_line(verb, groups[verb])
+        for verb in ("read", "wrote", "edited", "deleted", "ran", "tried")
+        if groups.get(verb)
+    ]
+    if failures:
+        lines.append(_digest_line("failed", failures))
+    if declined:
+        lines.append(f"declined: {declined} action{'s' if declined > 1 else ''}")
+    if not lines:
+        return ""
+
+    body = "\n".join(lines)
+    if len(body) > MAX_DIGEST_CHARS:
+        # Labelled rather than silent, the rule `_truncate` states: a shortened
+        # string that does not say so reads as the whole of a shorter thing.
+        body = body[:MAX_DIGEST_CHARS].rstrip() + " (trail shortened)"
+    return f"{DIGEST_MARKER}\n{body}"
 
 
 def _render_group(group: list[dict]) -> str:
@@ -464,7 +628,7 @@ def run(
     root: Path | str = ".",
     confirm=always_allow,
     write=print,
-    max_turns: int = MAX_TURNS,
+    max_turns: int | None = None,
     background: str = "",
 ) -> Outcome:
     """Work on ``task`` until the model is done, the cap is hit, or it fails.
@@ -514,6 +678,14 @@ def run(
     # real one is worse than the silence this replaces. The config value
     # overrides it for someone who wants a different one described.
     shell = config.brain.agent_shell or tools.shell_name()
+    # Resolved here, like `shell` above and for the same reason: `tools` knows
+    # nothing about `Config`, so this module reads the value and hands it down.
+    # `command_runner`'s docstring says why it is captured rather than passed as
+    # an argument — an argument would be one the model could set.
+    handlers = {
+        **tools.HANDLERS,
+        "run_command": tools.command_runner(config.brain.agent_command_timeout),
+    }
     seed_head = (
         f"Project directory: {project}\n"
         f"run_command runs: {shell} - use its syntax, and no other shell's\n\n"
@@ -539,7 +711,20 @@ def run(
     #: two — so `TASK_SUMMARY_MARKER` is written in one place and read in none.
     notes = ""
 
-    for turn in range(max_turns):
+    # `None` rather than `MAX_TURNS` as the default, so a caller that passes
+    # nothing gets the configured value and a test that passes a number is
+    # unambiguously overriding config. The old default was also evaluated at
+    # def time, so monkeypatching `MAX_TURNS` never changed it.
+    #
+    # `or MAX_TURNS` because a configured 0 means "nobody answered", not
+    # "stop before starting": a zero-iteration loop would return an empty
+    # Outcome and a message about a 0-step limit.
+    steps_allowed = (
+        max_turns if max_turns is not None else config.brain.agent_max_steps
+    ) or MAX_TURNS
+    outcome.steps_allowed = steps_allowed
+
+    for turn in range(steps_allowed):
         # Before the call, not after: the point is to make *this* request
         # smaller. Measured against size rather than step count, because one
         # `read_file` step is 8,000 characters and ten `git status` steps are a
@@ -583,6 +768,11 @@ def run(
                     f"{seed_head}\n\n{TASK_SUMMARY_MARKER}\n{notes}"
                 )
                 outcome.compactions += 1
+
+        # Counted after the fold and before the call, so the number means
+        # "calls against the budget" on every path out of the loop, including
+        # the ones that return early.
+        outcome.turns_used = turn + 1
 
         try:
             reply = complete_with_tools(messages, config.brain, model, schemas)
@@ -642,7 +832,8 @@ def run(
         messages.append(reply.raw)
 
         for call in reply.tool_calls:
-            step = _run_one(call, project, confirm, write)
+            step = _run_one(call, project, confirm, write, handlers)
+            _note_if_repeated(step, outcome.steps)
             outcome.steps.append(step)
             messages.append(
                 {
@@ -653,14 +844,83 @@ def run(
             )
 
     outcome.stopped_because = (
-        f"reached the {max_turns}-step limit without finishing — the task may "
-        f"be too large, or it may be going in circles"
+        f"reached the {steps_allowed}-step limit without finishing — the "
+        f"task may be too large, or it may be going in circles"
     )
     return outcome
 
 
-def _run_one(call, project: Path, confirm, write) -> Step:
-    """Execute one tool call, gating it if it changes anything."""
+#: Appended when a call returns exactly what the same call returned before.
+#:
+#: ``stopped_because`` has always said a run "may be going in circles" and
+#: nothing checked. Five measured instances by 2026-10-27: ``line_range``
+#: widened thirteen times, ``mkdir``/``ls -la``/``dir`` costing seven
+#: approvals, ``timeout 60 npm install`` twice into the step cap, a 256-line
+#: file read six times, and the same failing ``edit_file`` three times before
+#: the model gave up and wrote zero bytes over the file instead.
+#:
+#: Four of the five were fixed by correcting the message that invited the
+#: retry, which is the right fix and arrives one message at a time. The fifth
+#: is the one worth noting: the read loop was invited by a notice that said
+#: how long a file was and not which part of it had just come back — added
+#: as the fix for the first instance, and carrying the same defect.
+#:
+#: This is the generic half: not advice about what to do, which the tool's own
+#: error is better placed to give, but the one fact the model cannot see from
+#: inside a single result — that it has now had this exact answer twice.
+REPEATED_CALL = (
+    "(this is the second time this exact call has returned this exact "
+    "answer — calling it again will not change it, so do something "
+    "different or say why you cannot)"
+)
+
+
+def _note_if_repeated(step: Step, earlier: list[Step]) -> None:
+    """Say so when a step repeats an earlier step's exact result. Mutates ``step``.
+
+    Byte-identical throughout: same tool, same arguments, same result. That
+    one narrowing is what keeps the two cases this used to exclude by name
+    excluded anyway — a model that retries after reading something new gets
+    a different result, and a different error from the same tool is progress.
+    Neither has to be reasoned about separately.
+
+    Two things widened on 2026-10-27, because both measured loops escaped the
+    narrower form:
+
+    - **Successes count.** The gate was ``result.startswith("ERROR")``. Both
+      runs that hit the cap looped on calls that *worked*: the same file read
+      again and again, every read a success returning the same bytes. A
+      detector built from the three failures that had been measured could not
+      see them, which is the cost of generalising from the instances in hand.
+    - **The whole run, not the previous step.** The window was ``earlier[-1]``.
+      One run made the same failing ``edit_file`` three times with a
+      ``read_file`` between the first and the second; that broke adjacency and
+      silenced this entirely. One intervening call was all it ever took.
+
+    ``outcome.steps`` is complete and ``compact`` never prunes it, so the
+    wider window is a scan of at most ``steps_allowed`` entries and needed no
+    new bookkeeping to become possible.
+
+    An empty result is never a repeat. Two steps that both produced nothing
+    say nothing about each other, and the note would be the only content in
+    either.
+    """
+    if not earlier or not step.result:
+        return
+    this = (step.name, step.arguments, step.result)
+    if any((e.name, e.arguments, e.result) == this for e in earlier):
+        step.result += f"\n{REPEATED_CALL}"
+
+
+def _run_one(call, project: Path, confirm, write, handlers=None) -> Step:
+    """Execute one tool call, gating it if it changes anything.
+
+    ``handlers`` is the per-run map ``run`` builds so ``run_command`` carries the
+    configured timeout. ``None`` means ``tools.HANDLERS``, which keeps every
+    existing caller and test working.
+    """
+    if handlers is None:
+        handlers = tools.HANDLERS
     tool = tools.TOOLS.get(call.name)
     if tool is None:
         # Not fatal: hand it back so the model can pick a real one.
@@ -678,6 +938,12 @@ def _run_one(call, project: Path, confirm, write) -> Step:
             "ERROR: the arguments were not valid JSON. Send them again as a "
             "JSON object.",
         )
+
+    # Before everything that reads the arguments — the gate, the announcement,
+    # the handler and the stored Step — so all four agree on one spelling of a
+    # path. `tools.canonical_paths` says why this is done to the argument rather
+    # than to each of the places that render it.
+    call = replace(call, arguments=tools.canonical_paths(project, call.arguments))
 
     # Before the gate: a call that cannot run must not interrupt anyone to ask
     # about it. A real session showed `git (bad arguments)` / `allow this?` /
@@ -712,7 +978,7 @@ def _run_one(call, project: Path, confirm, write) -> Step:
     # and ran commands in complete silence, the exact inverse of the intent.
     write(f"  · {described}")
 
-    handler = tools.HANDLERS[call.name]
+    handler = handlers[call.name]
     try:
         result = handler(project, **call.arguments)
     except TypeError as exc:

@@ -367,6 +367,8 @@ def test_every_settable_key_can_actually_be_set(tmp_path):
     sample = {
         "brain.agent_model": "a/b",
         "brain.agent_reasoning": "true",
+        "brain.agent_command_timeout": "600",
+        "brain.agent_max_steps": "40",
         "brain.timeout": "45.0",
         "brain.chat_compact_threshold_tokens": "1234",
         "voice.enabled": "false",
@@ -426,3 +428,114 @@ def test_the_file_stays_loadable_after_every_edit(annotated):
         set_in_file(annotated, dotted, raw)
         config = _loaded(annotated)          # raises if the YAML broke
         assert config.brain is not None
+
+
+# ---------------------------------------------------------------------------
+# "nothing changed" on the write that changed everything
+#
+# `_keep_fallback_together` treats the presence of `fallback_base_url` as the
+# opt-in to a second provider, so writing the *default* value is the whole of
+# the change. `--set` compared the built value either side of the write, found
+# the default on both sides, and said "was already 'nvidia' - nothing changed"
+# on the write that moved every role onto another provider. Measured on
+# 2026-10-27 by doing it and then not believing the output.
+# ---------------------------------------------------------------------------
+
+
+def test_names_setting_asks_the_file_not_what_is_in_force(tmp_path):
+    from majordomo.config import names_setting
+
+    target = tmp_path / "config.yml"
+    target.write_text("brain:\n  chat_model: a/b\n", encoding="utf-8")
+
+    assert names_setting(target, "brain.chat_model") is True
+    # In force via DEFAULTS, and the file says nothing about it.
+    assert names_setting(target, "brain.agent_max_steps") is False
+    assert names_setting(tmp_path / "absent.yml", "brain.chat_model") is False
+    # A nested section, and a key whose section is not there at all.
+    assert names_setting(target, "sources.github.enabled") is False
+
+
+def test_naming_a_setting_at_its_default_is_reported_as_a_change(tmp_path, capsys):
+    """The defect. Writing the default is a no-op to `build` and the whole of
+    the change to `_keep_fallback_together`, so "nothing changed" was wrong in
+    the one case where the message mattered most."""
+    from majordomo import cli
+
+    target = tmp_path / "config.yml"
+    target.write_text("brain:\n  chat_model: a/b\n", encoding="utf-8")
+
+    cli._apply_setting(target, "brain.agent_max_steps=24")
+    out = capsys.readouterr().out
+
+    assert "nothing changed" not in out
+    assert "now set to 24 in the file" in out
+    assert "relying on the default" in out
+
+
+def test_setting_a_named_value_it_already_has_still_says_nothing_changed(
+    tmp_path, capsys
+):
+    """The case the old message was written for keeps its wording: the file
+    named it, it said that, and it still says that."""
+    from majordomo import cli
+
+    target = tmp_path / "config.yml"
+    target.write_text("brain:\n  agent_max_steps: 24\n", encoding="utf-8")
+
+    cli._apply_setting(target, "brain.agent_max_steps=24")
+
+    assert "nothing changed" in capsys.readouterr().out
+
+
+def test_a_no_op_set_leaves_no_backup_behind(tmp_path, capsys):
+    """Every no-op `--set` left a dated `.bak` that differed from the original
+    in nothing at all, which makes a real backup harder to find among them."""
+    from majordomo import cli
+
+    target = tmp_path / "config.yml"
+    target.write_text("brain:\n  agent_max_steps: 24\n", encoding="utf-8")
+
+    cli._apply_setting(target, "brain.agent_max_steps=24")
+
+    assert list(tmp_path.glob("*.bak")) == []
+
+
+def test_a_real_change_still_keeps_its_backup(tmp_path, capsys):
+    from majordomo import cli
+
+    target = tmp_path / "config.yml"
+    target.write_text("brain:\n  agent_max_steps: 24\n", encoding="utf-8")
+
+    cli._apply_setting(target, "brain.agent_max_steps=40")
+
+    assert len(list(tmp_path.glob("*.bak"))) == 1
+    assert "24 -> 40" in capsys.readouterr().out
+
+
+def test_opting_into_a_second_provider_is_not_reported_as_a_no_op(tmp_path, capsys):
+    """End to end, on the keys that produced the defect. The file pins the
+    primary and says nothing about the fallback's endpoint, so the fallback
+    inherits it; naming `fallback_base_url` at its default value is what stops
+    that, and the output has to say so."""
+    from majordomo import cli, config as config_module
+
+    target = tmp_path / "config.yml"
+    target.write_text(
+        "brain:\n"
+        "  provider: openrouter\n"
+        "  base_url: https://openrouter.ai/api/v1\n"
+        "  api_key_env: OPENROUTER_API_KEY\n"
+        "  fallback_model: nvidia/nemotron-3-ultra-550b-a55b\n",
+        encoding="utf-8",
+    )
+    inherited = config_module.load(target).brain
+    assert config_module.fallback_leg(inherited).provider == "openrouter"
+
+    default_url = config_module.DEFAULTS["brain"]["fallback_base_url"]
+    cli._apply_setting(target, f"brain.fallback_base_url={default_url}")
+    out = capsys.readouterr().out
+
+    assert "nothing changed" not in out
+    # And the behaviour really did change, which is the point of the message.
+    assert config_module.fallback_leg(config_module.load(target).brain).provider == "nvidia"
