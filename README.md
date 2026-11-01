@@ -368,6 +368,7 @@ Inside the session:
 | `/read PATH` | hand it a document — text, PDF or Word — to talk about |
 | `/remember` | propose what from this conversation is worth keeping |
 | `/agent TASK` | put the agent to work without leaving the conversation — it inherits what you have been discussing |
+| `/directory [PATH]` | where the agent works; with no path it just tells you. The question is asked once per conversation and this is how you change the answer |
 | `/forget` | delete a saved conversation for good (`mj chat --forget ID` from outside) |
 | `/build NAME` | scaffold a repo from this conversation |
 | `/voice` | dictate your next message — **Ctrl+N** does this any time, into the line you are typing |
@@ -464,6 +465,16 @@ ends up confidently describing the wrong project. Build caches are left out of i
 of `list_files` and `grep` as well: measured on one Next.js app, `.next` was 81 of 126
 lines and 69% of everything the agent was shown about the project whose build it had been
 asked to fix.
+
+**A hand-off that could not start says so, rather than claiming it ran.** Accepting an
+offer used to record "[Handed to the agent.]" *before* the run, so a hand-off that could
+not start — a key the provider will not accept — left the conversation asserting a
+hand-off that had not happened, with nothing after it. Measured on a real chat: two of
+them. Any other failure during a hand-off was worse, because nothing caught it: it ended
+the chat. Now the stored turn names what stopped it, nothing is claimed until the run has
+been attempted, and the conversation survives either way. A run that *started* and then
+failed is unchanged — it already reported itself properly, which is why the free-tier
+daily limit was never the problem it looked like.
 
 **A command that only lists is refused, and says what to use instead.** `ls`, `dir` and
 `tree` on their own — `list_files` returns the same thing for free, so the obvious spelling

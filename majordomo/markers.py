@@ -114,6 +114,25 @@ CUT_OFF_NOTICE = (
 HANDED_OFF = "[Handed to the agent.]"
 DECLINED_HANDOFF = "[Not handed to the agent - /agent to run it.]"
 
+#: Accepted, and then nothing ran. The third answer, and it was missing.
+#:
+#: ``HANDED_OFF`` and ``DECLINED_HANDOFF`` covered "it ran" and "you said
+#: no", and a hand-off that *could not start* was stored as the first of
+#: those. The reachable cases are a key the provider will not accept and
+#: anything unexpected escaping the run; an offer with nowhere to work is
+#: answered by ``DECLINED_HANDOFF`` one level up, for the reason
+#: ``chat.run_agent``'s docstring gives — because the restate happened before the run rather than after it.
+#: Measured on a real conversation: two turns reading "[Handed to the
+#: agent.]" with nothing after them, on a run that never began.
+#:
+#: It names ``/agent`` for ``DECLINED_HANDOFF``'s reason, and says nothing
+#: changed because that is the question the next turn would otherwise have
+#: to ask. The reason itself is appended under it by ``chat._did_not_run``,
+#: the way ``agent_trail`` appends — so this stays one greppable constant.
+HANDOFF_FAILED = (
+    "[the hand-off did not run - nothing was changed. /agent to try again.]"
+)
+
 #: The sentence the offer puts on screen. One constant because there were two
 #: copies and they had already drifted: ``chat`` said "files here." and ``cli``
 #: said "files:". Harmless while neither was stored, and the reason this is
@@ -310,6 +329,18 @@ MARKERS: tuple[Marker, ...] = (
             "because declining has to leave a real second chance rather than a "
             "dead end, and that sentence is for the reader and the model to "
             "see — not for anything to match on."
+        ),
+    ),
+    Marker(
+        HANDOFF_FAILED,
+        WRITE_ONLY,
+        defanged=False,
+        exempt_because=(
+            "Same as HANDED_OFF and DECLINED_HANDOFF: written once by "
+            "chat._did_not_run, parsed never. The reason for the failure is "
+            "appended beneath it rather than interpolated into it, so the "
+            "token stays a literal that can be grepped and tested for while "
+            "the varying half stays obviously variable."
         ),
     ),
     Marker(

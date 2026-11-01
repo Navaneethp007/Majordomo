@@ -76,6 +76,7 @@ HELP = """\
   /resume     switch to another saved conversation
   /forget     delete a saved conversation for good
   /read PATH  hand it a file — text, PDF or Word — to talk about
+  /directory [PATH] where the agent works; no PATH just tells you
   /remember [FACT] keep a fact now, or propose some from this conversation
   /build NAME scaffold a repo from this conversation and open Claude Code
   /agent TASK put the agent to work — it asks where, then before each change
@@ -1094,6 +1095,66 @@ def child_named_in(task: str, base: Path | None = None) -> str:
     return max(found, key=len, default="")
 
 
+def settle_directory(
+    session: Session, path: str, terminal: Terminal = HEADLESS
+) -> str | None:
+    """Store ``path`` as the project root if it is one. Returns it, or ``None``.
+
+    Extracted from ``project_directory``'s loop because there are three callers
+    and they had begun to differ: the prompt validated, ``/build`` did not
+    (harmlessly — it had just created the directory), and ``/directory`` would
+    have been a third copy. ``is_home``'s own docstring says this module
+    "already apologises for twice" exactly this asymmetry, which is the argument
+    for one function rather than three agreeing ones.
+
+    ── THE RULES, EACH WITH A REASON ────────────────────────────────────────
+    **Quotes come off first.** A Windows path pasted from Explorer arrives
+    wrapped in them, and ``read_into`` already strips them for the same reason
+    on the same kind of input.
+
+    **``expanduser``, because a prompt is not a shell.** ``~/soundscape`` typed
+    at a REPL is literally a directory called ``~`` unless something expands it;
+    ``cli.cmd_do`` needs no equivalent because a shell expanded its argument
+    before the process started.
+
+    **One ``is_dir``**, which covers "nothing there" and "that is a file" at
+    once, and the project root is the one path never created on your behalf —
+    ``write_file`` makes parent directories, so a typo here would otherwise
+    populate a whole bogus tree instead of failing.
+
+    **``resolve`` before storing**, so the session file holds one spelling. Two
+    spellings of one directory is the drift ``canonical_paths`` exists to stop,
+    and on Windows a lowercase drive letter is a different string for the same
+    place.
+
+    **The home-directory note is said here**, at the moment of choosing, which
+    is the only moment it can change anything. A home directory is a legal
+    project root and ``resolve``'s containment check honours it faithfully,
+    which is the problem: ``~/.ssh`` is *inside* it. ``is_sensitive`` still
+    refuses credential files by name, but that is a narrower promise than
+    "outside the project" and the two are easy to confuse.
+
+    Saving is the caller's business on exactly one path and ours on the rest:
+    see ``save(session)`` below. It is done here because every caller wants it
+    and the one that forgot is how ``--resume`` came back to the wrong project.
+    """
+    target = Path(path.strip().strip('"').strip("'")).expanduser()
+    if not target.is_dir():
+        terminal.write(f"  no directory at {target}")
+        return None
+
+    session.directory = str(target.resolve())
+    if is_home(session.directory):
+        terminal.write(
+            "  note: that is your home directory, so the agent may "
+            "read or change anything in it."
+        )
+    # Saved with the conversation, so `--resume` comes back to the same project
+    # rather than to wherever `mj` happened to start.
+    save(session)
+    return session.directory
+
+
 def project_directory(
     session: Session, terminal: Terminal = HEADLESS, task: str = ""
 ) -> str | None:
@@ -1140,27 +1201,11 @@ def project_directory(
             return None
         # Nothing typed accepts the default, which is also what headless does —
         # so a caller that passes no terminal behaves exactly as it did before
-        # there was a question to answer.
-        target = Path(answer).expanduser() if answer else Path(here)
-        if target.is_dir():
-            session.directory = str(target.resolve())
-            # Said at the moment of choosing, which is the only moment it can
-            # change anything — and once per conversation, because the answer is
-            # saved. A home directory is a legal project root and `resolve`'s
-            # containment check will honour it faithfully, which is the problem:
-            # `~/.ssh` is *inside* it. `is_sensitive` still refuses credential
-            # files by name, but that is a narrower promise than "outside the
-            # project" and the two are easy to confuse.
-            if is_home(session.directory):
-                terminal.write(
-                    "  note: that is your home directory, so the agent may "
-                    "read or change anything in it."
-                )
-            # Saved with the conversation, so `--resume` comes back to the same
-            # project rather than to wherever `mj` happened to start.
-            save(session)
-            return session.directory
-        terminal.write(f"  no directory at {target}")
+        # there was a question to answer. Every rule about *what* is acceptable
+        # lives in `settle_directory`; this loop owns only the asking.
+        settled = settle_directory(session, answer or here, terminal)
+        if settled is not None:
+            return settled
 
     terminal.write("[the agent needs a directory to work in - not run]\n")
     return None
@@ -1172,8 +1217,26 @@ def run_agent(
     task: str,
     terminal: Terminal = HEADLESS,
     label: str = "",
-) -> None:
+) -> str:
     """Put the agent to work and fold what happened back into the conversation.
+
+    Returns ``""`` when the run happened and its result is in the conversation,
+    or a one-line reason when it did not. The caller needs that answer and used
+    to guess it: ``_offer_agent`` restated the reply as "[Handed to the agent.]"
+    *before* calling this, so a run that could not start left the transcript
+    asserting a hand-off that had not occurred. Measured on a real chat: two
+    such turns, with nothing after them.
+
+    **Which of the returns below the offer can actually reach, and which it
+    cannot.** The ``MissingApiKey`` one it can. The missing-directory one it
+    cannot, and the distinction is worth stating rather than discovering: the
+    offer calls ``project_directory`` itself, *before* its own y/N, so that it
+    can print the directory it is about to use — by the time this asks again,
+    the answer is stored and the first line of that function returns it. An
+    offer with nowhere to work therefore never reaches the question, and is
+    recorded as ``DECLINED_HANDOFF`` one level up, which is honest: you were
+    not asked, so nothing was declined on your behalf either. The return stays
+    because ``/agent`` reaches this function with no offer in front of it.
 
     Shared by ``/agent`` and by the hand-off offer, so the two cannot drift. The
     offer exists precisely to *be* the same thing as typing the command, and a
@@ -1199,7 +1262,9 @@ def run_agent(
     # settles the root without looking.
     root = project_directory(session, terminal, task)
     if root is None:
-        return
+        # `project_directory` has already said so on screen, over three
+        # attempts. This is the same fact in the one line the caller stores.
+        return "no directory to work in"
 
     # One run's worth of memory, not one conversation's. `cli.terminal()` builds
     # its gate once per `mj chat` session, so without this a call declined in
@@ -1238,7 +1303,7 @@ def run_agent(
         # taking the REPL and the conversation with it. `cmd_do` guards the
         # identical call; the two paths disagreed.
         terminal.write(f"[{exc}]")
-        return
+        return str(exc)
 
     # One string, decided first, then both shown and stored. Anything else
     # reintroduces the gap this exists to close.
@@ -1334,6 +1399,26 @@ def run_agent(
     if outcome.stopped_detail:
         terminal.write(f"  {outcome.stopped_detail}")
 
+    # The run happened and its result is in the conversation. Every failure
+    # above returns its reason instead; see the docstring.
+    return ""
+
+
+def _did_not_run(reason: str) -> str:
+    """What the stored turn says when the hand-off never started.
+
+    Separate from a run that started and *stopped*, which is
+    ``agent_report``'s job and reads "(the agent stopped: ...)". Nothing ran
+    here, so there is no report, no trail and nothing changed — and saying so
+    is the whole point: this used to store ``markers.HANDED_OFF``, which is the
+    opposite of true and is what the next turn then reasoned from.
+
+    Shaped like ``agent_trail``: a marker line, then the reason under it, so
+    the constant stays greppable and the varying half is clearly the varying
+    half.
+    """
+    return f"{markers.HANDOFF_FAILED}\n\n{reason}"
+
 
 def _resolved(handoff, outcome: str) -> str:
     """What the stored turn says once the offer has been answered.
@@ -1427,6 +1512,16 @@ def _restate_last_answer(
     targets = answer if answer is not None else last_answer(session)
     for record, target in zip((session.turns, session.log), targets):
         if target is None:
+            continue
+        if target.content == content:
+            # Nothing to say that is not already said. Returning early rather
+            # than rewriting identical text is what keeps this idempotent, and
+            # the reason it has to be is `_offer_agent`: its `finally` runs on
+            # the accepted path too, where the text was settled before the run.
+            # `replace` would stamp a fresh `at`, so the hand-off turn ended up
+            # timestamped *after* the report it handed off to — a false line in
+            # a file written to be read later, even though nothing in the
+            # package sorts or compares `at` today.
             continue
         for index in range(len(record) - 1, -1, -1):
             if record[index] is target:
@@ -1547,9 +1642,53 @@ def _offer_agent(session, config, reply, asked_for, terminal: Terminal = HEADLES
         # `_restate_last_answer` already specifies for a target that is gone.
         # It still fires on the decline and directory-abort paths, which is the
         # only reason it exists.
+        # Two restates, and they answer two different questions.
+        #
+        # The first strips the marker *before* the run, because `run_agent`
+        # builds the agent's briefing out of this conversation -- so leaving it
+        # would hand a chat-protocol token to the agent inside the block it is
+        # told is not instructions, with the task restated a second time. That
+        # is a measured leak with its own test, and it is why the restate was
+        # moved ahead of the run in the first place.
+        #
+        # The second says what happened, and is the `finally` below. It has to
+        # come after the run: restating "[Handed to the agent.]" first and never
+        # revisiting it is how two runs that never started were recorded as
+        # hand-offs -- `run_agent` has two paths that store nothing, and any
+        # exception escaping it is a third, since `_offer_agent` is not inside
+        # the REPL's `try/except ChatFailed` (that one wraps `send` only).
+        #
+        # `answer` is re-captured in between because the first restate installs
+        # a new `Turn`: the identity the second one needs is the new object, not
+        # the one that has just been replaced.
         outcome = ""
         _restate_last_answer(session, _resolved(handoff, outcome), answer)
-        run_agent(session, config, task, terminal)
+        answer = last_answer(session)
+        # `run_agent` stores exactly two turns or none, so this one comparison
+        # separates "it never started" from "it ran, stored its report, and
+        # then something in the tail threw". The `except` below is deliberately
+        # broad, and for the second half of that window the sentence it would
+        # otherwise write is false — nine things happen after `save(session)`,
+        # all of them screen work, and a raise in any of them would have left
+        # the transcript holding the report *and*, above it, a turn claiming
+        # nothing was changed. Which is this change's own defect, pointing the
+        # other way, and a worse version of it: "nothing was changed" is a
+        # claim about the user's files that a run which called `edit_file` has
+        # already falsified.
+        stored_before = len(session.log)
+        try:
+            reason = run_agent(session, config, task, terminal)
+        except Exception as exc:
+            # Anything at all. A hand-off must not take the conversation with
+            # it, and whatever went wrong is worth a line in the transcript
+            # rather than a traceback -- it is the only trace there will be.
+            # `headline_of` is the one-line form the stop reasons already use.
+            from majordomo.llm import headline_of
+
+            reason = headline_of(exc)
+            terminal.write(f"\n[{reason}]\n")
+        if reason and len(session.log) == stored_before:
+            outcome = _did_not_run(reason)
         return True
     finally:
         _restate_last_answer(session, _resolved(handoff, outcome), answer)
@@ -1802,6 +1941,31 @@ def _handle_command(line: str, session: Session, config: Config, terminal: Termi
         read_into(session, argument, terminal)
         return False
 
+    if command == "/directory":
+        # The answer to a question the REPL could previously only ask once.
+        # `project_directory` returns a stored directory at its first line, so
+        # before this there was no way to correct a wrong one without starting
+        # a new conversation -- measured on a real chat whose root was the home
+        # directory, where the model noticed ("the agent keeps resolving paths
+        # against the wrong root") and could do nothing about it.
+        #
+        # Deliberately cannot *clear* it. Setting it back to "" would send the
+        # next hand-off to the prompt, which is a second way to express one
+        # thing; `/directory <path>` changes it and nothing unsets it.
+        if not argument:
+            if session.directory:
+                terminal.write(f"[the agent works in {session.directory}]")
+            else:
+                terminal.write(
+                    "[no directory yet - it is asked for at the first hand-off, "
+                    "or set it with /directory <path>]"
+                )
+            return False
+        settled = settle_directory(session, argument, terminal)
+        if settled is not None:
+            terminal.write(f"[the agent now works in {settled}]")
+        return False
+
     if command == "/agent":
         if not argument:
             terminal.write("usage: /agent <what you want done>")
@@ -1828,8 +1992,12 @@ def _handle_command(line: str, session: Session, config: Config, terminal: Termi
         # else in the package knew it either — `scaffold.root` is the *parent*
         # of new projects, and `launch` uses the path as a cwd and forgets it.
         if built is not None:
-            session.directory = str(built)
-            save(session)
+            # Through the shared validator even though this path cannot fail --
+            # the directory was just created. The asymmetry is the thing that
+            # rots: this was the one caller that stored the root without
+            # validating it, and `settle_directory` exists so there is no
+            # second place where the rules are almost the same.
+            settle_directory(session, str(built), terminal)
             terminal.write(f"[the agent will work in {built}]")
         return False
 

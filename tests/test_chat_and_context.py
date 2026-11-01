@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import io
 import re
+import tempfile
 import time
 from datetime import datetime, timezone
 from unittest import mock
@@ -812,6 +813,17 @@ def test_a_missing_key_does_not_kill_the_repl(tmp_path):
     assert ended is False                        # back to the prompt
     assert "OPENROUTER_API_KEY" in written
     assert session.turns[0].content == "earlier"  # conversation intact
+    # And `run_agent` *says* it did not run, rather than returning as though
+    # it had. This test asserted nothing about that, which is the gap that let
+    # a hand-off be stored as "[Handed to the agent.]" on a run that never
+    # began: `/agent` has no restate to get wrong, so the failure was
+    # invisible from here. See `_did_not_run`.
+    with mock.patch(
+        "majordomo.agent.run", side_effect=MissingApiKey("Set OPENROUTER_API_KEY")
+    ):
+        reason = chat.run_agent(session, CFG, "do something", fake_terminal())
+
+    assert "OPENROUTER_API_KEY" in reason
 
 
 def test_agent_turns_reach_the_saved_transcript(tmp_path):
@@ -1784,7 +1796,7 @@ def test_the_marker_produces_an_offer():
 
 
 def test_declining_runs_nothing_and_says_how():
-    with mock.patch("majordomo.chat.run_agent") as ran:
+    with mock.patch("majordomo.chat.run_agent", return_value="") as ran:
         took_over, said, _ = offer("NEEDS_AGENT: delete everything", answer="n")
 
     ran.assert_not_called()
@@ -1794,7 +1806,7 @@ def test_declining_runs_nothing_and_says_how():
 
 def test_accepting_runs_exactly_what_agent_would():
     """The offer exists to *be* the command, so it must not be a second path."""
-    with mock.patch("majordomo.chat.run_agent") as ran:
+    with mock.patch("majordomo.chat.run_agent", return_value="") as ran:
         offer("NEEDS_AGENT: add a docstring to render.py", answer="y")
 
     assert ran.call_args[0][2] == "add a docstring to render.py"
@@ -1811,7 +1823,7 @@ def test_leaked_markup_is_replaced_not_printed():
 def test_leaked_markup_falls_back_to_what_you_asked_for():
     """There is no marker to read a task from, so the user's own sentence is
     the best available description of the job."""
-    with mock.patch("majordomo.chat.run_agent") as ran:
+    with mock.patch("majordomo.chat.run_agent", return_value="") as ran:
         offer("<tool_call>ls</tool_call>", asked="check the config folder", answer="y")
 
     assert ran.call_args[0][2] == "check the config folder"
@@ -1820,7 +1832,7 @@ def test_leaked_markup_falls_back_to_what_you_asked_for():
 def test_a_refused_prompt_declines_rather_than_running():
     """No answer at all — a closed stdin, a Ctrl+C — is a refusal."""
     session = chat.Session(system="SYS")
-    with mock.patch("majordomo.chat.run_agent") as ran:
+    with mock.patch("majordomo.chat.run_agent", return_value="") as ran:
         chat._offer_agent(
             session, CFG, "NEEDS_AGENT: x", "x", chat.HEADLESS
         )
@@ -1900,11 +1912,20 @@ def test_stripping_an_ordinary_reply_changes_nothing():
 
 
 def stored_after(reply, answer="n"):
+    """Drive the offer and return the session, with the agent itself mocked.
+
+    ``return_value=""`` is not decoration. ``run_agent`` now answers "did the
+    run happen", and a bare ``MagicMock`` returns a truthy ``Mock`` -- which
+    reads as *it did not*, so the stored turn became the did-not-run line and
+    every assertion about a successful hand-off failed the same confusing way.
+    The trap `_raw` documents in `test_asr_and_keys` for ``kbhit``, one module
+    over.
+    """
     session = chat.Session(system="SYS")
     session.turns = [chat.Turn("user", "look at that folder"),
                      chat.Turn("assistant", reply)]
     session.log = list(session.turns)
-    with mock.patch("majordomo.chat.run_agent"):
+    with mock.patch("majordomo.chat.run_agent", return_value=""):
         chat._offer_agent(
             session, CFG, reply, "look at that folder", fake_terminal(answer=answer)
         )
@@ -2524,7 +2545,7 @@ def test_every_command_branch_survives_being_run(command, tmp_path):
     session.log = list(session.turns)
 
     with mock.patch("majordomo.scaffold.from_chat"), \
-         mock.patch("majordomo.chat.run_agent"), \
+         mock.patch("majordomo.chat.run_agent", return_value=""), \
          mock.patch("majordomo.chat.propose", return_value=[]), \
          mock.patch("majordomo.chat._listen", return_value=None):
         chat._handle_command(command, session, CFG, fake_terminal(answer="n"))
@@ -2599,7 +2620,7 @@ def test_an_interrupt_at_the_agent_offer_keeps_the_conversation():
     session = chat.Session(system="SYS", turns=[chat.Turn("assistant", "x")])
     session.log = list(session.turns)
 
-    with mock.patch("majordomo.chat.run_agent") as ran:
+    with mock.patch("majordomo.chat.run_agent", return_value="") as ran:
         handled = chat._offer_agent(
             session, CFG, "NEEDS_AGENT: a task", "a task", terminal
         )
@@ -3327,7 +3348,7 @@ def test_accepting_a_plan_hands_the_plan_text_to_the_agent():
     session = chat.Session(system="SYS")
     terminal = chat.Terminal(write=lambda _t: None, ask=_answering("y"))
 
-    with mock.patch("majordomo.chat.run_agent") as ran:
+    with mock.patch("majordomo.chat.run_agent", return_value="") as ran:
         chat._offer_plan(session, CFG, "1. rename it\n2. update callers", terminal)
 
     assert ran.call_args[0][2] == "1. rename it\n2. update callers"
@@ -3367,7 +3388,7 @@ def test_declining_a_plan_leaves_it_in_the_conversation():
     session = chat.Session(system="SYS")
     terminal = chat.Terminal(write=lambda _t: None, ask=lambda _q: "n")
 
-    with mock.patch("majordomo.chat.run_agent") as ran:
+    with mock.patch("majordomo.chat.run_agent", return_value="") as ran:
         chat._offer_plan(session, CFG, "1. do it", terminal)
 
     ran.assert_not_called()
@@ -3477,7 +3498,7 @@ def _repl_once(reply: str, answer: str = "n"):
     with mock.patch("majordomo.chat.send", return_value=reply), \
          mock.patch("majordomo.chat.new_session", return_value=chat.Session(system="SYS")), \
          mock.patch("majordomo.chat.save"), \
-         mock.patch("majordomo.chat.run_agent") as ran, \
+         mock.patch("majordomo.chat.run_agent", return_value="") as ran, \
          mock.patch("majordomo.keys.read_line", side_effect=lambda *a, **k: next(lines)):
         chat.run(CFG, terminal=terminal)
 
@@ -3875,7 +3896,7 @@ def _repl_turn(reply, answer="n"):
     with mock.patch("majordomo.chat.send", fake_send), \
          mock.patch("majordomo.chat.new_session", return_value=session), \
          mock.patch("majordomo.chat.save"), \
-         mock.patch("majordomo.chat.run_agent"), \
+         mock.patch("majordomo.chat.run_agent", return_value=""), \
          mock.patch("majordomo.keys.read_line", side_effect=lambda *a, **k: next(lines)):
         chat.run(CFG, terminal=chat.Terminal(write=said.append, ask=lambda _q: answer))
 
@@ -4197,7 +4218,7 @@ def test_the_plan_path_saves_the_agents_record(tmp_path, monkeypatch):
     with mock.patch("majordomo.chat.send", fake_send), \
          mock.patch("majordomo.chat.new_session", return_value=session), \
          mock.patch("majordomo.chat.save", side_effect=lambda s: saves.append(len(s.log))), \
-         mock.patch("majordomo.chat.run_agent"), \
+         mock.patch("majordomo.chat.run_agent", return_value=""), \
          mock.patch("majordomo.keys.read_line", side_effect=lambda *a, **k: next(lines)):
         chat.run(CFG, terminal=chat.Terminal(write=lambda _t: None, ask=lambda _q: "n"))
 
@@ -4781,3 +4802,310 @@ def test_trailing_sentence_punctuation_is_not_part_of_the_path(tmp_path):
     assert chat.directory_named_in(f"build {project}, then test it.") == str(
         project.resolve()
     )
+
+
+# ---------------------------------------------------------------------------
+# A hand-off that never ran must not be recorded as one
+# ---------------------------------------------------------------------------
+
+
+def _accepted(exc=None, directory=None):
+    """Accept an offer and let the agent's first model call raise `exc`.
+
+    Returns (the restated assistant turn, every line written, how many turns
+    were stored, whether anything escaped).
+    """
+    session = chat.Session(system="SYS")
+    session.directory = directory if directory is not None else str(Path.home())
+    reply = "NEEDS_AGENT: build the thing"
+    session.turns = [chat.Turn("user", "do the thing"), chat.Turn("assistant", reply)]
+    session.log = list(session.turns)
+
+    written = []
+    terminal = chat.Terminal(
+        write=written.append, ask=lambda _q: "y", confirm=lambda _n, _a: True
+    )
+    raiser = mock.patch("majordomo.llm.complete_with_tools", side_effect=exc) \
+        if exc is not None else mock.patch.object(chat, "_now", chat._now)
+
+    escaped = None
+    try:
+        with mock.patch.object(chat, "save", lambda *_a, **_k: None), raiser:
+            chat._offer_agent(session, CFG, reply, "do the thing", terminal)
+    except BaseException as caught:          # noqa: BLE001 - that is the question
+        escaped = type(caught).__name__
+
+    return session, "\n".join(written), escaped
+
+
+def _restated(session):
+    """The assistant turn the offer answered, which is the first one."""
+    return next(t for t in session.turns if t.role == "assistant").content
+
+
+def test_a_handoff_that_never_ran_is_not_recorded_as_one():
+    """Measured on a real conversation: two turns reading "[Handed to the
+    agent.]" with nothing after them, on runs that never began. The restate
+    happened *before* `run_agent`, and the two paths in there that store
+    nothing never revised it -- so the transcript asserted the one thing that
+    was false, and the next turn reasoned from it."""
+    from majordomo.llm import MissingApiKey
+
+    session, _written, escaped = _accepted(
+        MissingApiKey("Set the OPENROUTER_API_KEY environment variable.")
+    )
+    restated = _restated(session)
+
+    assert markers.HANDOFF_FAILED in restated
+    assert "OPENROUTER_API_KEY" in restated, "the reason, not just the fact"
+    assert markers.HANDED_OFF not in restated
+    assert escaped is None
+    # The run stored nothing of its own, so the conversation is the two turns
+    # it started with.
+    assert len(session.log) == 2
+
+
+def test_an_unexpected_failure_does_not_take_the_conversation_with_it():
+    """`_offer_agent` is not inside the REPL's `try/except ChatFailed` -- that
+    one wraps `send` only -- so anything escaping `run_agent` escaped
+    `converse` as well. Which is the likeliest reading of the measured chat,
+    where the session did not survive the second hand-off."""
+    session, written, escaped = _accepted(RuntimeError("anything at all"))
+    restated = _restated(session)
+
+    assert escaped is None, "the hand-off must not end the chat"
+    assert markers.HANDOFF_FAILED in restated
+    assert "anything at all" in restated
+    assert "anything at all" in written, "and said once, on screen"
+
+
+def test_a_run_that_started_and_failed_still_reports_properly():
+    """The failures that already worked must keep working. A 429 is an
+    `LLMError`, which `agent.run` swallows so a half-finished task keeps its
+    trail -- that path stores a real report and must not be rewritten as "it
+    did not run"."""
+    from majordomo.llm import QuotaExhausted
+
+    session, _written, escaped = _accepted(QuotaExhausted("free-models-per-day"))
+
+    assert escaped is None
+    assert markers.HANDOFF_FAILED not in _restated(session)
+    # The run happened, so `[I asked the agent to: ...]` and its report are
+    # both there, and the report carries the real reason.
+    assert len(session.log) == 4
+    assert "I asked the agent to" in session.log[2].content
+    assert "the model call failed" in session.log[3].content
+
+
+def test_a_run_with_nowhere_to_work_says_that_is_why(tmp_path):
+    """The other path in `run_agent` that stores nothing. `project_directory`
+    has already said so on screen over three attempts; this is the same fact
+    in the one line the caller stores, so `/agent` and the offer can both tell
+    "it ran" from "it could not start"."""
+    session = chat.Session(system="SYS", path=tmp_path / "c.jsonl")
+    refused = chat.Terminal(write=lambda _t: None, ask=lambda _q: "nowhere-at-all")
+
+    reason = chat.run_agent(session, CFG, "do something", refused)
+
+    assert reason == "no directory to work in"
+    assert session.log == [], "nothing ran, so nothing is recorded as having"
+
+
+def _accepted_with_a_real_outcome(write):
+    """An accepted offer whose agent run succeeds. `write` sees every line."""
+    session = chat.Session(system="SYS", path=Path(tempfile.mkdtemp()) / "c.jsonl")
+    session.directory = str(Path.home())
+    reply = "NEEDS_AGENT: rework it"
+    session.turns = [chat.Turn("user", "rework it"), chat.Turn("assistant", reply)]
+    session.log = list(session.turns)
+    outcome = agent_mod.Outcome(answer="", stopped_because="reached the limit")
+    outcome.steps = [agent_mod.Step("edit_file", {"path": "a.ts"}, "ok")]
+    with mock.patch("majordomo.agent.run", return_value=outcome):
+        chat._offer_agent(
+            session, CFG, reply, "rework it",
+            chat.Terminal(write=write, ask=lambda _q: "y"),
+        )
+    return session
+
+
+def test_a_stumble_after_the_report_is_stored_does_not_deny_the_report():
+    """The broad `except` covers `run_agent` whole, and `save(session)` happens
+    nine screen writes before the end of it. A raise in that tail would have
+    left the transcript holding the report *and*, above it, a turn saying
+    nothing was changed -- this change's own defect pointing the other way, and
+    worse, because "nothing was changed" is a claim about the user's files that
+    a run which called `edit_file` has already falsified.
+
+    One comparison answers it, because `run_agent` stores two turns or none."""
+    session = chat.Session(system="SYS", path=Path(tempfile.mkdtemp()) / "c.jsonl")
+    session.directory = str(Path.home())
+    reply = "NEEDS_AGENT: rework it"
+    session.turns = [chat.Turn("user", "rework it"), chat.Turn("assistant", reply)]
+    session.log = list(session.turns)
+    outcome = agent_mod.Outcome(answer="", stopped_because="reached the limit")
+    outcome.steps = [agent_mod.Step("edit_file", {"path": "a.ts"}, "ok")]
+    fired = []
+
+    def write(_text):
+        # Once, and only after the agent's two turns are in the conversation --
+        # which is what `run_agent` does immediately before its screen tail.
+        if len(session.log) > 2 and not fired:
+            fired.append(True)
+            raise RuntimeError("the screen blew up after save")
+
+    with mock.patch("majordomo.agent.run", return_value=outcome):
+        chat._offer_agent(
+            session, CFG, reply, "rework it",
+            chat.Terminal(write=write, ask=lambda _q: "y"),
+        )
+
+    assert fired, "the test has to actually reach the tail"
+    stored = [t.content for t in session.log]
+    assert any("I asked the agent to" in c for c in stored), "the run did happen"
+    assert not any(markers.HANDOFF_FAILED in c for c in stored), (
+        "and must not be contradicted by the turn above it"
+    )
+
+
+def test_the_handoff_turn_is_not_stamped_after_the_report(tmp_path):
+    """`_offer_agent`'s `finally` runs on the accepted path too, where the text
+    was already settled before the run. Rewriting identical content gave the
+    turn a fresh `at`, so the hand-off ended up timestamped *after* the report
+    it handed off to. Nothing in the package sorts `at`, which is why this is a
+    false line in a file written to be read rather than a live bug."""
+    session = _accepted_with_a_real_outcome(lambda _t: None)
+
+    stamps = [t.at for t in session.log if t.at]
+    assert stamps == sorted(stamps)
+
+
+def test_restating_the_same_words_leaves_the_turn_alone(tmp_path):
+    """What the test above rests on, at its own level: the function is
+    idempotent, so a second call with the text already there is a no-op rather
+    than a rewrite with a new timestamp."""
+    session = chat.Session(system="SYS", path=tmp_path / "c.jsonl")
+    session.turns = [chat.Turn("assistant", "the same words")]
+    session.log = list(session.turns)
+    before = session.turns[0]
+
+    chat._restate_last_answer(session, "the same words")
+
+    assert session.turns[0] is before, "the very same object"
+
+
+def test_the_marker_is_still_gone_from_the_briefing_during_the_run():
+    """The reason there are two restates. `run_agent` builds the briefing out
+    of this conversation, so stripping the marker only *after* the run would
+    hand a chat-protocol token to the agent inside the block it is told is not
+    instructions -- the leak an earlier round fixed by moving the restate
+    ahead of the run, which is where it has to stay."""
+    seen = {}
+
+    def fake_run(task, config, root, **kwargs):
+        seen["background"] = kwargs.get("background", "")
+        return agent_mod.Outcome(answer="done")
+
+    session = chat.Session(system="SYS")
+    session.directory = str(Path.home())
+    reply = "NEEDS_AGENT: rework the parser"
+    session.turns = [chat.Turn("user", "rework the parser"),
+                     chat.Turn("assistant", reply)]
+    session.log = list(session.turns)
+
+    with mock.patch.object(chat, "save", lambda *_a, **_k: None), \
+         mock.patch("majordomo.agent.run", side_effect=fake_run):
+        chat._offer_agent(
+            session, CFG, reply, "rework the parser",
+            chat.Terminal(write=lambda _t: None, ask=lambda _q: "y"),
+        )
+
+    assert prompts.NEEDS_AGENT_MARKER not in seen["background"]
+
+
+# ---------------------------------------------------------------------------
+# /directory
+# ---------------------------------------------------------------------------
+
+
+def test_directory_with_no_argument_reports_where_the_agent_works(tmp_path):
+    session = chat.Session(system="SYS", path=tmp_path / "c.jsonl")
+    session.directory = str(tmp_path)
+
+    _ended, written = handle("/directory", session)
+
+    assert str(tmp_path) in written
+
+
+def test_directory_with_no_argument_and_nothing_set_says_how(tmp_path):
+    """Not an error: it has simply not been asked yet, and the hand-off will
+    ask. Saying so beats reporting an empty string."""
+    session = chat.Session(system="SYS", path=tmp_path / "c.jsonl")
+
+    _ended, written = handle("/directory", session)
+
+    assert "/directory" in written and "hand-off" in written
+
+
+def test_directory_changes_where_the_agent_works_and_saves_it(tmp_path):
+    """The gap this closes: `project_directory` returns a stored directory at
+    its first line, so before this a conversation rooted in the wrong place
+    stayed there. Measured on a real chat whose root was the home directory,
+    where the model noticed and could do nothing about it."""
+    session = chat.Session(system="SYS", path=tmp_path / "c.jsonl")
+    session.directory = str(tmp_path)
+    project = tmp_path / "escalation-timer"
+    project.mkdir()
+
+    _ended, written = handle(f"/directory {project}", session)
+
+    assert session.directory == str(project.resolve())
+    assert str(project) in written
+    # Saved with the conversation, like the prompt's own answer.
+    assert chat.load_directory(session.path) == str(project.resolve())
+
+
+def test_directory_refuses_what_the_prompt_would_refuse(tmp_path):
+    """The point of sharing `settle_directory` with the prompt: one set of
+    rules, so the two cannot drift. A typo and a file are both answered by the
+    one `is_dir`, and the stored value is unchanged."""
+    session = chat.Session(system="SYS", path=tmp_path / "c.jsonl")
+    session.directory = str(tmp_path)
+    (tmp_path / "notes.md").write_text("x", encoding="utf-8")
+
+    for argument in ("nowhere-at-all", str(tmp_path / "notes.md")):
+        _ended, written = handle(f"/directory {argument}", session)
+
+        assert "no directory at" in written
+        assert session.directory == str(tmp_path), "unchanged by a bad answer"
+
+
+def test_directory_expands_a_tilde_because_a_prompt_is_not_a_shell(tmp_path):
+    session = chat.Session(system="SYS", path=tmp_path / "c.jsonl")
+
+    _ended, written = handle("/directory ~", session)
+
+    assert session.directory == str(Path.home().resolve())
+
+
+def test_directory_says_so_when_you_choose_your_home_directory(tmp_path):
+    """The same note the prompt gives, from the same place -- `is_home` exists
+    because both entry points ask it."""
+    session = chat.Session(system="SYS", path=tmp_path / "c.jsonl")
+
+    _ended, written = handle("/directory ~", session)
+
+    assert "home directory" in written
+
+
+def test_directory_strips_the_quotes_a_pasted_windows_path_arrives_in(tmp_path):
+    session = chat.Session(system="SYS", path=tmp_path / "c.jsonl")
+    project = tmp_path / "Program Files"
+    project.mkdir()
+
+    _ended, _written = handle(f'/directory "{project}"', session)
+
+    assert session.directory == str(project.resolve())
+
+
+def test_directory_is_in_the_help():
+    assert "/directory" in chat.HELP
