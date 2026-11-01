@@ -133,6 +133,31 @@ OFFER_SENTENCE = "That needs the agent, which can read and change files here."
 #: and re-issued a 400-word briefing that re-read twelve files.
 DIGEST_MARKER = "[what the run did]"
 
+#: Heads the report for a run that got results and never summarised them.
+#:
+#: ── WHY THE WORDING IS LOAD-BEARING ──────────────────────────────────────────
+#: It read ``[no summary - the last thing it got back]``, which was written for
+#: a person looking at a screen. But ``chat.agent_report``'s invariant is that
+#: the report is computed once, so this same sentence is handed to the *next
+#: chat turn* as the agent's own words, and to the *next agent run* through
+#: ``chat.agent_briefing``. A model given a block that opens "no summary" and
+#: closes with one line of tool output concludes that nothing came back:
+#:
+#:     mj > No report from the agent - it's not returning. I've re-issued the
+#:          handoff three times with no result.
+#:
+#: Both halves false, and the second describes something chat cannot do. The
+#: trail below it said exactly what had happened; the line above it denied there
+#: was anything to say. ``DIGEST_MARKER`` records the same symptom from an
+#: earlier cause, which is why this one is worth a row of its own.
+#:
+#: It must also **stand alone**: ``cli.cmd_do`` prints the report without a
+#: trail, deliberately, so this cannot promise that the record is below it.
+NO_SUMMARY = (
+    "[the agent stopped before writing a summary — this is the last result "
+    "it got back]"
+)
+
 #: ``Turn.kind`` for the turn ``session.compact`` writes.
 #:
 #: The marker string is for the *model* to read; this is how Python recognises
@@ -218,10 +243,13 @@ MARKERS: tuple[Marker, ...] = (
         defanged=False,
         exempt_because=(
             "Not in wrap_document's loop because it is not written by it: the "
-            "fence is assembled in agent.run and the text between it is "
-            "defanged by chat.agent_briefing, which is the one place that puts "
-            "anything there. Defanging it here would break the fence agent.run "
-            "is building."
+            "fence is assembled in agent.run and everything that goes near it "
+            "is defanged by defang_background below. Two places call that: "
+            "chat.agent_briefing, which fills the fence, and tools.project_map, "
+            "which sits immediately before it in the same message and is the "
+            "reason this row no longer says 'the one place' -- a filename is "
+            "untrusted in the same way conversation text is. Defanging the "
+            "token here would break the fence agent.run is building."
         ),
     ),
     Marker(
@@ -230,9 +258,10 @@ MARKERS: tuple[Marker, ...] = (
         defanged=False,
         exempt_because=(
             "Same reason as BACKGROUND_OPEN: the fence is assembled by "
-            "agent.run and everything placed inside it goes through "
-            "chat.agent_briefing, which defangs both tokens itself. Breaking "
-            "them here would corrupt the fence being built."
+            "agent.run, and everything placed inside it or immediately before "
+            "it goes through defang_background -- chat.agent_briefing for the "
+            "conversation, tools.project_map for the file list. Breaking the "
+            "token here would corrupt the fence being built."
         ),
     ),
     Marker(
@@ -298,6 +327,24 @@ MARKERS: tuple[Marker, ...] = (
         ),
     ),
     Marker(
+        NO_SUMMARY,
+        WRITE_ONLY,
+        defanged=False,
+        exempt_because=(
+            "Written by chat.agent_report when a run produced results but never "
+            "wrote them up, and parsed by nobody: AgentReport.salvaged is a "
+            "field precisely so that `text.startswith(\"[no summary\")` is "
+            "never the question — reading a label back out of the text that "
+            "formatted it in is the mistake SUMMARY_KIND exists to record. A "
+            "conversation that quotes the sentence gets a turn that reads "
+            "oddly and changes no control flow, the same reason HANDED_OFF is "
+            "a sentence rather than a token. The obligation it does carry is "
+            "not on this table: it has three readers — the screen, the next "
+            "chat turn, and the next agent run through agent_briefing — so it "
+            "must not assert that nothing came back."
+        ),
+    ),
+    Marker(
         SUMMARY_MARKER,
         FROM_STORED,
         defanged=True,
@@ -325,3 +372,28 @@ MARKERS: tuple[Marker, ...] = (
 DEFANGED_TOKENS: tuple[str, ...] = tuple(
     m.token for m in MARKERS if m.defanged and "{" not in m.token
 )
+
+
+def defang_background(text: str) -> str:
+    """Break the conversation fence's own tokens inside text that goes near it.
+
+    Same rule and same spelling as ``prompts._defang``: a space before the final
+    character, enough to break an exact-match ``in``/``partition`` and little
+    enough that a reader still sees what was there.
+
+    It lives here rather than in either caller because there are now **two**
+    places that put text near that fence — ``chat.agent_briefing``, which fills
+    it, and ``tools.project_map``, which sits immediately before it in the same
+    message. The second is why this was extracted: a filename is untrusted in
+    exactly the way conversation text is, a path may legally contain
+    ``<<<END EARLIER CONVERSATION>>>`` on POSIX, and the fence is assembled by
+    ``agent.run`` out of parts that each have to arrive already safe.
+
+    Not derived from ``DEFANGED_TOKENS``, deliberately: these two are
+    ``defanged=False`` in the registry precisely because the generic loop must
+    *not* touch them — doing so would break the fence ``agent.run`` is
+    building. This is the narrow opposite, applied only to what goes inside.
+    """
+    for marker in (BACKGROUND_OPEN, BACKGROUND_CLOSE):
+        text = text.replace(marker, f"{marker[:-1]} {marker[-1]}")
+    return text

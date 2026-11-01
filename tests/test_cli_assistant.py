@@ -6,6 +6,8 @@ tested in test_memory / test_activity / test_chat_and_context.
 """
 from __future__ import annotations
 
+import sys
+
 from unittest import mock
 
 import pytest
@@ -905,6 +907,213 @@ def test_a_non_interactive_run_says_so_instead_of_declining_everything(capsys, m
 
     assert exit_info.value.code == 1
     assert "--yes" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# The gate's memory, for one run
+#
+# Measured: eight approval prompts for two commands. `npm install`,
+# `timeout 60 npm install` twice, `npm install --legacy-peer-deps`, then
+# `npm run build` four times. Approving one `npm install` covered nothing, and a
+# command the user had already refused was asked about again from scratch.
+#
+# `a` answers five of those eight, and auto-declining answers two. The
+# cheap-sounding half is the smaller half.
+# ---------------------------------------------------------------------------
+
+
+def _gate(monkeypatch, *answers):
+    """A `Gate` wired to a terminal that types `answers` in order.
+
+    Returns the gate and the list of prompts it put up, because the prompt that
+    does *not* happen is what most of these tests are about.
+    """
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True, raising=False)
+    typed = iter(answers)
+    asked = []
+
+    def fake_input(prompt):
+        asked.append(prompt)
+        return next(typed)
+
+    monkeypatch.setattr("builtins.input", fake_input)
+    return cli.Gate(), asked
+
+
+def _ran(gate, command):
+    return gate("run_command", {"command": command})
+
+
+def test_stopping_the_wait_does_not_stop_the_conversation(monkeypatch):
+    """Measured before the guard: Ctrl+C here escaped `_run_command` before the
+    kill, so the process tree survived holding the pipes, and nothing upstream
+    caught it either -- a `mj chat` run lost its outcome, its report and both
+    turns after the user had already spent approvals on it. `read_line` states
+    the rule: "stop listening" must not mean "goodbye"."""
+
+    def interrupted(_prompt):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("builtins.input", interrupted)
+
+    assert cli._asked_at_the_terminal("still running after 1s — keep waiting? ") is False
+
+
+def test_a_killed_command_is_killed_by_the_code_that_knows_how(monkeypatch, tmp_path):
+    """The half that mattered: a decline, however it was typed, has to come back
+    as `False` so `tools` reaches its own kill path."""
+    from majordomo import tools
+
+    def interrupted(_prompt):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("builtins.input", interrupted)
+    sleeper = f'"{sys.executable}" -c "import time; time.sleep(30)"'
+
+    out = tools.command_runner(1, cli._asked_at_the_terminal)(tmp_path, command=sleeper)
+
+    assert "exceeded 1s and was stopped by majordomo" in out
+
+
+def test_a_piped_chat_is_not_asked_whether_to_keep_waiting(monkeypatch):
+    """`cmd_do` guards this with `stdin_is_interactive()` and says why -- a pipe
+    has nobody to ask. `chat` used to pass it unconditionally, and there
+    `terminal.ask` would have read the next line of the script as the answer to
+    a question nobody wrote it for, consuming that message."""
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False, raising=False)
+
+    assert cli.terminal().keep_waiting is None
+
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True, raising=False)
+
+    # The same function `mj do` passes, so the two paths cannot disagree about
+    # the identical call.
+    assert cli.terminal().keep_waiting is cli._asked_at_the_terminal
+
+
+def test_an_always_does_not_follow_the_program_out_of_the_directory(monkeypatch):
+    """The gate counted an unseen *program* and exempted an unseen *location*.
+    `npm run` is arbitrary code, and a different directory is a different
+    `package.json` outside the project."""
+    gate, asked = _gate(monkeypatch, "a", "n")
+
+    assert _ran(gate, "cd app && npm install") is True
+    assert _ran(gate, "cd app && npm run build") is True
+    assert len(asked) == 1
+
+    assert _ran(gate, r"cd C:\\elsewhere && npm run whatever") is False
+    assert len(asked) == 2
+
+
+def test_always_covers_the_program_for_the_rest_of_the_run(monkeypatch):
+    """One `a` on `npm install`, and the two commands the measured run was asked
+    about separately go through without a prompt."""
+    gate, asked = _gate(monkeypatch, "a")
+
+    assert _ran(gate, "npm install") is True
+    assert _ran(gate, "npm install --legacy-peer-deps") is True
+    assert _ran(gate, "npm run build") is True
+
+    assert len(asked) == 1, f"asked {len(asked)} times, not once: {asked}"
+
+
+def test_always_is_keyed_on_the_program_and_not_on_cd(monkeypatch):
+    """Every one of the eight measured commands began `cd escalation-timer &&`,
+    because the agent was rooted above the project. Keyed on the first word,
+    this would have been an `a` on `cd`, which is most of a shell."""
+    gate, asked = _gate(monkeypatch, "a", "n")
+
+    assert _ran(gate, "cd app && npm install") is True
+    assert _ran(gate, "cd app && npm test") is True
+    # `dir` is a different program, so it is still shown and confirmed.
+    assert _ran(gate, "cd app && dir") is False
+    assert len(asked) == 2
+
+
+def test_always_never_covers_a_line_that_runs_more_than_one_thing(monkeypatch):
+    """The blast radius, and the only part of this that could hurt someone: an
+    `a` the user gave for one program must not run a command they never read."""
+    gate, asked = _gate(monkeypatch, "a", "n")
+
+    assert _ran(gate, "npm install") is True
+    assert _ran(gate, "npm install && rm -rf dist") is False
+
+    assert len(asked) == 2
+    # And it is not even offered for a chained line, because it cannot apply.
+    assert "[y/N/a]" in asked[0]
+    assert "[y/N]" in asked[1] and "[y/N/a]" not in asked[1]
+
+
+def test_a_write_is_not_offered_an_always(monkeypatch):
+    """Nothing to generalise over, and a third option that behaves exactly like
+    `y` is worse than no third option."""
+    gate, asked = _gate(monkeypatch, "y")
+
+    assert gate("write_file", {"path": "a.txt", "content": "x"}) is True
+    assert "[y/N]" in asked[0] and "[y/N/a]" not in asked[0]
+
+
+def test_an_always_on_something_that_cannot_have_one_is_still_a_decline(monkeypatch):
+    """`a` is only ever offered where it means something. Typed anywhere else it
+    is an unrecognised letter, and those decline."""
+    gate, _asked = _gate(monkeypatch, "a")
+
+    assert gate("write_file", {"path": "a.txt", "content": "x"}) is False
+
+
+def test_a_declined_call_is_not_asked_about_twice(capsys, monkeypatch):
+    """`requires_approval` is a question about the call and never about the run,
+    so the same refused command was put up again from scratch. The second
+    prompt is the one that should not exist."""
+    gate, asked = _gate(monkeypatch, "n")
+
+    assert _ran(gate, "npm run build") is False
+    assert _ran(gate, "npm run build") is False
+
+    assert len(asked) == 1
+    # Said rather than done silently: the user is owed the reason their agent
+    # has stopped getting things.
+    assert "declined already" in capsys.readouterr().out
+
+
+def test_a_decline_does_not_block_anything_else(monkeypatch):
+    """Matched on the exact arguments. Widening a refusal to the program would
+    block commands nobody refused -- which is why this is not symmetrical with
+    `a`, where the user chose to generalise."""
+    gate, asked = _gate(monkeypatch, "n", "y")
+
+    assert _ran(gate, "npm run build") is False
+    assert _ran(gate, "npm run build -- --verbose") is True
+    assert len(asked) == 2
+
+
+def test_a_bare_enter_is_still_a_decline(monkeypatch):
+    """A stray Enter should not authorise a change to your files, and that is
+    unchanged by there being a third answer."""
+    gate, _asked = _gate(monkeypatch, "", "q")
+
+    assert _ran(gate, "npm install") is False
+    assert _ran(gate, "npm test") is False
+
+
+def test_forgetting_ends_the_grant_and_the_refusal(monkeypatch):
+    """One run's worth of memory, not one conversation's: `cli.terminal()`
+    builds its gate once per `mj chat` session."""
+    gate, asked = _gate(monkeypatch, "a", "n", "y", "y")
+
+    assert _ran(gate, "npm install") is True
+    assert _ran(gate, "pytest") is False
+    gate.forget()
+    # Both answers are gone, so both commands are asked about again.
+    assert _ran(gate, "npm install") is True
+    assert _ran(gate, "pytest") is True
+    assert len(asked) == 4
+
+
+def test_the_terminal_hands_chat_a_gate_rather_than_a_bare_prompt(monkeypatch):
+    """`mj chat` reaches the gate through `terminal()`, so the memory has to be
+    there and not only in `mj do`."""
+    assert isinstance(cli.terminal().confirm, cli.Gate)
 
 
 def test_do_says_so_when_the_agent_says_nothing(capsys, tmp_path):

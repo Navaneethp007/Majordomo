@@ -188,7 +188,7 @@ SYSTEM = (
     "- It is refused outright, and the result says so. Credential files, "
     "force-pushing, `gh auth`. A refusal will not change on a second attempt, "
     "so do not rephrase it: stop, and tell the user what you were trying to do "
-    "and why it needs them.\n\n"
+    "and why it needs them. One exception, and it is narrow: when the result says a *free* tool returns the same thing - list_files, read_file or grep - that is a redirect rather than a wall, so use that tool and carry on. A refusal that points at a tool which still has to ask the user is not in that group: it is telling you what the user would have to approve, not offering you a way round them.\n\n"
     "A tool result beginning with ERROR is information, not a dead end. Read it "
     "and adjust.\n\n"
     f"If the message contains a block between {BACKGROUND_OPEN} and "
@@ -629,6 +629,7 @@ def run(
     confirm=always_allow,
     write=print,
     max_turns: int | None = None,
+    keep_waiting=None,
     background: str = "",
 ) -> Outcome:
     """Work on ``task`` until the model is done, the cap is hit, or it fails.
@@ -638,6 +639,12 @@ def run(
             ``needs_confirmation``. Returning False declines that one call.
         write:   progress output. Every tool call is announced *before* it runs,
             so a long task is legible while it happens rather than afterwards.
+        keep_waiting: called as ``keep_waiting(question)`` when a command
+            outlives ``brain.agent_command_timeout``, and the command is killed
+            unless it returns True. ``None`` -- the default, and what every
+            headless caller gets -- kills on the limit as it always did. The
+            shape is ``chat.Terminal.yes``'s, so a terminal can be handed
+            straight in.
         background: the conversation this task came out of, already rendered and
             capped by ``chat.agent_briefing``. Empty for ``mj do``, which has no
             conversation — and then the seed is byte-identical to what it was
@@ -678,18 +685,51 @@ def run(
     # real one is worse than the silence this replaces. The config value
     # overrides it for someone who wants a different one described.
     shell = config.brain.agent_shell or tools.shell_name()
+    # The project's files, for the reason `tools.project_map` gives: without
+    # them the agent's first move *has* to be a discovery call, and measured,
+    # those calls went to the shell at one approval each.
+    #
+    # The budget is the constant unless the model's window is small enough for
+    # the constant to be a bad idea. `AGENT_BRIEFING_CHARS` alone is 37% of a
+    # floor-sized window (`MIN_THRESHOLD`, 4,000 tokens -> 16,000 characters),
+    # the two seed blocks are additive, and nothing bounds their sum — so the
+    # share can only ever shrink the map, and at every real configuration the
+    # constant wins and this expression is invisible.
+    project_files = tools.project_map(
+        project,
+        budget=min(
+            tools.PROJECT_MAP_CHARS, limits.agent_threshold(config) * 4 // 16
+        ),
+    )
     # Resolved here, like `shell` above and for the same reason: `tools` knows
     # nothing about `Config`, so this module reads the value and hands it down.
     # `command_runner`'s docstring says why it is captured rather than passed as
     # an argument — an argument would be one the model could set.
     handlers = {
         **tools.HANDLERS,
-        "run_command": tools.command_runner(config.brain.agent_command_timeout),
+        "run_command": tools.command_runner(
+            config.brain.agent_command_timeout, keep_waiting
+        ),
     }
     seed_head = (
         f"Project directory: {project}\n"
         f"run_command runs: {shell} - use its syntax, and no other shell's\n\n"
     )
+    if project_files:
+        # Before the fence and the task, so the task stays last where recency
+        # works for it. "" when the directory could not be read, which is why
+        # `project_map` returns a string and never an `ERROR:` — a failure
+        # there has to read as absence, not as something gone wrong.
+        #
+        # The sentence after it is `BROWSING_NOTE`'s, on purpose rather than
+        # by accident. That note says the right thing in the wrong place,
+        # after the approvals are already spent; this is the one position
+        # where it is read before anything has been decided.
+        seed_head += (
+            f"{project_files}\n"
+            "list_files, read_file and grep take a path and ask nobody, so "
+            "there is nothing here you need a command to look at.\n\n"
+        )
     if background:
         seed_head += f"{BACKGROUND_OPEN}\n{background}\n{BACKGROUND_CLOSE}\n\n"
     seed_head += task
@@ -791,7 +831,7 @@ def run(
             outcome.answer = reply.text.strip()
             if not outcome.answer:
                 # What you saw twice in one SoundScape session: nine tool calls,
-                # then `[no summary — the last thing it got back]` and a dump of
+                # then `markers.NO_SUMMARY` and a dump of
                 # babel.config.js. The work had happened; the model just never
                 # wrote it up, and nothing said so.
                 #
@@ -834,6 +874,7 @@ def run(
         for call in reply.tool_calls:
             step = _run_one(call, project, confirm, write, handlers)
             _note_if_repeated(step, outcome.steps)
+            _note_if_browsing(step, outcome.steps)
             outcome.steps.append(step)
             messages.append(
                 {
@@ -912,6 +953,114 @@ def _note_if_repeated(step: Step, earlier: list[Step]) -> None:
         step.result += f"\n{REPEATED_CALL}"
 
 
+#: Shell words that do what three ungated tools already do.
+#:
+#: Not a denylist: nothing is refused for being on it, and ``run_command``
+#: remains able to run any of them. It is the discriminator for
+#: ``_note_if_browsing``, and it exists because counting *every* approved
+#: command would fire on ``npm install`` -> ``npm run build`` -> ``npm test``,
+#: which is the valid workload rather than a detour.
+#:
+#: ``cd``, ``chdir`` and ``pushd`` were in here and have been removed, because
+#: together with ``_first_token`` they defeated the sentence above. Measured::
+#:
+#:     'cd escalation-timer && npm install'   counted as browsing: True
+#:     'cd app && npm run build'              counted as browsing: True
+#:     'npm install'                          counted as browsing: False
+#:
+#: The README records a whole measured run whose commands all began
+#: ``cd escalation-timer &&``, so on a real project the note fired on the build
+#: rather than on any browsing. ``_is_browsing`` now asks ``_one_program``,
+#: which skips a leading ``cd`` and leaves the real program — so the cost of
+#: the removal is that a bare ``cd`` on its own stops being counted, which is
+#: one probe, weighed against a false positive on every chained build command.
+_INSPECTION_COMMANDS = frozenset(
+    {
+        "dir",
+        "ls",
+        "tree",
+        "type",
+        "cat",
+        "head",
+        "tail",
+        "where",
+        "which",
+        "find",
+        "findstr",
+        "pwd",
+        "stat",
+    }
+)
+
+#: How many approved inspection commands before the note.
+#:
+#: A guess, and labelled one deliberately: nothing here derives it. Three is
+#: past any plausible need to look around through a gated tool and well short
+#: of the eleven that were measured. Said plainly because the last round found
+#: a "measured" constant that had quietly stopped being one, and the lesson was
+#: that the label is only true while somebody re-checks it.
+_BROWSING_LIMIT = 3
+
+#: The generic half, in ``REPEATED_CALL``'s voice: not advice about this
+#: command, which the tool's own output is better placed to give, but the one
+#: fact the model cannot see from inside a single result.
+BROWSING_NOTE = (
+    "(that is {spent} commands the user has approved to look around with. "
+    "list_files, read_file and grep do this without asking anyone — use those "
+    "to look, and run_command for things that change.)"
+)
+
+
+def _is_browsing(step: Step) -> bool:
+    """An approved command that looked at something instead of changing it."""
+    if step.name != "run_command" or not (step.gated and step.approved):
+        return False
+    command = step.arguments.get("command")
+    if not isinstance(command, str):
+        return False
+    # `_one_program`, which skips a leading `cd` and returns "" for a line with
+    # more than one clause. This was `_first_token`, on the grounds that `cd`
+    # was itself one of the verbs counted -- which is exactly what made
+    # `cd app && npm install` register as browsing. See `_INSPECTION_COMMANDS`.
+    return tools._one_program(command) in _INSPECTION_COMMANDS
+
+
+def _note_if_browsing(step: Step, earlier: list[Step]) -> None:
+    """Say so when the user's approvals are going on looking around.
+
+    ── WHY ``_note_if_repeated`` COULD NOT SEE THIS ─────────────────────────
+    Measured. A run mistyped one absolute path and then spent eleven steps and
+    eleven approvals walking the filesystem to find out where it was. Eleven
+    *different* commands, so the exact-match triple could not fire -- and ten
+    of the eleven **succeeded**, returning different directory listings, so a
+    result-only or error-only detector could not have fired either.
+
+    Repetition was never the signature. Spending the gate on reads that three
+    ungated tools do for free was, and that is what this counts.
+
+    ── WHAT THIS DELIBERATELY DOES NOT SAY ──────────────────────────────────
+    "Approved N commands and wrote nothing" is unavailable, and the reason is
+    worth keeping. ``Outcome.changed_anything`` is ``gated and approved``, so by
+    the one predicate this module recognises an approved ``run_command`` **has**
+    changed the world. Saying otherwise would mean re-encoding write-ness by
+    tool name, which its docstring rules out by name as "the defect shape this
+    codebase keeps producing".
+
+    So this claims nothing about write-ness. It counts approved calls to one
+    named tool, and the fact it states is about the user's attention -- which is
+    the cost that was actually paid, and needs no predicate at all.
+
+    The window is the whole run, like ``_note_if_repeated``: ``outcome.steps``
+    is complete, ``compact`` never prunes it, and a detour interrupted by one
+    read is still a detour.
+    """
+    if not _is_browsing(step):
+        return
+    spent = 1 + sum(1 for earlier_step in earlier if _is_browsing(earlier_step))
+    if spent >= _BROWSING_LIMIT:
+        step.result += "\n" + BROWSING_NOTE.format(spent=spent)
+
+
 def _run_one(call, project: Path, confirm, write, handlers=None) -> Step:
     """Execute one tool call, gating it if it changes anything.
 
@@ -949,7 +1098,7 @@ def _run_one(call, project: Path, confirm, write, handlers=None) -> Step:
     # about it. A real session showed `git (bad arguments)` / `allow this?` /
     # `git (bad arguments)` — a prompt approving nothing, spending the only
     # thing the gate has, which is being worth reading.
-    unusable = tool.unusable(call.arguments)
+    unusable = tool.unusable(project, call.arguments)
     if unusable:
         return Step(call.name, call.arguments, unusable)
 

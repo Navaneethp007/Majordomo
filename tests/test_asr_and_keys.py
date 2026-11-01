@@ -2277,3 +2277,218 @@ def test_a_blank_language_is_omitted_rather_than_sent_empty():
         asr._transcribe_openai(b"\x00\x00", 16000, "k", cfg)
 
     assert "language" not in seen["data"]
+
+
+# ---------------------------------------------------------------------------
+# A character the console hands over in halves
+#
+# `getwch` returns one UTF-16 code unit, so every emoji is two calls. Inserted
+# separately they stay two code points, and nothing can encode a lone
+# surrogate. Measured in a real session, after one was pasted into a message:
+#
+#     the model call failed: ... ('utf-8' codec can't encode characters in
+#     position 36585-36586: surrogates not allowed)
+#     [your message was not sent]
+#
+# Both the primary model and the fallback failed identically, three bytes
+# apart, because the request body could not be built at all.
+# ---------------------------------------------------------------------------
+
+LOCK = "\U0001f512"
+LOCK_HALVES = [
+    chr(int.from_bytes(LOCK.encode("utf-16-le")[at : at + 2], "little"))
+    for at in (0, 2)
+]
+
+
+def test_the_halves_are_one_character_by_the_time_they_reach_the_line():
+    """The whole fix: two reads, one character, and a line that can be sent."""
+    assert len(LOCK_HALVES) == 2
+    line = typed(LOCK_HALVES + ["!", ENTER])
+
+    assert line == f"{LOCK}!"
+    assert len(line) == 2
+    line.encode("utf-8")
+
+
+def test_a_pasted_emoji_is_joined_too():
+    """A paste arrives through the same reader, one code unit at a time -- and
+    pasting a block is how the measured failure happened."""
+    line = pasted(["h", "i", " "] + LOCK_HALVES + [ENTER])
+
+    assert line == f"hi {LOCK}"
+    line.encode("utf-8")
+
+
+def test_a_half_with_no_partner_does_not_eat_the_next_key():
+    """The console should never send one, and dropping the orphan must not cost
+    the keystroke that did arrive."""
+    assert typed([LOCK_HALVES[0], "a", "b", ENTER]) == "ab"
+
+
+def test_an_orphan_half_before_an_arrow_still_leaves_the_arrow_working():
+    """The partner read can itself be a `_PREFIXES` byte, whose scan code is
+    still queued. Keeping the key rather than dropping it is what lets the
+    branch below complete it -- the same fault `_PREFIXES` exists to document,
+    one alphabet over."""
+    # `LEFT` is two characters and `_raw` hands back one script item per
+    # `getwch` call, so the prefix and its scan code are separate items --
+    # which is exactly the shape the console delivers them in.
+    script = ["a", "b", LOCK_HALVES[0], *LEFT, "X", ENTER]
+
+    assert typed(script) == "aXb"
+
+
+class _LegacyConsole:
+    """A console on a codepage that cannot encode an emoji.
+
+    ``encoding`` is a parameter because the two faults need different
+    codepages: cp1252 refuses an emoji and accepts the prompt, cp437 refuses
+    both.
+    """
+
+    encoding = "cp1252"
+
+    def __init__(self, encoding=None, really=None):
+        if encoding is not None:
+            self.encoding = encoding
+        #: What `write` actually encodes to, when that is not what `encoding`
+        #: says. A stream whose attribute lies is the only thing left for
+        #: `_paint`'s `except` to catch, and a console that simply changed
+        #: codepage does not exercise it -- which is how the first version of
+        #: the test below passed with the fix disabled.
+        self.really = really or self.encoding
+        self.written: list[str] = []
+
+    def write(self, text):
+        text.encode(self.really)
+        self.written.append(text)
+
+    def flush(self):
+        pass
+
+    def isatty(self):
+        return True
+
+
+def test_a_line_the_console_cannot_encode_is_drawn_degraded_not_dropped():
+    """Now that the buffer holds a real emoji, the echo can be refused by the
+    codepage. The buffer keeps the character -- it is what was typed and what
+    will be sent -- and only the drawing degrades, because a traceback in the
+    key reader costs the whole line instead of one glyph."""
+    console = _LegacyConsole()
+
+    with mock.patch("sys.stdout", console):
+        keys._paint("> ", f"hi {LOCK}", 4, 0, ansi=False)
+
+    drawn = "".join(console.written)
+    assert "hi ?" in drawn
+    assert LOCK not in drawn
+
+
+def _ascents(written):
+    """How many rows the repaint moved up, in total."""
+    return sum(int(n or 1) for n in re.findall(r"\x1b\[(\d*)A", written))
+
+
+def _two_keystrokes(glyph, console=None, prompt="you > "):
+    """Type into a wrapped line, then one more character. Returns row, ascents."""
+    console = console or _LegacyConsole()
+    text = "add tests for the parser?" + glyph
+    with mock.patch("sys.stdout", console), mock.patch.object(
+        keys, "_terminal_width", return_value=24
+    ):
+        row = keys._paint(prompt, text, len(text), 0, ansi=True)
+        row = keys._paint(prompt, text + "!", len(text) + 1, row, ansi=True)
+    return row, _ascents("".join(console.written))
+
+
+def test_a_character_the_codepage_refuses_does_not_walk_the_line_up_the_screen():
+    """`_redraw` moves the cursor and then writes, so a refusal part-way through
+    has already spent its climb. Retrying with the same `row` climbed twice and
+    drew the line a row higher, erasing what was there — and once it reached row
+    0 it stayed, repainting over the top of the screen on every keystroke.
+
+    Measured before the fix, cp1252 at width 24: three rows of scrollback gone.
+    The invariant is that an unencodable character costs the same cursor
+    movement as an encodable one, since the drawing is the only thing allowed to
+    differ."""
+    refused = _two_keystrokes(LOCK)
+    accepted = _two_keystrokes("x")
+
+    assert refused == accepted
+
+    # And it got there without the `except`. The two halves of the fix are
+    # separable and both are load-bearing: retrying at row 0 would keep the
+    # movement right on its own, but only degrading up front keeps the repaint
+    # to a single pass over the stream. Measured by disabling each in turn --
+    # with the pre-pass gone, this is 2.
+    entries = []
+    real = keys._redraw
+    with mock.patch.object(
+        keys, "_redraw", lambda *a, **k: (entries.append(1), real(*a, **k))[1]
+    ):
+        _two_keystrokes(LOCK)
+
+    assert entries == [1, 1], "one _redraw per _paint, not an attempt and a retry"
+
+
+def test_the_net_does_not_climb_either_when_the_stream_lies_about_its_codepage():
+    """`_drawable` asks the stream what it can encode. A stream that answers
+    utf-8 and then refuses leaves the `except` as the mechanism again — so it
+    retries at row 0, which is not a guess: everything written before the text
+    is ASCII, so the climb and the erase both landed and the cursor is already
+    on the line's first row."""
+    liar = _LegacyConsole(encoding="utf-8", really="cp1252")
+
+    row, ascents = _two_keystrokes(LOCK, console=liar)
+
+    # One climb for the second keystroke, not two, and not three across the
+    # failed attempt and its retry.
+    assert ascents == 1
+    assert row == _two_keystrokes("x")[0]
+
+
+def test_the_prompt_itself_is_degraded_so_a_legacy_codepage_can_show_it():
+    """The prompt `chat.run` passes ends in U+203A, which cp437 and cp850 have
+    no byte for. `_paint` only rewrote the text, and `read_line` writes the
+    prompt raw before the loop in any case — so this was a traceback out of
+    ``mj chat`` before a key was pressed, and `chat.run` catches ``EOFError``
+    and ``KeyboardInterrupt`` only."""
+    for encoding in ("utf-8", "cp1252", "cp437", "cp850"):
+        console = _LegacyConsole(encoding=encoding)
+        with mock.patch("sys.stdout", console), mock.patch.object(
+            keys, "raw_reads_available", return_value=True
+        ), _raw(["a", ENTER]):
+            assert keys.read_line("you \u203a ", TRIGGER) == "a", encoding
+
+
+def test_a_surrogate_half_that_survives_the_join_never_reaches_the_buffer():
+    """The join pairs a high half with a low one and drops an orphan. Two
+    scripts get past it: a high half followed by another high half, and a low
+    half arriving first, which is never offered to the join at all. Both produce
+    a line that cannot be sent *or* saved, which is why the invariant is
+    enforced where the buffer is written rather than inferred from the join."""
+    high, low = LOCK_HALVES
+
+    assert typed([high, high, ENTER]) == ""
+    assert typed([low, "x", ENTER]) == "x"
+
+
+def test_the_picker_degrades_the_labels_it_was_handed():
+    """`choose` draws model names and session titles, which the caller does not
+    filter and the console may not be able to encode. The same fault as the line
+    editor's, one function over."""
+    # Both branches, because they draw the list with different code and the
+    # first version of this test only reached the one without cursor control.
+    for ansi in (False, True):
+        console = _LegacyConsole()
+        with mock.patch.object(keys, "_terminal_width", return_value=40):
+            keys._paint_options(
+                f"pick {LOCK}", [f"model {LOCK}"], 0, 0, 0, 1, console, ansi=ansi
+            )
+
+        drawn = "".join(console.written)
+        assert LOCK not in drawn, ansi
+        assert "model ?" in drawn, ansi
+        assert "pick ?" in drawn, ansi

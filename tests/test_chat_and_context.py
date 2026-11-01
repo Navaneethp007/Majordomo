@@ -20,6 +20,7 @@ from pathlib import Path
 from majordomo import activity, chat, context, markers, memory, prompts, scaffold
 from majordomo import agent as agent_mod
 from majordomo import session as session_mod
+from majordomo import tools as tools_mod
 from majordomo import config as config_module
 from majordomo.paths import chats_dir
 
@@ -938,14 +939,78 @@ def test_a_real_answer_is_never_previewed(tmp_path):
     assert "more lines" not in written
 
 
+def test_the_report_does_not_tell_the_model_there_is_no_report(tmp_path):
+    """What the conversation said after a capped run: "No report from the agent
+    - it's not returning. I've re-issued the handoff three times with no
+    result." Both halves false, and the second is something chat cannot do.
+
+    The cause is one string with three readers. `agent_report`'s invariant is
+    that it is computed once, so the label written for the screen is also handed
+    to the next chat turn as the agent's own words -- and it said "no summary",
+    directly above a trail that said exactly what had happened."""
+    from majordomo import agent as agent_module
+
+    outcome = agent_module.Outcome(
+        answer="",
+        stopped_because="reached the 24-step limit without finishing",
+        steps=[
+            agent_module.Step(
+                name="edit_file",
+                arguments={"path": "escalation-timer/src/lib/audio.ts"},
+                result="Edited escalation-timer/src/lib/audio.ts",
+            )
+        ],
+    )
+
+    report = chat.agent_report(outcome)
+    stored = report.text + chat.agent_trail(outcome, report)
+
+    assert report.salvaged is True
+    assert "no summary" not in stored
+    # Still a report: the result, why it ended, and what it did.
+    assert "Edited escalation-timer/src/lib/audio.ts" in stored
+    assert "reached the 24-step limit" in stored
+    assert markers.DIGEST_MARKER in stored
+
+
+def test_the_label_stands_alone_because_cmd_do_prints_no_trail(tmp_path):
+    """`cli.cmd_do` calls `agent_report` and not `agent_trail`, deliberately --
+    its stdout is a contract and a trail there would silence its stderr stop
+    line. So the label cannot promise that the record is below it."""
+    from majordomo import agent as agent_module
+
+    outcome = agent_module.Outcome(
+        answer="",
+        stopped_because="reached the 24-step limit without finishing",
+        steps=[
+            agent_module.Step(
+                name="run_command", arguments={"command": "npm run build"}, result="BOOM"
+            )
+        ],
+    )
+
+    text = chat.agent_report(outcome).text
+
+    assert text.startswith(markers.NO_SUMMARY)
+    assert "below" not in text
+    assert "BOOM" in text
+
+
 def test_salvaged_is_a_field_not_a_prefix_match():
-    """`text.startswith("[no summary")` would be reading a label back out of the
-    string that formatted it in — the shape `Turn.kind` exists to avoid. A user
-    whose answer happens to begin that way must not be previewed."""
+    """Matching the label's own prefix would be reading it back out of the string
+    that formatted it in — the shape `Turn.kind` exists to avoid. A user whose
+    answer happens to begin that way must not be previewed.
+
+    The literal here is a deliberate *lookalike*, spelled out rather than taken
+    from `markers.NO_SUMMARY`: a test that tracked the constant could not tell
+    whether the field or the text decided, which is the whole question."""
     from majordomo import agent as agent_module
 
     report = chat.agent_report(
-        agent_module.Outcome(answer="[no summary - the last thing it got back]\n\nx")
+        agent_module.Outcome(
+            answer="[the agent stopped before writing a summary - this is the "
+            "last result it got back]\n\nx"
+        )
     )
 
     assert report.salvaged is False
@@ -1992,6 +2057,201 @@ def test_the_marker_is_gone_even_when_the_directory_is_refused():
         assert record[-1].content.strip()
 
 
+# ---------------------------------------------------------------------------
+# The restate aimed at the wrong turn and destroyed the agent's report
+#
+# `_offer_agent` restates in a `finally`, and on the accepted path `run_agent`
+# has appended two turns by then -- the hand-off and the report. The restate
+# addressed its target as `record[-1]`, so it overwrote the *report* and left
+# the bare `NEEDS_AGENT:` line it was written to remove.
+#
+# Measured in a real session (20261025-144910.jsonl): the agent ran 24 steps and
+# edited a file, and the stored conversation held
+#
+#     48 assistant  NEEDS_AGENT: Rework the escalation timer UI and sound at ...
+#     49 user       [I asked the agent to: Rework the escalation timer ...]
+#     50 assistant  [Handed to the agent.]        <- the report was here
+#
+# with no report and no digest anywhere in the file. The conversation then said,
+# accurately, "no report from the agent", re-issued the task three times, and
+# wrote four files into the chat by hand.
+# ---------------------------------------------------------------------------
+
+
+def _accepted_offer(reply, tmp_path, outcome=None):
+    """Run the offer through to an accepted hand-off, as `send` would set it up."""
+    from majordomo import agent as agent_module
+
+    project = tmp_path / "proj"
+    project.mkdir(exist_ok=True)
+    session = chat.Session(system="SYS", path=tmp_path / "c.jsonl")
+    session.directory = str(project)
+    # `send` stores the raw reply the moment it arrives, into both records.
+    raw = chat.Turn("assistant", reply)
+    session.turns.append(raw)
+    session.log.append(raw)
+
+    outcome = outcome or agent_module.Outcome(
+        answer="",
+        stopped_because="reached the 24-step limit without finishing",
+        steps=[
+            agent_module.Step(
+                name="edit_file",
+                arguments={"path": "src/lib/audio.ts"},
+                result="Edited src/lib/audio.ts",
+            )
+        ],
+    )
+    terminal = chat.Terminal(write=lambda _t: None, ask=lambda _q: "y")
+    with mock.patch("majordomo.agent.run", return_value=outcome):
+        chat._offer_agent(session, CFG, reply, "start", terminal)
+    return session
+
+
+def test_the_agents_report_survives_the_offer_that_ran_it(tmp_path):
+    """The defect. The report was shown on screen and then overwritten in the
+    transcript, so every following turn saw a conversation in which the agent
+    had been asked and had said nothing."""
+    session = _accepted_offer("NEEDS_AGENT: rework the escalation timer", tmp_path)
+
+    for record in (session.turns, session.log):
+        assert record[-1].role == "assistant"
+        assert "Edited src/lib/audio.ts" in record[-1].content
+        assert markers.DIGEST_MARKER in record[-1].content
+        assert record[-1].content != markers.HANDED_OFF
+
+
+def test_the_bare_marker_is_replaced_by_the_same_call(tmp_path):
+    """The other half, which was failing too: aimed at the last turn, the
+    restate never reached the reply it was written to clean up, so a raw
+    `NEEDS_AGENT:` line stayed in the record to be replayed as a worked example
+    of a hand-off that does nothing."""
+    session = _accepted_offer("NEEDS_AGENT: rework the escalation timer", tmp_path)
+
+    for record in (session.turns, session.log):
+        assert record[0].content == markers.HANDED_OFF
+        assert prompts.NEEDS_AGENT_MARKER not in record[0].content
+
+
+def test_prose_beside_the_marker_lands_on_the_reply_not_the_report(tmp_path):
+    """Two turns, each saying its own thing: the model's words where the model
+    spoke, and the agent's report where the agent did."""
+    session = _accepted_offer(
+        "I'll get the agent on it.\n\nNEEDS_AGENT: rework the escalation timer",
+        tmp_path,
+    )
+
+    assert session.log[0].content == "I'll get the agent on it."
+    assert "Edited src/lib/audio.ts" in session.log[-1].content
+
+
+def test_the_restate_finds_its_turn_when_the_context_has_been_folded(tmp_path):
+    """`turns` and `log` diverge -- `compact` rewrites the context and leaves the
+    record whole -- so a position in one is not a position in the other. The
+    turn is the address for that reason, and this is the case that would catch
+    an index creeping back in."""
+    project = tmp_path / "proj"
+    project.mkdir()
+    session = chat.Session(system="SYS", path=tmp_path / "c.jsonl")
+    session.directory = str(project)
+    older = [chat.Turn("user", f"older {n}") for n in range(4)]
+    session.log.extend(older)
+    raw = chat.Turn("assistant", "NEEDS_AGENT: do the thing")
+    # The context holds only the tail; the record holds everything.
+    session.turns.append(raw)
+    session.log.append(raw)
+
+    chat._offer_agent(
+        session, CFG, "NEEDS_AGENT: do the thing", "asked",
+        chat.Terminal(write=lambda _t: None, ask=lambda _q: "n"),
+    )
+
+    assert len(session.turns) == 1 and len(session.log) == 5
+    for record in (session.turns, session.log):
+        assert prompts.NEEDS_AGENT_MARKER not in record[-1].content
+        assert record[-1].content == markers.DECLINED_HANDOFF
+    # Nothing older was touched.
+    assert [t.content for t in session.log[:4]] == [f"older {n}" for n in range(4)]
+
+
+def test_a_target_that_is_gone_is_left_alone_rather_than_guessed_at(tmp_path):
+    """Falling back to the tail is the defect, so a capture that no longer
+    matches anything rewrites nothing. The alternative is a function that
+    silently overwrites whatever happens to be last."""
+    session = chat.Session(system="SYS")
+    session.turns = [chat.Turn("assistant", "the report")]
+    session.log = list(session.turns)
+    stale = (chat.Turn("assistant", "a turn nobody kept"),) * 2
+
+    chat._restate_last_answer(session, "replaced", stale)
+
+    assert session.turns[-1].content == "the report"
+    assert session.log[-1].content == "the report"
+
+
+def test_the_agent_is_not_handed_the_chat_protocol_in_its_briefing(tmp_path):
+    """`run_agent` builds the agent's background out of this conversation, and
+    the restate used to happen only afterwards -- so the briefing carried
+    `NEEDS_AGENT:`, a marker from the chat protocol, inside the block the agent
+    is told is not instructions. With the task in it a second time, which is the
+    double reading `skip` exists to prevent and cannot: `_SKIP_MIN` is 40
+    characters and an ordinary hand-off task is shorter.
+
+    Measured before the fix:
+        'Me: rework the parser\n\nMajordomo: NEEDS_AGENT: rework the parser'
+    """
+    from majordomo import agent as agent_module
+
+    project = tmp_path / "proj"
+    project.mkdir()
+    session = chat.Session(system="SYS", path=tmp_path / "c.jsonl")
+    session.directory = str(project)
+    asked = chat.Turn("user", "rework the parser")
+    session.turns.append(asked)
+    session.log.append(asked)
+    reply = "NEEDS_AGENT: rework the parser"
+    raw = chat.Turn("assistant", reply)
+    session.turns.append(raw)
+    session.log.append(raw)
+
+    seen = {}
+
+    def fake_run(task, config, **kwargs):
+        seen["background"] = kwargs.get("background", "")
+        return agent_module.Outcome(answer="the report")
+
+    with mock.patch("majordomo.agent.run", side_effect=fake_run):
+        chat._offer_agent(
+            session, CFG, reply, "rework the parser",
+            chat.Terminal(write=lambda _t: None, ask=lambda _q: "y"),
+        )
+
+    assert prompts.NEEDS_AGENT_MARKER not in seen["background"]
+    assert markers.HANDED_OFF in seen["background"]
+    # And the report still lands, because the `finally` no-ops on a capture
+    # whose turn this call already replaced -- which is why no flag was needed.
+    assert session.log[-1].content == "the report"
+    assert session.turns[-1].content == "the report"
+
+
+def test_one_target_per_record_or_the_record_is_never_fixed():
+    """`zip` truncates in silence, so a capture with one element would rewrite
+    `turns` and leave `log` holding the marker for `--resume` to restore. The
+    type says a pair; this says why it has to."""
+    session = chat.Session(system="SYS")
+    turn = chat.Turn("assistant", "NEEDS_AGENT: do the thing")
+    session.turns = [turn]
+    session.log = [turn]
+
+    captured = chat.last_answer(session)
+    assert len(captured) == 2
+
+    chat._restate_last_answer(session, "replaced", captured)
+
+    assert session.turns[-1].content == "replaced"
+    assert session.log[-1].content == "replaced"
+
+
 def test_restating_keeps_the_turn_kind():
     """It rebuilt the Turn from scratch, so a `kind` would have been silently
     erased by a function whose job is only to change the text. No assistant turn
@@ -2450,8 +2710,16 @@ def test_the_task_stays_third_positionally():
     assert names[-1] == "background"
 
 
-def test_mj_do_sends_exactly_what_it_sent_before():
-    """No conversation, no fence — the seed must be byte-identical to before."""
+def test_mj_do_sends_no_fence_and_puts_the_task_last():
+    """`mj do` has no conversation, so nothing fences and the task ends the seed.
+
+    This was called `test_mj_do_sends_exactly_what_it_sent_before` and claimed
+    byte-identity. That stopped being true when `tools.project_map` was added to
+    the seed head, and the test went on passing -- both assertions survive the
+    change -- so the name was the only thing left asserting it. Renamed to what
+    it still checks; the ordering is pinned in
+    `test_the_map_does_not_displace_the_task`.
+    """
     seeds = []
 
     def capture(messages, *_args, **_kwargs):
@@ -2488,6 +2756,12 @@ def test_the_briefing_is_fenced_and_the_task_comes_last():
     assert agent_mod.BACKGROUND_OPEN in body
     assert body.index("Me: hello") < body.index("do it")
     assert body.endswith("do it")
+    # The project map goes before the fence, so the fence still opens after
+    # everything that describes the project and before the conversation.
+    if tools_mod._MAP_EVERYTHING in body:
+        assert body.index(tools_mod._MAP_EVERYTHING) < body.index(
+            agent_mod.BACKGROUND_OPEN
+        )
 
 
 def test_a_read_document_reaches_the_agent_as_a_reference_not_a_body():
@@ -2747,6 +3021,86 @@ def test_it_is_asked_once_for_the_whole_conversation(tmp_path):
         chat.run_agent(session, CFG, "second task", terminal)
 
     assert len([q for q in asked if "agent work" in q]) == 1
+
+
+def test_each_run_starts_with_the_gate_forgetting(tmp_path):
+    """`cli.terminal()` builds its gate once per `mj chat` session, so without
+    this a call declined in one task would be auto-declined in an unrelated
+    later one, and an `a` given for one task would still be granting that
+    program an hour later. One run's worth of memory, not one conversation's."""
+    from majordomo import agent as agent_mod
+
+    project = tmp_path / "app"
+    project.mkdir()
+    forgotten = []
+
+    class Gate:
+        def __call__(self, _name, _arguments):
+            return True
+
+        def forget(self):
+            forgotten.append(True)
+
+    session = chat.Session(system="SYS", path=tmp_path / "c.jsonl")
+    terminal = chat.Terminal(
+        write=lambda _t: None,
+        ask=lambda q: str(project) if "agent work" in q else "",
+        confirm=Gate(),
+    )
+
+    with mock.patch(
+        "majordomo.agent.run", return_value=agent_mod.Outcome(answer="done")
+    ):
+        chat.run_agent(session, CFG, "first task", terminal)
+        chat.run_agent(session, CFG, "second task", terminal)
+
+    assert len(forgotten) == 2
+
+
+def test_a_confirm_with_no_memory_is_not_asked_to_forget(tmp_path):
+    """Duck-typed, because `HEADLESS`'s default and every test lambda have no
+    such method and need none."""
+    from majordomo import agent as agent_mod
+
+    session = chat.Session(system="SYS", path=tmp_path / "c.jsonl")
+
+    with mock.patch(
+        "majordomo.agent.run", return_value=agent_mod.Outcome(answer="done")
+    ):
+        chat.run_agent(session, CFG, "a task", chat.HEADLESS)
+
+
+def test_the_terminal_is_what_answers_a_long_command(tmp_path):
+    """The user is the only one who knows whether a long `npm install` is
+    progressing. Handed over rather than composed here: `chat` cannot tell
+    whether anybody is at that stdin, and a lambda over `ask` would read the
+    next line of a scripted session and answer a timeout question with the
+    user's next message."""
+    from majordomo import agent as agent_mod
+
+    project = tmp_path / "app"
+    project.mkdir()
+    session = chat.Session(system="SYS", path=tmp_path / "c.jsonl")
+    answered = []
+    terminal = chat.Terminal(
+        write=lambda _t: None,
+        ask=lambda _q: str(project),
+        keep_waiting=lambda q: bool(answered.append(q)) or True,
+    )
+
+    with mock.patch(
+        "majordomo.agent.run", return_value=agent_mod.Outcome(answer="done")
+    ) as ran:
+        chat.run_agent(session, CFG, "install it", terminal)
+
+    assert ran.call_args.kwargs["keep_waiting"] is terminal.keep_waiting
+    # Nothing composed around it: the question `tools` wrote is the question
+    # answered, and the one indentation lives with the one reader of stdin.
+    assert ran.call_args.kwargs["keep_waiting"]("q") is True
+    assert answered == ["q"]
+    # `None` is how a headless run keeps killing on the limit -- `tools` reads
+    # it as "nobody can be asked", which is not the same as a refusing default.
+    assert chat.HEADLESS.keep_waiting is None
 
 
 def test_pressing_enter_accepts_the_current_directory(tmp_path):
@@ -4022,3 +4376,408 @@ def test_the_stop_line_is_still_said_once(tmp_path):
 
     whole = "\n".join(said)
     assert whole.count("reached the 24-step limit") == 1
+
+
+# ---------------------------------------------------------------------------
+# The directory prompt offers the directory the task names
+#
+# It defaulted to `Path.cwd()` and nothing looked at the task, so a conversation
+# started in a home directory offered the home directory, the user pressed Enter
+# -- which is what happens -- and the agent was put one level *above* the
+# project the task was about. Every command it ran then had to spell out an
+# absolute path, which is the only place a mistyped root can come from.
+# ---------------------------------------------------------------------------
+
+
+def test_the_task_s_own_directory_becomes_the_default(tmp_path):
+    project = tmp_path / "escalation-timer"
+    project.mkdir()
+    asked = []
+    session = chat.Session(system="SYS", path=tmp_path / "c.jsonl")
+    terminal = chat.Terminal(
+        write=lambda _t: None, ask=lambda q: asked.append(q) or ""
+    )
+
+    chosen = chat.project_directory(
+        session, terminal, f"verify the timer at {project}"
+    )
+
+    # Pressing Enter -- the step actually taken -- lands in the project.
+    assert chosen == str(project.resolve())
+    assert str(project) in asked[0]
+
+
+# ---------------------------------------------------------------------------
+# A bare project name is offered too
+#
+# The rule above only recognises a token with a separator in it, and nobody
+# types one. Measured after it shipped:
+#
+#     'fix the build in escalation-timer'                 ->  nothing
+#     'fix the build in C:/Users/nvps7/escalation-timer'  ->  the project
+#
+# So a run was rooted at C:\Users\nvps7 and spent four of its 24 steps
+# resolving src/lib/... to C:\Users\nvps7\src\lib\... before the cap ended
+# it. A fix that covered the phrasing it was tested with and not the phrasing
+# people use.
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def node_project(tmp_path):
+    """A base shaped like the project this rule was written for.
+
+    Listing the real one gave `.next`, `node_modules`, `out`, `public`, `src`,
+    plus the generic names this repo has. Built here rather than depended on, so
+    none of these tests reads this machine's directories.
+
+    The marker files are the point of most of what follows: `escalation-timer`
+    and `release-2` are projects, `majordomo` is one, and the structural
+    directories are not. `.next` gets a `package.json` because the real one has
+    one -- Next.js writes it -- which is why the project test cannot be what
+    declines a build cache.
+    """
+    for name in (
+        "escalation-timer",
+        "escalation-timer/src",
+        "majordomo",
+        "majordomo/majordomo",
+        "build",
+        "tests",
+        "docs",
+        ".next",
+        "node_modules",
+        "out",
+        "src",
+        "-p",
+        "release-2",
+        "notes",
+    ):
+        (tmp_path / name).mkdir(parents=True, exist_ok=True)
+    for marker in (
+        "escalation-timer/package.json",
+        "escalation-timer/.git",
+        "release-2/pyproject.toml",
+        "majordomo/pyproject.toml",
+        ".next/package.json",
+    ):
+        (tmp_path / marker).write_text("{}", encoding="utf-8")
+    (tmp_path / "audio.ts").write_text("x", encoding="utf-8")
+    return tmp_path
+
+
+def test_the_bare_name_the_measured_run_used_is_found(node_project):
+    """The case this exists for, in the words it was typed in."""
+    assert chat.child_named_in(
+        "fix the build in escalation-timer", node_project
+    ) == str((node_project / "escalation-timer").resolve())
+
+
+def test_a_name_shaped_like_a_name_needs_no_locative_word(node_project):
+    """"fix the escalation-timer build" names the project without a preposition
+    anywhere, and a hyphen is not something English words have."""
+    assert chat.child_named_in(
+        "fix the escalation-timer build", node_project
+    ) == str((node_project / "escalation-timer").resolve())
+
+
+def test_a_digit_is_enough_shape(node_project):
+    """`release-2` would qualify on the hyphen; the digit test is what carries a
+    name like `v2` that has no punctuation at all."""
+    assert chat.child_named_in("cut release-2", node_project) == str(
+        (node_project / "release-2").resolve()
+    )
+
+
+def test_a_plain_word_project_needs_the_locative_word(node_project):
+    """The two halves of the gate, pinned separately so neither can be dropped
+    silently. `majordomo` is indistinguishable from prose by shape, so the only
+    thing that can recognise it is the user having said *where*."""
+    assert chat.child_named_in("fix the build in majordomo", node_project) == str(
+        (node_project / "majordomo").resolve()
+    )
+    assert chat.child_named_in("fix the majordomo build", node_project) == ""
+
+
+@pytest.mark.parametrize(
+    "task",
+    [
+        "fix the build",
+        "run the tests",
+        "update the docs",
+        "the build is broken again",
+    ],
+)
+def test_prose_about_a_generic_directory_is_not_a_place(task, node_project):
+    """The regression test for the ungated version. Measured in this repo:
+    `build`, `tests` and `docs` are all real directories, so an ungated rule
+    turns "fix the build" into `majordomo\build` and roots the agent inside a
+    build artefact."""
+    assert chat.child_named_in(task, node_project) == ""
+
+
+@pytest.mark.parametrize(
+    "task",
+    [
+        "delete .next and rebuild",
+        "clear node_modules and reinstall",
+    ],
+)
+def test_the_two_sentences_a_next_js_session_is_made_of(task, node_project):
+    """Both are identifier-shaped and both are real children of the project this
+    rule was written for, so the shape test alone would root the agent in a
+    build cache or a dependency tree on exactly the project that motivated it.
+    One is declined by its first character, the other by name."""
+    assert chat.child_named_in(task, node_project) == ""
+
+
+def test_a_flag_is_not_a_directory_name(node_project):
+    """`-p` is a real directory in the home directory on this machine, which is
+    how this guard was found rather than imagined."""
+    assert chat.child_named_in("run it with -p", node_project) == ""
+
+
+@pytest.mark.parametrize(
+    "task, offered",
+    [
+        ("add a test in tests", ""),
+        ("update the docs in docs", ""),
+        ("fix the error in build", ""),
+        ("work in out", ""),
+        ("work in src", ""),
+        ("work in notes", ""),
+    ],
+)
+def test_a_locative_word_does_not_promote_a_structural_directory(
+    task, offered, node_project
+):
+    """The hole in the first version. `_looks_like_a_name` declines `tests`,
+    `docs` and `build` -- and the locative half readmitted all three with no
+    check at all, because "in X" is the ordinary way to say where *in* a project
+    something is, not which project."""
+    assert chat.child_named_in(task, node_project) == offered
+
+
+def test_the_package_directory_is_not_the_project(node_project):
+    """The sharp one, and the reason the fix is a question about disk rather
+    than a longer list of names. "fix the build in majordomo" is the phrasing
+    that works from a home directory; run from *inside* the repo it offered
+    `majordomo\\majordomo`, the package directory -- no `pyproject.toml`, no
+    tests, no README. `Path.cwd()` was already right there, so the rule turned a
+    correct default into a wrong one."""
+    inside_the_repo = node_project / "majordomo"
+
+    assert chat.child_named_in("fix the build in majordomo", inside_the_repo) == ""
+    # From one level up it is the project, and still offered.
+    assert chat.child_named_in("fix the build in majordomo", node_project) == str(
+        inside_the_repo.resolve()
+    )
+
+
+def test_a_build_cache_is_not_a_project_however_it_is_named(node_project):
+    """`.next` ships a `package.json` -- measured on the real one, which the
+    marker test alone therefore accepts. The first-character rule is what
+    declines it, and it has to apply to *both* halves of the gate for that to
+    hold when the user writes "in"."""
+    assert (node_project / ".next" / "package.json").exists()
+    assert chat.child_named_in("delete .next and rebuild", node_project) == ""
+    assert chat.child_named_in("look in .next", node_project) == ""
+
+
+def test_a_dependency_tree_is_declined_without_being_named(node_project):
+    """What replaced the name list: `node_modules` has no marker file, so the
+    question asked of disk answers this one too. One rule, nothing to maintain,
+    and the same answer for the next directory nobody thought of."""
+    assert not hasattr(chat, "_NEVER_THE_PROJECT")
+    assert chat.child_named_in("clear node_modules and reinstall", node_project) == ""
+    assert chat.child_named_in("look in node_modules", node_project) == ""
+
+
+def test_a_spelled_out_relative_path_is_not_second_guessed(node_project):
+    """`escalation-timer/src` has no marker and is still honoured. The project
+    test exists to resolve an ambiguity, and a path somebody typed a separator
+    into has none left -- `directory_named_in` honours an absolute path on the
+    same grounds."""
+    assert not chat._looks_like_a_project_root(node_project / "escalation-timer" / "src")
+    assert chat.child_named_in(
+        "work in escalation-timer/src", node_project
+    ) == str((node_project / "escalation-timer" / "src").resolve())
+
+
+def test_a_file_is_not_a_directory(node_project):
+    """The same `is_dir` policy the absolute rule and `project_directory` use."""
+    assert chat.child_named_in("fix the bug in audio.ts", node_project) == ""
+
+
+def test_a_name_that_is_not_there_is_not_offered(node_project):
+    assert chat.child_named_in("work in soundscape", node_project) == ""
+
+
+@pytest.mark.parametrize("task", ["work in .", "work in ..", "work in ../sibling"])
+def test_the_offer_cannot_leave_the_directory_it_starts_in(task, node_project):
+    """The safety property: this can only move the offer *into* a child of the
+    default it replaces. `.` is the default already and the rest are outside it
+    -- pointing elsewhere is the absolute rule's job."""
+    assert chat.child_named_in(task, node_project) == ""
+
+
+def test_an_absolute_token_is_left_to_the_other_rule(node_project, tmp_path):
+    """Joined onto the base it stays absolute, and containment then declines it.
+    The two rules cannot both claim one token."""
+    assert chat.child_named_in(f"work in {node_project}", node_project) == ""
+
+
+def test_a_relative_path_with_a_separator_resolves(node_project):
+    """`_ABSOLUTE_IN_TEXT` never matched one of these either, so this closes
+    that gap at no extra cost."""
+    assert chat.child_named_in(
+        "work in escalation-timer/src", node_project
+    ) == str((node_project / "escalation-timer" / "src").resolve())
+
+
+def test_the_longest_bare_name_wins(node_project):
+    """The same tie-break the absolute rule states, for the same reason: the
+    narrower one is the one meant."""
+    found = chat.child_named_in(
+        "copy from release-2 into escalation-timer/src", node_project
+    )
+
+    assert found == str((node_project / "escalation-timer" / "src").resolve())
+
+
+def test_sentence_punctuation_is_trimmed_from_a_bare_name(node_project):
+    assert chat.child_named_in(
+        "work in escalation-timer, then build it.", node_project
+    ) == str((node_project / "escalation-timer").resolve())
+
+
+def test_a_spelled_out_path_beats_a_name_matched_against_the_directory(
+    node_project, monkeypatch
+):
+    """Precedence at the one call site: the user spelled one of them out."""
+    monkeypatch.chdir(node_project)
+    session = chat.Session(system="SYS", path=node_project / "c.jsonl")
+    asked = []
+    terminal = chat.Terminal(
+        write=lambda _t: None, ask=lambda q: asked.append(q) or ""
+    )
+    spelled = node_project / "majordomo"
+
+    chosen = chat.project_directory(
+        session, terminal, f"fix escalation-timer using {spelled}"
+    )
+
+    assert chosen == str(spelled.resolve())
+
+
+def test_the_prompt_offers_the_bare_name_and_enter_lands_there(
+    node_project, monkeypatch
+):
+    """End to end, because the measurable property is where the agent ends up --
+    and pressing Enter is the step actually taken."""
+    monkeypatch.chdir(node_project)
+    session = chat.Session(system="SYS", path=node_project / "c.jsonl")
+    asked = []
+    terminal = chat.Terminal(
+        write=lambda _t: None, ask=lambda q: asked.append(q) or ""
+    )
+
+    chosen = chat.project_directory(
+        session, terminal, "fix the build in escalation-timer"
+    )
+
+    assert chosen == str((node_project / "escalation-timer").resolve())
+    assert "escalation-timer" in asked[0]
+
+
+def test_a_task_naming_nothing_here_still_leaves_the_default_alone(
+    node_project, monkeypatch
+):
+    """Two rules now, and neither may add a failure mode to the plain case."""
+    monkeypatch.chdir(node_project)
+    session = chat.Session(system="SYS", path=node_project / "c.jsonl")
+
+    assert chat.project_directory(session, chat.HEADLESS, "tidy up") == str(
+        node_project.resolve()
+    )
+
+
+def test_a_task_naming_a_file_does_not_redirect_the_root(tmp_path):
+    """One `is_dir` covers it, the same policy `project_directory` already uses
+    for what the user types."""
+    source = tmp_path / "audio.ts"
+    source.write_text("x", encoding="utf-8")
+
+    assert chat.directory_named_in(f"fix the bug in {source}") == ""
+
+
+def test_the_longest_directory_in_the_task_wins(tmp_path):
+    """Both can appear in one sentence, and the narrower one is the one meant."""
+    inner = tmp_path / "project"
+    inner.mkdir()
+
+    found = chat.directory_named_in(f"look at {tmp_path} and {inner}")
+
+    assert found == str(inner.resolve())
+
+
+def test_a_task_naming_no_directory_leaves_the_default_alone(tmp_path):
+    """This widens a default; it must not add a failure mode."""
+    session = chat.Session(system="SYS", path=tmp_path / "c.jsonl")
+
+    assert chat.directory_named_in("no paths here, just words and/or slashes") == ""
+    assert chat.project_directory(session, chat.HEADLESS, "tidy up") == str(
+        Path.cwd().resolve()
+    )
+
+
+@pytest.mark.parametrize(
+    "task",
+    [
+        "run the tests / lint the code",
+        "tidy up the src / tests split",
+        "what is in /?",
+        "read / and tell me",
+    ],
+)
+def test_a_bare_slash_in_prose_is_not_a_directory_the_task_names(task):
+    """A lone slash matches the pattern and `Path("/")` is a real directory --
+    on Windows it resolves to the current drive root. Offering it would root the
+    agent at the top of the filesystem on an ordinary phrasing, which is the
+    failure this function exists to prevent, only larger."""
+    assert chat.directory_named_in(task) == ""
+
+
+def test_the_prompt_does_not_offer_the_filesystem_root(tmp_path):
+    """The default must not be worse than the `Path.cwd()` one it replaced, and
+    `is_home` does not fire on a root, so nothing downstream would warn."""
+    asked = []
+    session = chat.Session(system="SYS", path=tmp_path / "c.jsonl")
+    terminal = chat.Terminal(
+        write=lambda _t: None, ask=lambda q: asked.append(q) or ""
+    )
+
+    chosen = chat.project_directory(session, terminal, "run the tests / lint")
+
+    # The directory, in the message. This failed once in a full run and could
+    # not be reproduced in sixteen more; "chosen == cwd" denied a value without
+    # naming it, so there was nothing to tell the two candidate causes apart.
+    # `None` means `project_directory` gave up after `MAX_DIRECTORY_ATTEMPTS`,
+    # which is what a leaked `chdir` into a cleaned-up `tmp_path` would do and
+    # has nothing to do with the naming rules; a directory means one of the two
+    # rules matched something, which is what the test is actually about.
+    assert chosen == str(Path.cwd().resolve()), (chosen, Path.cwd())
+    assert str(Path.cwd().resolve()) in asked[0]
+
+
+def test_a_directory_that_does_not_exist_is_not_offered(tmp_path):
+    assert chat.directory_named_in(f"work in {tmp_path / 'absent'}") == ""
+
+
+def test_trailing_sentence_punctuation_is_not_part_of_the_path(tmp_path):
+    project = tmp_path / "app"
+    project.mkdir()
+
+    assert chat.directory_named_in(f"build {project}, then test it.") == str(
+        project.resolve()
+    )

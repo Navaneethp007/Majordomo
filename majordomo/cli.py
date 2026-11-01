@@ -590,16 +590,29 @@ def ask(question: str) -> str:
 
 
 def terminal():
-    """The real console, wired into ``chat``'s three callables.
+    """The real console, wired into ``chat``'s callables.
 
     `chat` used to import ``safe_print`` and ``confirm_action`` from here, which
     pointed the dependency the wrong way round — the conversation depending on
-    the command line rather than the other way about. Handing it these three
+    the command line rather than the other way about. Handing it these in
     instead leaves `chat` importable without a console at all.
     """
     from majordomo.chat import Terminal
 
-    return Terminal(write=safe_print, ask=ask, confirm=confirm_action)
+    # A `Gate` rather than `confirm_action`, so one approval can cover a program
+    # for the rest of a task and a declined call is not asked about twice.
+    # `chat.run_agent` calls `forget()` on it at the top of every run.
+    #
+    # `keep_waiting` is guarded by the same predicate `cmd_do` uses and for the
+    # same reason it gives: a pipe has nobody to ask, and asking it anyway would
+    # consume the next line of a scripted session as the answer. `None` is
+    # `tools`' "kill on the limit", which is the right behaviour there.
+    return Terminal(
+        write=safe_print,
+        ask=ask,
+        confirm=Gate(),
+        keep_waiting=_asked_at_the_terminal if stdin_is_interactive() else None,
+    )
 
 
 def _posts_publicly(name: str, arguments: dict) -> bool:
@@ -642,12 +655,73 @@ def _approve_everything(name: str, arguments: dict) -> bool:
     return True
 
 
-def confirm_action(name: str, arguments: dict) -> bool:
-    """Show what is about to happen and ask. The safety gate, at the terminal.
+def _asked_at_the_terminal(question: str) -> bool:
+    """Answer a question ``tools`` composed, at the console. Both entry points.
+
+    ── WHY ``KeyboardInterrupt`` IS CAUGHT HERE ─────────────────────────────
+    ``ask`` propagates it by design and says why — *"what an interrupt should
+    abort differs by caller, so the callers decide"*. This caller decides, and
+    the one thing Ctrl+C can mean at this prompt is **stop waiting**. Letting it
+    through was measured: it escaped ``_run_command`` before the kill, so the
+    process tree survived holding the pipes — the exact failure the tree kill
+    exists to fix — and nothing on the way out caught it either, so a `mj chat`
+    run lost its outcome, its report and both turns after the user had already
+    spent approvals on it. ``read_line``'s docstring has the rule in almost
+    these words: "stop listening" must not mean "goodbye", and neither must
+    "stop waiting".
+
+    ``mj chat`` is handed this too, as ``Terminal.keep_waiting``, rather than a
+    lambda over ``Terminal.yes``: this question arrives unpredictably, and
+    reading stdin for it in a piped session answers it with the next scripted
+    message and eats that message. One function, one guard, both paths.
+    Anything but yes is no, as everywhere else.
+
+    ``UnicodeEncodeError`` is in the tuple because a prompt is encoded with the
+    console's codepage: an em dash in ``tools.STILL_RUNNING`` raised here on
+    ``cp437`` and escaped past the kill, the same orphaned process tree the
+    ``KeyboardInterrupt`` guard had just been written for. The string is ASCII
+    now and ``_wait_out_the_limit`` treats any failure as a no, so this is the
+    third layer and the one that still prints the newline.
+    """
+    try:
+        return input(f"  {question}").strip().lower() in ("y", "yes")
+    except (EOFError, KeyboardInterrupt, UnicodeEncodeError):
+        safe_print("")
+        return False
+
+
+def _what_an_always_would_cover(name: str, arguments: dict) -> str:
+    """What ``a`` would approve for the rest of this run, or "".
+
+    Only ``run_command`` has anything. A write or a ``github`` call has nothing
+    to generalise over, and offering a third option that then behaves exactly
+    like ``y`` is worse than not offering it.
+
+    ``tools._approval_key`` decides what counts — the program *and* the
+    directory it was to run in — and returns "" for a line that chains more than
+    one command, so a chained line is always shown and the prompt for it never
+    offers ``a`` in the first place. The value is a key, never shown to anybody;
+    ``tools`` owns what a command is and this owns what a terminal looks like.
+    """
+    if name != "run_command":
+        return ""
+    from majordomo import tools
+
+    command = arguments.get("command")
+    return tools._approval_key(command) if isinstance(command, str) else ""
+
+
+def _ask_to_allow(name: str, arguments: dict, offer_always: bool = False) -> str:
+    """Show what is about to happen and ask. The answer, as typed.
 
     Shows the *content* of a write and the whole command for a run — approving
     something you cannot see is not approval. Defaults to no: a stray Enter
-    should decline, not authorise a change to your files.
+    should decline, not authorise a change to your files, and so does any letter
+    this does not recognise.
+
+    Returns the raw answer rather than a bool because there are three of them
+    now; ``Gate`` is the only caller that cares about the third, and
+    ``confirm_action`` is the two-answer form.
     """
     from majordomo import tools
 
@@ -673,12 +747,97 @@ def confirm_action(name: str, arguments: dict) -> bool:
         )
         raise SystemExit(1)
 
+    options = "[y/N/a]" if offer_always else "[y/N]"
     try:
-        answer = input("  allow this? [y/N] ").strip().lower()
+        return input(f"  allow this? {options} ").strip().lower()
     except (EOFError, KeyboardInterrupt):
         safe_print("")
+        return "n"
+
+
+def confirm_action(name: str, arguments: dict) -> bool:
+    """The safety gate for one call, with no memory of any other. ``y`` or no.
+
+    Kept beside ``Gate`` because it is the whole of the gate's behaviour minus
+    the remembering, which is what most callers want and what every test that
+    is about the *prompt* rather than about a run should be using.
+    """
+    return _ask_to_allow(name, arguments) in ("y", "yes")
+
+
+class Gate:
+    """``confirm_action`` that remembers what you said, for one agent run.
+
+    ── WHY THE MEMORY LIVES HERE AND NOT IN ``agent`` ───────────────────────
+    ``_run_one`` is handed ``(call, project, confirm, write, handlers)`` and has
+    no view of the run at all — no step list, no outcome. Putting the memory
+    there would mean threading the run's history into the one function that is
+    deliberately ignorant of it. Putting it here needs nothing: this *is* the
+    only real gate in the package, reached by ``mj do`` and, through
+    ``terminal()``, by ``mj chat``.
+
+    So ``agent`` is untouched by this, ``confirm`` stays
+    ``Callable[[str, dict], bool]`` as ``chat.Terminal`` declares, and ``Step``
+    semantics are unchanged: an ``a`` produces ``gated=True, approved=True``
+    exactly as a ``y`` does, so ``changed_anything`` and ``digest``'s decline
+    count keep working without being told anything.
+
+    ── WHAT THE TWO HALVES COST, MEASURED ───────────────────────────────────
+    From the run this exists for — eight approval prompts for two commands:
+    `npm install`, `timeout 60 npm install` twice, `npm install
+    --legacy-peer-deps`, then `npm run build` four times.
+
+    ``a`` is keyed on the program *and the directory it was to run in*, and
+    would have answered five of those eight. Auto-declining a call already refused would have answered two. The
+    cheap-sounding half is the smaller half, which is worth knowing before
+    anyone implements only one of them.
+
+    ── AND WHY THEY ARE NOT SYMMETRICAL ─────────────────────────────────────
+    An ``a`` generalises to a program because the user chose to generalise it. A
+    decline does not, and is matched on the exact arguments: widening a refusal
+    would block commands nobody refused, and deciding that two shell lines "are
+    the same" is a second definition of what a command is — the kind of second
+    encoding this package keeps paying for.
+    """
+
+    def __init__(self) -> None:
+        self._allowed: set[str] = set()
+        self._declined: set[str] = set()
+
+    def forget(self) -> None:
+        """Start a new run. Called by ``chat.run_agent``.
+
+        One run, not one conversation, because ``terminal()`` is built once per
+        `mj chat` session: without this, a decline in one task would silently
+        block an unrelated later one and an ``a`` would grant a program for the
+        evening. ``mj do`` is one run per process and never needs it.
+        """
+        self._allowed.clear()
+        self._declined.clear()
+
+    def __call__(self, name: str, arguments: dict) -> bool:
+        # `repr` of the sorted items rather than `json.dumps`, to keep this
+        # module's import list where it is. Sorting compares keys only -- they
+        # are unique strings -- so an unorderable value cannot raise here.
+        key = f"{name} {sorted(arguments.items())!r}"
+        if key in self._declined:
+            # Said, rather than done silently: the user declined this once and
+            # is owed the reason their agent has stopped getting things.
+            safe_print("  · declined already — not asking again")
+            return False
+
+        allowed = _what_an_always_would_cover(name, arguments)
+        if allowed and allowed in self._allowed:
+            return True
+
+        answer = _ask_to_allow(name, arguments, offer_always=bool(allowed))
+        if answer == "a" and allowed:
+            self._allowed.add(allowed)
+            return True
+        if answer in ("y", "yes"):
+            return True
+        self._declined.add(key)
         return False
-    return answer in ("y", "yes")
 
 
 def cmd_do(args) -> None:
@@ -712,7 +871,14 @@ def cmd_do(args) -> None:
             "change anything in it."
         )
 
-    confirm = _approve_everything if args.yes else confirm_action
+    confirm = _approve_everything if args.yes else Gate()
+
+    # `--yes` deliberately does not extend a timeout. It means "approve without
+    # asking", and a scripted run that waits on a hung command forever is a
+    # worse failure than one that stops; a pipe has nobody to ask either way.
+    keep_waiting = None
+    if not args.yes and stdin_is_interactive():
+        keep_waiting = _asked_at_the_terminal
 
     if args.yes:
         print(
@@ -724,7 +890,14 @@ def cmd_do(args) -> None:
     from majordomo.llm import MissingApiKey
 
     try:
-        outcome = agent.run(task, config, root=root, confirm=confirm, write=safe_print)
+        outcome = agent.run(
+            task,
+            config,
+            root=root,
+            confirm=confirm,
+            write=safe_print,
+            keep_waiting=keep_waiting,
+        )
     except MissingApiKey as exc:
         # agent.run swallows LLMError so a half-finished task keeps its trail,
         # but a missing key is unrecoverable and identical on every retry —

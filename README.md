@@ -433,10 +433,10 @@ What it may do without asking is the interesting part, because it is not simply 
 | | |
 |---|---|
 | runs freely | read, list, grep · `git status`, `log`, `diff --stat`, branch listings · `gh pr view`, `pr list`, `issue view`, and `gh api` for GET of a *named path* |
-| shown and confirmed | write, edit, delete, any shell command · `git commit`, `add`, `checkout`, `push` · **and git commands that print file contents** — `show`, bare `diff`, anything with `-p` |
-| stopped on a timer | any command past `brain.agent_command_timeout` (120s), killed with everything it started — raise it for slow installs, and do not start servers with it |
+| shown and confirmed | write, edit, delete, any shell command · `git commit`, `add`, `checkout`, `push` · **and git commands that print file contents** — `show`, bare `diff`, anything with `-p` · answer `a` and that *program* needs no further approval this task |
+| asked about again | any command past `brain.agent_command_timeout` (120s) — it is still running while you decide, so `y` waits another two minutes and `n` stops it and keeps what it printed |
 | stopped on a budget | any task past `brain.agent_max_steps` (24 model calls); the run reports how many it used |
-| refused outright | credential files, however they are reached · force-pushing · `gh auth`, `gh secret` |
+| refused outright | credential files, however they are reached · force-pushing · `gh auth`, `gh secret` · a command opening with `cd` to a directory that is not there · **a command that only lists** — `ls`, `dir`, `tree` on their own, which `list_files` does for free |
 
 Two of those rows are worth the explanation — and one thing about the first row is worth
 saying out loud, because the agent cannot read this file: **the free tools are the ones to
@@ -452,6 +452,68 @@ and now exported nothing, which is a worse error than the one it was sent to fix
 project was not a git repository. So `delete_file` exists, takes one file and never a
 directory, and `write_file` refuses to write an empty string over a file that is not empty.
 Four approvals used to turn a fixable problem into an unrecoverable one.
+
+**The agent is told what is in the project before it asks.** It used to be given the
+project's path and nothing about its contents, so its first move had to be a discovery
+call — and measured, those calls went to the shell: `ls .`, then `ls -la`, then
+`dir /s /a`, one model call and one approval each. The briefing now carries the file list
+itself, so there is nothing to look around for. Under about 2,500 characters it is every
+file in the project; above that it is the top level, labelled as such, and never a
+truncated slice of the first — a listing that does not say it is partial is how a model
+ends up confidently describing the wrong project. Build caches are left out of it, and out
+of `list_files` and `grep` as well: measured on one Next.js app, `.next` was 81 of 126
+lines and 69% of everything the agent was shown about the project whose build it had been
+asked to fix.
+
+**A command that only lists is refused, and says what to use instead.** `ls`, `dir` and
+`tree` on their own — `list_files` returns the same thing for free, so the obvious spelling
+stops costing you an approval. It is narrow on purpose: `ls -la && npm test` is two
+commands and you still see the whole line, and `ls -R > tree.txt` writes a file, so neither
+is touched. This is a redirect rather than a wall — `cmd /c dir` and a dozen other
+spellings reach the same listing and none is caught. What it buys is that the spelling a
+model actually reaches for points at the tool instead.
+
+**A command that cannot work does not cost you an approval.** Asked to look at a
+project, an agent ran `cd "C:\\Users\\nvs7\\..."` — one character missing from a
+path it had retyped itself. The shell stops at a failed `cd`, so nothing after it
+runs; but the prompt had already been spent, and the eleven commands it took to
+find the right directory spent eleven more. So a leading `cd` to a path that is
+not there is refused before you are asked, and the refusal names the project
+directory — pointing out the difference when the two are nearly the same, which
+is what a mistyped root looks like. `run_command` already starts in the project
+directory, so it never needs one.
+
+**The directory it offers is the one your request names.** `mj` asks where the
+agent should work and used to suggest wherever it happened to be running. If
+what you asked about names a directory, that is suggested instead, so pressing
+Enter puts the agent *in* the project rather than above it — and nothing has
+to type out an absolute path at all. A bare project name counts: "fix the build
+in escalation-timer" and "fix the escalation-timer build" both find it, in the
+directory `mj` is running from. A bare name has to name a *project* — something
+with a `package.json`, a `pyproject.toml`, a `.git` and so on — so "fix the
+build", "run the tests" and "add a test in tests" all leave the default alone
+even in a repo that has `build/` and `tests/`, and `node_modules` and `.next`
+are never offered. A path you spell out is taken as you wrote it.
+
+**A command that is still working is asked about, not killed — and one approval can
+cover a program.** Asked to install and build a Next.js project, an agent spent eight
+approvals on two commands. `npm install` outran the two-minute limit, so it tried
+`timeout 60 npm install` twice — on cmd.exe `timeout` is a *sleep* with different syntax —
+then `--legacy-peer-deps`, then the same `npm run build` four times, twice after being
+refused. Three things were wrong and all three are fixed. The limit now asks whether to
+keep waiting, because the command is still running while you decide and you know whether
+an install is progressing. Answering `a` instead of `y` approves that *program* for the
+rest of the task *in the directory you were shown*, so one `npm` approval covers the build
+but not an `npm run` somewhere else; a line that chains more than one command is always
+shown, however familiar its first word. And a command you have already refused is not put
+in front of you a second time. Ctrl+C at the waiting question means "stop waiting" — it
+stops the command, not the conversation.
+
+**What a killed command printed is kept.** The drain that closed the pipes after the kill
+threw its own output away, so a build that spent two minutes emitting a compiler error
+returned that error to nobody — which is most of why that agent kept changing the command
+rather than the approach. The output now comes back, labelled partial, keeping the end
+rather than the beginning, because that is where a failure says what went wrong.
 
 **Content-printing git commands are gated even though they only read.** `read_file`
 refuses `.env` outright — a read means the contents reach a model provider, and a leaked

@@ -164,6 +164,44 @@ def _trim_failures(target: Path) -> None:
         pass
 
 
+def as_text(value: object) -> str:
+    """A provider's ``content`` field as text that can survive being stored.
+
+    Two rules, in one place because there were four copies of the first and
+    nowhere holding the second.
+
+    **Not a string is empty.** Free-tier models return ``content: null`` on a
+    filtered or empty completion, which used to push an ``AttributeError`` up
+    through the agent loop.
+
+    **A lone surrogate is replaced.** ``json.loads`` turns a ``\\ud83d`` escape
+    into a real lone surrogate, so a reply can carry one with no console
+    anywhere near it — and nothing downstream can encode one. The request body
+    raises ``UnicodeEncodeError: surrogates not allowed``, and so does
+    ``session.save``, which writes with ``ensure_ascii=False``. One broken
+    escape in one reply therefore makes a conversation **unsendable and
+    unsaveable from then on**, which is as close to unrecoverable as this
+    program gets:
+
+        the model call failed: ... ('utf-8' codec can't encode characters in
+        position 36585-36586: surrogates not allowed)
+        [your message was not sent]
+
+    Replaced rather than refused, and that direction is deliberate: a glyph
+    turning into ``?`` is a cosmetic loss, while a turn nobody can send or save
+    takes the conversation with it. The same trade ``cli.safe_print`` makes for
+    the console, and ``keys`` makes for the line being typed — this is the third
+    place the rule is needed and the first where losing is permanent.
+    """
+    if not isinstance(value, str):
+        return ""
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return value.encode("utf-8", errors="replace").decode("utf-8")
+    return value
+
+
 def headline_of(exc: Exception) -> str:
     """The one-line form of a failure, whatever kind of failure it is.
 
@@ -742,8 +780,7 @@ def _finished_reply(
             # a continuation answered with one instead of the rest of the
             # sentence. Both stop here; the agent loop takes the call next step.
             break
-        content = message.get("content")
-        text = content if isinstance(content, str) else ""
+        text = as_text(message.get("content"))
         if str(raw.get("finish_reason") or "") != "length" or not text:
             break
         pieces.append(text)
@@ -758,8 +795,7 @@ def _finished_reply(
     # itself as truncated. Any tool calls on that last response are kept: the
     # prose is narration and the call is work, and the agent wants both.
     final = raw.get("message") or {}
-    tail = final.get("content")
-    pieces.append(tail if isinstance(tail, str) else "")
+    pieces.append(as_text(final.get("content")))
     return {**raw, "message": {**final, "content": "".join(pieces)}}
 
 
@@ -819,9 +855,8 @@ def complete_with_tools(
             )
         )
 
-    content = message.get("content")
     return Reply(
-        text=content if isinstance(content, str) else "",
+        text=as_text(message.get("content")),
         tool_calls=calls,
         raw=_sendable(message, broken),
         finish_reason=str(raw.get("finish_reason") or ""),
@@ -829,7 +864,12 @@ def complete_with_tools(
 
 
 def _sendable(message: dict, broken: set[int]) -> dict:
-    """``message``, with any unparseable tool arguments made valid to echo back.
+    """``message``, repaired just enough that the next request can echo it back.
+
+    Two faults, both of which poison every later request in the run — primary
+    and fallback alike, because each validates the whole conversation. They are
+    here together because the answer to both is the same: copy the message and
+    replace one string, rather than rebuild it.
 
     ── WHAT THIS IS FOR ─────────────────────────────────────────────────────
     A conversation that poisons itself. Measured on 2026-10-23: the agent wrote
@@ -864,20 +904,63 @@ def _sendable(message: dict, broken: set[int]) -> dict:
     for the handler, and the tool result tells the model what was wrong. So the
     model gets its correction *and* a conversation it can still send, which is
     what the comment above has always said it wanted.
-    """
-    if not broken:
-        return message
 
+    ── AND ARGUMENTS THAT PARSE BUT CANNOT BE ENCODED ───────────────────────
+    The second fault, found by review after `as_text` was written for the first
+    half of it. A lone surrogate in an arguments blob is **valid JSON**, so
+    ``json.loads`` succeeds, ``broken`` stays empty, and until this it was
+    echoed back untouched:
+
+        arguments  '{"path": "a.txt", "content": "\ud83d"}'
+        parses     {'path': 'a.txt', 'content': '\ud83d'}
+        next body  UnicodeEncodeError: 'utf-8' codec can't encode character
+                   '\ud83d' in position 230: surrogates not allowed
+
+    httpx sends the body as ``json_dumps(json, ensure_ascii=False).encode(
+    "utf-8")`` — read from the installed 0.28.1, not assumed — so the request
+    cannot be built at all. That is the error quoted in `as_text`'s own
+    docstring, arriving through the field *beside* the one it guards: `as_text`
+    cleans ``Reply.text``, and `agent.run` appends ``reply.raw``.
+
+    ``content`` is scrubbed here as well, for the same reason and not the same
+    one as `as_text`: that call produces the text the program reads, this one
+    produces the dict the provider is sent. A ``content`` of ``None`` is left as
+    ``None`` rather than becoming ``""``, because the echo is meant to be
+    verbatim and a provider that sent null is entitled to get it back.
+
+    Tool *results* need none of this: ``tools.py`` decodes every read with
+    ``errors="replace"``, so no surrogate enters from the filesystem.
+    """
     original = message.get("tool_calls") or []
     repaired = []
+    changed = False
     for index, call in enumerate(original):
-        if index not in broken:
+        arguments = (call.get("function") or {}).get("arguments")
+        if index in broken:
+            replacement = "{}"
+        elif isinstance(arguments, str) and as_text(arguments) != arguments:
+            replacement = as_text(arguments)
+        else:
             repaired.append(call)
             continue
-        function = dict(call.get("function") or {})
-        function["arguments"] = "{}"
+        function = {**(call.get("function") or {}), "arguments": replacement}
         repaired.append({**call, "function": function})
-    return {**message, "tool_calls": repaired}
+        changed = True
+
+    content = message.get("content")
+    scrubbed = as_text(content) if isinstance(content, str) else content
+
+    if not changed and scrubbed == content:
+        # The overwhelmingly common case, and the one the verbatim contract is
+        # about: the same object, not a copy of it.
+        return message
+
+    patched = dict(message)
+    if changed:
+        patched["tool_calls"] = repaired
+    if scrubbed != content:
+        patched["content"] = scrubbed
+    return patched
 
 
 def complete(messages: list[dict], brain: BrainConfig, model: str) -> str:
@@ -966,13 +1049,9 @@ def complete_detailed(
 
     for _attempt in range(MAX_CONTINUATIONS + 1):
         choice = _request(conversation, brain, model, {})
-        content = (choice.get("message") or {}).get("content")
-        # Free-tier models return `content: null` on a filtered or empty
-        # completion. Returning that verbatim pushed an AttributeError up
-        # through callers that only guard against LLMError — a single null
-        # answer took down the whole briefing rather than degrading one source.
-        # Normalising here covers every caller at once.
-        text = content if isinstance(content, str) else ""
+        # `as_text` holds the null rule this comment used to carry, plus the
+        # one nobody had written down: see there.
+        text = as_text((choice.get("message") or {}).get("content"))
         finish = str(choice.get("finish_reason") or "")
         pieces.append(text)
 

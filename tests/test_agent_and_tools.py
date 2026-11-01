@@ -18,7 +18,7 @@ from unittest import mock
 
 import pytest
 
-from majordomo import agent, tools
+from majordomo import agent, markers, tools
 from majordomo import config as config_module
 from majordomo.llm import LLMError, Reply, ToolCall
 
@@ -361,6 +361,21 @@ def _slow(seconds: float) -> str:
     return f'"{sys.executable}" -c "import time; time.sleep({seconds})"'
 
 
+def _noisy_then_slow(seconds: float, out: str = "LINE-ONE", err: str = "LINE-ERR") -> str:
+    """Prints, flushes, then outlives its limit. For the partial-output tests.
+
+    The flush matters: what the kill leaves behind is what reached the pipe, and
+    anything the child buffered is gone -- which is the honest limit of Part 1
+    and the reason the no-output case is tested too.
+    """
+    return (
+        f'"{sys.executable}" -c "'
+        f"import time,sys; print('{out}'); sys.stdout.flush(); "
+        f"print('{err}', file=sys.stderr); sys.stderr.flush(); "
+        f'time.sleep({seconds})"'
+    )
+
+
 def test_a_timed_out_command_says_whose_limit_it_was(project):
     """The whole point: not that it was stopped, but that the shell did not do
     it and no wrapper can undo it."""
@@ -411,9 +426,11 @@ def test_the_timeout_comes_from_the_config(project):
 def test_the_agent_runs_commands_with_the_configured_timeout(project):
     """Resolved in `agent.run` and handed down, the way `agent_shell` is."""
     seen = []
+    waiters = []
 
-    def spy(limit):
+    def spy(limit, keep_waiting=None):
         seen.append(limit)
+        waiters.append(keep_waiting)
         return lambda *_a, **_k: "exit code 0"
 
     with mock.patch.object(tools, "command_runner", spy):
@@ -430,6 +447,37 @@ def test_the_agent_runs_commands_with_the_configured_timeout(project):
             )
 
     assert seen == [321]
+    # And `keep_waiting` goes down the same path, defaulting to nobody to ask.
+    assert waiters == [None]
+
+
+def test_the_agent_hands_down_who_to_ask_about_waiting(project):
+    """The other half of the same wiring. `None` here is what makes a headless
+    run kill on the limit exactly as it always did."""
+    seen = []
+
+    def spy(limit, keep_waiting=None):
+        seen.append(keep_waiting)
+        return lambda *_a, **_k: "exit code 0"
+
+    def ask(_question):
+        return True
+
+    with mock.patch.object(tools, "command_runner", spy):
+        with mock.patch(
+            "majordomo.llm.complete_with_tools",
+            replies(tool_reply(call("run_command", command="echo hi")), final("ok")),
+        ):
+            agent.run(
+                "run it",
+                _config_with(agent_command_timeout=5),
+                root=project,
+                write=lambda *_: None,
+                confirm=agent.always_allow,
+                keep_waiting=ask,
+            )
+
+    assert seen == [ask]
 
 
 def test_the_model_cannot_set_its_own_timeout(project):
@@ -440,6 +488,178 @@ def test_the_model_cannot_set_its_own_timeout(project):
     out = runner(project, command=_slow(30), timeout=600)
 
     assert "exceeded 1s" in out
+
+
+def test_the_waiting_prompt_is_ascii_because_it_is_a_prompt(project):
+    """A prompt is encoded with the console's codepage, not written through
+    `safe_print`. This string held an em dash, and `cp437`, `cp850` and `cp932`
+    cannot encode U+2014 -- so `input()` raised `UnicodeEncodeError` out of
+    `_wait_out_the_limit` and past the kill, orphaning the process tree holding
+    the pipes. The same failure the `KeyboardInterrupt` guard had just been
+    written for, through a door nobody had tried."""
+    assert tools.STILL_RUNNING.isascii()
+    for codepage in ("cp437", "cp850", "cp932", "cp1252"):
+        tools.STILL_RUNNING.format(seconds=1).encode(codepage)
+
+
+def test_an_asker_that_raises_still_gets_the_command_killed(project):
+    """`_wait_out_the_limit` stopped enumerating what an asker can do. Twice now
+    a different exception has escaped it and left a command running, so whatever
+    it raises the answer is no and the caller kills the command."""
+
+    def cannot_be_asked(question):
+        raise UnicodeEncodeError("charmap", question, 0, 1, "nope")
+
+    out = tools.command_runner(1, cannot_be_asked)(project, command=_slow(30))
+
+    assert "exceeded 1s and was stopped by majordomo" in out
+
+
+def test_the_model_cannot_grant_itself_the_extension(project):
+    """The companion to the test above, and the stronger of the two: a model
+    that could reach `keep_waiting` could wave away the limit entirely."""
+    runner = tools.command_runner(1)
+    out = runner(project, command=_slow(30), keep_waiting=lambda _q: True)
+
+    assert "exceeded 1s" in out
+
+
+def test_the_message_names_the_one_remedy_that_exists(project):
+    """It used to say "run a smaller step", which for an install is not a thing
+    that exists -- the same defect as the `timeout` wrapper it warns about, one
+    layer up. The limit is a config value and not the model's to change, so the
+    sentence says whose it is."""
+    out = tools.command_runner(1)(project, command=_slow(30))
+
+    assert "brain.agent_command_timeout" in out
+    assert "smaller step" not in out
+
+
+def test_a_killed_command_keeps_what_it_printed(project):
+    """The drain after the kill discarded its own result, so a build that spent
+    120 seconds emitting a compiler error returned that error to nobody. Most of
+    why the measured run kept varying the command rather than the approach."""
+    out = tools.command_runner(1)(project, command=_noisy_then_slow(30))
+
+    assert "LINE-ONE" in out
+    assert "LINE-ERR" in out
+    # Labelled, because a half-written test summary must not read as a finished
+    # one -- and with no exit code, because there is not one to report.
+    assert "before it was stopped" in out
+    assert "exit code" not in out
+
+
+def test_a_killed_command_that_printed_nothing_says_only_what_it_knows(project):
+    """Anything the child buffered rather than flushed is gone, so empty is a
+    normal answer and the message has to read correctly without it."""
+    out = tools.command_runner(1)(project, command=_slow(30))
+
+    assert "exceeded 1s" in out
+    assert "before it was stopped" not in out
+
+
+def test_a_killed_command_keeps_the_tail_of_its_output(project):
+    """`_truncate` keeps the beginning, which is right for a file and wrong
+    here: whatever a killed build has to say is at the end of what it printed.
+    The one place that convention is inverted, deliberately."""
+    with mock.patch.object(tools, "MAX_RESULT_CHARS", 200):
+        out = tools._stopped_on_the_limit(
+            mock.Mock(communicate=lambda timeout: ("FIRST" + "x" * 500 + "LAST", "")),
+            7,
+        )
+
+    assert "LAST" in out
+    assert "FIRST" not in out
+    assert tools.was_truncated(out)
+
+
+def test_the_kept_output_obeys_the_one_cap_the_module_holds_to(project):
+    """Measured before the fix: 16,126 characters against a cap of 8,000,
+    because each stream was tail-kept separately and got the whole budget --
+    and this path can fire once per `keep_waiting` no. `_format_result` bounds
+    the joined text and so does this. `stderr` is last, so it is the half that
+    survives, which is the right half of a killed build to keep."""
+    out = tools._partial_output(b"A" * 9_000, b"B" * 9_000)
+
+    assert len(out) <= tools.MAX_RESULT_CHARS + len(tools.TRUNCATION_NOTICE) + 2
+    assert out.count(tools.TRUNCATION_NOTICE) == 1
+    assert "B" * 100 in out
+    assert "A" * 100 not in out
+
+
+def test_a_drain_that_hangs_does_not_take_the_run_with_it(project):
+    """`_kill_tree` is best effort by construction, so a grandchild that
+    survived `taskkill` would hang here. The message still arrives."""
+
+    def boom(timeout):
+        raise subprocess.TimeoutExpired("cmd", timeout)
+
+    out = tools._stopped_on_the_limit(mock.Mock(communicate=boom), 9)
+
+    assert "exceeded 9s" in out
+
+
+def test_waiting_longer_lets_a_command_finish(project):
+    """The fix. `npm install` has no smaller version, so the limit was a wall
+    rather than something the model could work with -- and the user, who is at
+    the prompt, knows whether it is progressing."""
+    asked = []
+
+    def keep_waiting(question):
+        asked.append(question)
+        return True
+
+    out = tools.command_runner(1, keep_waiting)(
+        project,
+        command=f'"{sys.executable}" -c "import time; time.sleep(2); print(\'DONE\')"',
+    )
+
+    assert "exit code 0" in out
+    assert "DONE" in out
+    assert "exceeded" not in out
+    assert asked, "the user was never asked"
+
+
+def test_the_question_is_about_waiting_and_counts_from_the_start(project):
+    """Cumulative, so somebody who keeps saying yes can see what it has cost.
+    A per-slice number would read as though no time had passed."""
+    asked = []
+    answers = iter([True, True, False])
+
+    out = tools.command_runner(1, lambda q: asked.append(q) or next(answers))(
+        project, command=_slow(30)
+    )
+
+    assert [q.strip() for q in asked] == [
+        "still running after 1s - keep waiting? [y/N]",
+        "still running after 2s - keep waiting? [y/N]",
+        "still running after 3s - keep waiting? [y/N]",
+    ]
+    # And the number in the message is the whole wait, not the last slice.
+    assert "exceeded 3s" in out
+
+
+def test_declining_to_wait_kills_it_as_before(project):
+    """A no is today's behaviour exactly, including the partial output."""
+    out = tools.command_runner(1, lambda _q: False)(
+        project, command=_noisy_then_slow(30)
+    )
+
+    assert "exceeded 1s" in out
+    assert "LINE-ONE" in out
+
+
+def test_nobody_to_ask_means_the_limit_still_bites(project):
+    """`None` is the default for `agent.run`, for `HEADLESS`, and for `--yes` --
+    three callers that must keep stopping rather than waiting forever."""
+    import time
+
+    started = time.monotonic()
+    out = tools.command_runner(1, None)(project, command=_slow(30))
+    elapsed = time.monotonic() - started
+
+    assert "exceeded 1s" in out
+    assert elapsed < 15, f"took {elapsed:.1f}s, so nothing stopped it"
 
 
 def test_an_interactive_command_cannot_reach_the_users_keyboard(project):
@@ -745,7 +965,7 @@ def test_a_model_failure_keeps_what_was_done(project):
 # An answer that was never written, and one that was cut off
 #
 # Seen twice in one real session: nine tool calls, then
-# `[no summary — the last thing it got back]` and a dump of babel.config.js.
+# `markers.NO_SUMMARY` and a dump of babel.config.js.
 # The work had happened; the model never wrote it up and nothing said so.
 #
 # The cause is the reply budget, and reasoning shares it — on a trivial task the
@@ -901,7 +1121,7 @@ def test_the_dump_of_a_tool_result_is_now_explained(project):
         outcome = agent.run("read it", CFG, root=project, write=lambda *_: None)
 
     report = chat_mod.agent_report(outcome)
-    assert "no summary" in report.text                 # the salvaged result, as before
+    assert markers.NO_SUMMARY in report.text           # the salvaged result, as before
     assert report.salvaged is True                     # so the screen gets a preview
     assert outcome.stopped_because not in report.text  # so `run_agent` prints it
     assert "ran out of reply length" in outcome.stopped_because
@@ -2552,16 +2772,16 @@ def test_the_rejection_and_the_handler_agree_on_what_is_usable():
     sides go through the same `_argv`."""
     tool = tools.TOOLS["git"]
     for arguments in ({"args": "status"}, {"args": []}, {"args": None}):
-        assert tool.unusable(arguments).startswith("ERROR:")
-    assert tool.unusable({"args": ["status"]}) == ""
+        assert tool.unusable(Path("."), arguments).startswith("ERROR:")
+    assert tool.unusable(Path("."), {"args": ["status"]}) == ""
 
 
 def test_a_validator_that_raises_does_not_take_down_the_gate():
     exploding = tools.Tool(
         name="x", description="d", parameters={}, needs_confirmation=True,
-        reject=lambda _a: 1 / 0,
+        reject=lambda _r, _a: 1 / 0,
     )
-    assert exploding.unusable({}) == ""
+    assert exploding.unusable(Path("."), {}) == ""
 
 
 def test_the_github_tool_says_it_can_reach_any_repository():
@@ -2654,7 +2874,7 @@ def test_the_gate_and_the_handler_agree_on_every_refusal(project):
     for args in (
         ["show", "HEAD:.env"], ["push", "--force"], ["-c", "x=y", "status"], "a string",
     ):
-        from_gate = tools.TOOLS["git"].unusable({"args": args})
+        from_gate = tools.TOOLS["git"].unusable(project, {"args": args})
         from_handler = tools.git(project, args=args)
         assert bool(from_gate) is from_handler.startswith("ERROR:"), args
         if from_gate:
@@ -2671,7 +2891,7 @@ def test_the_foreign_repo_check_stays_after_the_gate(tmp_path):
     tools._TOPLEVEL_CACHE.clear()
 
     # Nothing in the argv is wrong, so the pre-gate check passes it...
-    assert tools.TOOLS["git"].unusable({"args": ["status"]}) == ""
+    assert tools.TOOLS["git"].unusable(tmp_path, {"args": ["status"]}) == ""
     # ...and the handler refuses it once it has looked.
     assert "outside the project directory" in tools.git(outer / "inner", args=["status"])
 
@@ -3879,3 +4099,769 @@ def test_the_digest_is_bounded_because_the_briefing_is():
 
     assert len(out) <= agent.MAX_DIGEST_CHARS + len(agent.DIGEST_MARKER) + 40
     assert "more" in out          # the count, rather than a silent cut
+
+
+# ---------------------------------------------------------------------------
+# One mistyped path cost eleven approvals
+#
+# Measured. The seed said `Project directory: C:\Users\nvps7` and the model ran
+# `cd "C:\\Users\\nvs7\\escalation-timer" && dir -Recurse | findstr "src"`.
+# One missing character, in a path it had retyped and hand-escaped into JSON.
+# cmd.exe said "The system cannot find the path specified", and the run then
+# spent eleven further steps and eleven further approvals walking the
+# filesystem to work out where it was, hitting the step cap having built
+# nothing. The user reports the same corruption recurring, so it is treated
+# here as expected input.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "command, program",
+    [
+        ("npm install", "npm"),
+        # A leading directory change is skipped. All eight commands in the
+        # measured run began this way, because the agent was rooted above the
+        # project -- so the first word would have been `cd` every time.
+        ("cd escalation-timer && npm install", "npm"),
+        ("cd /d C:\\app && pytest -q", "pytest"),
+        ("CD app && NPM install", "npm"),
+        # Two things to run, so there is no single program and nothing an
+        # approval could safely generalise over.
+        ("cd app && npm install && rm -rf dist", ""),
+        ("npm install && npm test", ""),
+        ("npm ci | tee log.txt", ""),
+        # Nothing left after the `cd`.
+        ("cd app", ""),
+        ("", ""),
+        # The program is what is actually being run, which here is the wrapper.
+        ("cd app && timeout 60 npm install", "timeout"),
+    ],
+)
+def test_the_program_an_approval_could_generalise_over(command, program):
+    """What `a` at the gate is keyed on. Not the exact line, because the
+    measured retries all differed; not the first word, because they all began
+    `cd`."""
+    assert tools._one_program(command) == program
+
+
+@pytest.mark.parametrize(
+    "command, key",
+    [
+        # No leading `cd`: an empty place, which is the project root.
+        ("npm install", "\x00npm"),
+        ("cd app && npm install", "app\x00npm"),
+        # The operand is part of the key, so the same program somewhere else is
+        # a different approval and gets asked about.
+        ("cd other && npm install", "other\x00npm"),
+        # Literal text, not a resolved path: a different spelling asks again,
+        # which is the safe direction.
+        ("cd ./app && npm install", "./app\x00npm"),
+        # Nothing to remember, so nothing is offered.
+        ("npm install && rm -rf dist", ""),
+    ],
+)
+def test_what_an_approval_remembers_includes_where_it_was_to_run(command, key):
+    """`_one_program` skips a leading directory change, and the operand it skips
+    is part of what the user was shown and approved. Keyed on the program alone,
+    an `a` for `cd app && npm install` also covered `cd C:\\elsewhere && npm run
+    whatever` -- a different `package.json` and arbitrary code."""
+    assert tools._approval_key(command) == key
+
+
+def test_the_browsing_count_still_sees_a_leading_cd(project):
+    """A leading `cd` must not hide the verb behind it.
+
+    This used to say `_is_browsing` must *not* share `_one_program`, because
+    `cd` was itself one of the counted verbs. That reasoning had a hole
+    `_INSPECTION_COMMANDS` now records: with `_first_token`, every
+    `cd app && npm install` counted as browsing. `_one_program` skips the `cd`
+    and keeps the verb, so this case is unchanged and the false positive below
+    is gone."""
+    assert agent._is_browsing(
+        agent.Step("run_command", {"command": "cd .. && dir"}, "ok", True, True)
+    )
+
+
+def test_real_work_behind_a_leading_cd_is_not_browsing(project):
+    """The measured false positive. The README records a whole run whose
+    commands all began `cd escalation-timer &&`, so with `_first_token` the
+    note fired on the build rather than on any browsing -- defeating the
+    sentence `_INSPECTION_COMMANDS` exists to make true."""
+    def browsing(command):
+        return agent._is_browsing(
+            agent.Step("run_command", {"command": command}, "ok", True, True)
+        )
+
+    assert not browsing("cd escalation-timer && npm install")
+    assert not browsing("cd app && npm run build")
+    assert browsing("cd app && dir")
+
+
+def test_a_cd_to_a_missing_directory_never_reaches_the_gate(project):
+    """The approval that does *not* happen is the whole point. `&&` stops at the
+    failed `cd`, so the call cannot run, which is exactly what `Tool.reject`
+    promises to catch."""
+    asked = []
+
+    with mock.patch(
+        "majordomo.llm.complete_with_tools",
+        replies(
+            tool_reply(call("run_command", command=r"cd C:\nope\at\all && dir")),
+            final("I was in the wrong place."),
+        ),
+    ):
+        outcome = agent.run(
+            "look around",
+            CFG,
+            root=project,
+            confirm=lambda n, a: asked.append(n) or True,
+            write=lambda *_: None,
+        )
+
+    assert asked == []
+    assert outcome.steps[0].result.startswith("ERROR:")
+    assert outcome.steps[0].gated is False
+    # And nothing ran, so nothing was approved to have changed the world.
+    assert outcome.changed_anything is False
+
+
+def test_the_refusal_holds_the_project_directory_up_beside_the_typo(tmp_path):
+    """The measured corruption, with the characters that differ. A refusal that
+    says only "that is not there" throws away the one thing known: what the
+    directory actually is."""
+    root = tmp_path / "Users" / "nvps7"
+    root.mkdir(parents=True)
+
+    out = tools.run_command(root, command=r'cd "' + str(tmp_path) + r'\Users\nvs7" && dir')
+
+    assert out.startswith("ERROR:")
+    assert "nvs7" in out                      # what was written
+    assert str(root) in out                   # and what was meant
+    assert "compare it with what you wrote" in out
+
+
+def test_an_unrelated_absolute_cd_is_refused_without_the_comparison(tmp_path):
+    """Inviting a comparison between two paths with nothing in common is noise,
+    so the near-miss sentence is earned rather than always printed."""
+    root = tmp_path / "project"
+    root.mkdir()
+
+    out = tools.run_command(root, command=r"cd Q:\somewhere\else && make")
+
+    assert out.startswith("ERROR:")
+    assert str(root) in out
+    assert "compare it with what you wrote" not in out
+
+
+def test_the_refusal_does_not_tell_the_model_to_give_up():
+    """`agent.SYSTEM` says a refusal "will not change on a second attempt, so do
+    not rephrase it: stop, and tell the user". This refusal *is* correctable, so
+    it must not wear the wording that means the other thing."""
+    out = tools.run_command(Path.cwd(), command=r"cd Z:\nope && dir")
+
+    assert "will be refused every time" not in out
+    assert "refused" not in out.casefold()
+    # It names the way forward instead.
+    assert "list_files" in out and "grep" in out
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cd packages/web && npm test",   # relative: the monorepo case
+        "cd ..",                         # relative, and upward
+        "cd",                            # prints the directory
+        # An expansion, value unknowable here. The trailing verb used to be
+        # `dir`, which `_refuse_listing` now stops for its own reasons -- a
+        # control row has to be clean on every rule but the one it is testing.
+        "cd %TEMP% && npm test",
+        "npm i && cd /nope && ls",       # second clause, out of scope by design
+        "pytest -q",                     # no cd at all
+    ],
+)
+def test_the_cd_rule_leaves_these_alone(project, command):
+    assert tools._reject_command(project, command) == ""
+
+
+def test_the_cd_rule_reads_past_the_drive_change_flag(project):
+    """`cd /d D:\build` is the form most real Windows command lines use. Not
+    stripping the flag would exempt exactly those."""
+    assert tools._reject_command(project, r"cd /d Q:\nope && make").startswith(
+        "ERROR:"
+    )
+
+
+def test_a_quoted_path_with_a_space_is_one_operand(tmp_path):
+    r"""`cd "C:\Program Files\x"` splits into two tokens on whitespace, so taking
+    the first would report a missing directory for a command that works."""
+    target = tmp_path / "Program Files" / "app"
+    target.mkdir(parents=True)
+
+    # `npm test` rather than `dir`: see the note in `test_the_cd_rule_leaves_
+    # these_alone`. The operand is what this is about.
+    assert tools._reject_command(tmp_path, f'cd "{target}" && npm test') == ""
+
+
+def test_the_shared_guard_still_catches_what_it_absorbed(project):
+    """`run_command` and `command_runner.run` carried identical copies of these
+    two. Collapsing them into `_reject_command` must not drop either, through
+    either door."""
+    for handler in (tools.run_command, tools.command_runner(5)):
+        assert "must be a string" in handler(project, command=["cd", "x"])
+        assert handler(project, command="   ") == "ERROR: no command given"
+
+
+def test_the_older_rejects_ignore_the_root_they_now_receive(project):
+    """`Tool.reject` gained the project root for one refusal that needs it. The
+    other two are pure functions of their argv and must stay that way."""
+    for name in ("git", "github"):
+        tool = tools.TOOLS[name]
+        assert tool.unusable(project, {"args": ["status"]}) == tool.unusable(
+            Path("/elsewhere"), {"args": ["status"]}
+        )
+
+
+# ---------------------------------------------------------------------------
+# The hint on a command that missed a path
+# ---------------------------------------------------------------------------
+
+
+def test_a_command_that_misses_a_path_is_told_where_commands_start(project):
+    out = tools.run_command(project, command="cd nope-not-here")
+
+    assert str(Path(project).resolve()) in out
+    assert "list_files" in out
+
+
+def test_a_working_command_collects_no_hint(project):
+    assert "could not find that path" not in tools.run_command(
+        project, command="echo hello"
+    )
+
+
+def test_a_missing_header_is_not_a_missing_directory():
+    """The false positive that decided the phrase list. `No such file or
+    directory` on a non-zero exit is one of the commonest *legitimate* outputs
+    in this workload -- a missing include, `npm ci` with no lockfile, a
+    `FileNotFoundError` for a file the task is meant to create -- and on those
+    the hint does not merely add noise, it points at the wrong thing."""
+    assert not tools._missed_a_path(
+        "gcc a.c", "a.c:1:10: fatal error: foo.h: No such file or directory"
+    )
+    assert not tools._missed_a_path("npm ci", "ENOENT: no such file or directory")
+    # The same words *are* accepted when the command opened by moving.
+    assert tools._missed_a_path(
+        "cd /nope && ls", "bash: line 0: cd: /nope: No such file or directory"
+    )
+    # And cmd.exe's wording stands alone: it says this only about a path.
+    assert tools._missed_a_path("dir x", "The system cannot find the path specified.")
+
+
+def test_the_hint_survives_stdout_long_enough_to_truncate_stderr(project):
+    """`_format_result` puts stderr last and then truncates the join, so a
+    chatty command loses it entirely -- exactly when a failure is hardest to
+    read. The check therefore runs on stderr before truncation, which is the one
+    thing the `gh auth` precedent it copies gets wrong."""
+    noise = "x" * (tools.MAX_RESULT_CHARS + 500)
+    with mock.patch.object(tools, "_decode_output", lambda raw: raw):
+        with mock.patch.object(tools.subprocess, "Popen") as popen:
+            popen.return_value.communicate.return_value = (
+                noise,
+                "The system cannot find the path specified.",
+            )
+            popen.return_value.returncode = 1
+            out = tools._run_command(project, "cd nope && dir", 5)
+
+    assert tools.was_truncated(out)
+    assert "could not find that path" in out
+
+
+# ---------------------------------------------------------------------------
+# A miss says where it looked
+# ---------------------------------------------------------------------------
+
+
+def test_the_five_misses_name_what_they_resolved_to(project):
+    """`ERROR: no directory at src/lib` echoed the model's own string back, so it
+    could not distinguish a wrong relative path from a wrong project root.
+    `resolve` already named the root when refusing a path for being outside the
+    project; these five were the inconsistency."""
+    misses = [
+        tools.read_file(project, path="nope.py"),
+        tools.list_files(project, directory="nope"),
+        tools.grep(project, pattern="x", directory="nope"),
+        tools.delete_file(project, path="nope.py"),
+        tools.edit_file(project, path="nope.py", old="a", new="b"),
+    ]
+    for out in misses:
+        assert out.startswith("ERROR: no ")
+        assert str(Path(project).resolve()) in out
+        assert "relative to the project directory" in out
+
+    # The substrings the rest of the suite matches on are still there.
+    assert "ERROR: no file" in misses[0]
+    assert "ERROR: no directory" in misses[1]
+
+
+def test_the_miss_steers_back_to_the_relative_form(project):
+    """`canonical_paths` records the model gluing the absolute root it was told
+    in the seed onto a relative path it wrote itself. Putting five more absolute
+    paths into results without saying which form to send leans on that."""
+    out = tools.read_file(project, path="nope.py")
+
+    assert "Paths are relative to the project directory." in out
+
+
+# ---------------------------------------------------------------------------
+# Where the approvals are going
+# ---------------------------------------------------------------------------
+
+
+def _browsing_run(commands, project, approve=True):
+    asked = []
+    turns = [tool_reply(call("run_command", command=c)) for c in commands]
+    with mock.patch(
+        "majordomo.llm.complete_with_tools",
+        replies(*turns, final("done")),
+    ):
+        outcome = agent.run(
+            "look around",
+            CFG,
+            root=project,
+            confirm=lambda n, a: asked.append(n) or approve,
+            write=lambda *_: None,
+        )
+    return outcome
+
+
+def test_the_third_inspection_command_says_where_the_approvals_went(project):
+    """The detour `_note_if_repeated` structurally could not see: eleven
+    *different* commands, ten of which succeeded with different output. The
+    signature was never repetition.
+
+    The verbs are no longer `dir` and `tree`: `_refuse_listing` stops those
+    before the gate, so they spend no approval, and this note -- which counts
+    approvals -- cannot see them by design. What is left for it is the browsing
+    the refusal deliberately lets through, which is what it is scripted with
+    now."""
+    outcome = _browsing_run(
+        ["type app.py", "findstr VALUE app.py", "where /r . x"], project
+    )
+
+    assert agent.BROWSING_NOTE.format(spent=3) in outcome.steps[-1].result
+    # Not on the second, so an ordinary look-then-act is left alone.
+    assert "approved to look around with" not in outcome.steps[1].result
+
+
+def test_a_build_sequence_is_never_called_browsing(project):
+    """Counting every approved command would fire on the valid workload, which
+    is why the discriminator is the shell verb rather than the tool."""
+    outcome = _browsing_run(
+        ["npm install", "npm run build", "npm test", "pytest -q"], project
+    )
+
+    for step in outcome.steps:
+        assert "approved to look around with" not in step.result
+
+
+def test_a_declined_command_is_not_an_approval_spent(project):
+    """`gated and approved`, not `gated`: the count is about the user's
+    attention, and a decline spent none of it on looking around."""
+    # Verbs the refusal lets through, so a decline is the only thing that can
+    # keep the count at zero. With `dir` in here this passed whether the
+    # decline was honoured or not, because a refused command spends nothing
+    # either.
+    outcome = _browsing_run(
+        ["type x", "findstr x app.py", "where /r . x"], project, approve=False
+    )
+
+    for step in outcome.steps:
+        assert "approved to look around with" not in step.result
+
+
+def test_the_browsing_count_survives_an_intervening_read(project):
+    """The window is the whole run, like `_note_if_repeated`. One read between
+    two probes does not make the detour stop being one -- adjacency is exactly
+    what silenced the older detector."""
+    with mock.patch(
+        "majordomo.llm.complete_with_tools",
+        replies(
+            tool_reply(call("run_command", command="type app.py")),
+            tool_reply(call("read_file", path="app.py")),
+            tool_reply(call("run_command", command="where /r . x")),
+            tool_reply(call("run_command", command="findstr VALUE app.py")),
+            final("done"),
+        ),
+    ):
+        outcome = agent.run(
+            "look around",
+            CFG,
+            root=project,
+            confirm=lambda n, a: True,
+            write=lambda *_: None,
+        )
+
+    assert "approved to look around with" in outcome.steps[-1].result
+
+
+def test_the_browsing_note_claims_nothing_about_writing(project):
+    """`Outcome.changed_anything` is `gated and approved`, so by the one
+    predicate this module recognises an approved `run_command` has already
+    changed the world. "Approved N commands and wrote nothing" would mean
+    re-encoding write-ness by tool name -- the move that docstring rules out by
+    name as the defect shape this codebase keeps producing."""
+    assert "wrote nothing" not in agent.BROWSING_NOTE
+    assert "changed nothing" not in agent.BROWSING_NOTE
+
+
+def test_the_new_refusal_says_what_it_is_for():
+    """Phrase assertions, the convention `TOOLS["github"].description` uses.
+    Each sentence here exists because its absence cost approvals."""
+    out = tools.run_command(Path.cwd(), command=r"cd Z:\nope\x && dir")
+
+    assert "cannot run" in out
+    assert "needs no prefix" in out
+    assert "list_files" in out and "grep" in out
+    assert "ask nobody" in out
+
+
+# --- the build caches, and the map that saves the first model call ----------
+
+
+@pytest.fixture
+def next_app(tmp_path):
+    """A Next.js-shaped project: real source, and a build cache beside it.
+
+    `.next` ships a `package.json`, which is why the measurement that put it in
+    `_NOISE` had to be about volume rather than about marker files.
+    """
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "page.tsx").write_text("export default 1\n")
+    (tmp_path / "package.json").write_text('{"name": "app"}')
+    cache = tmp_path / ".next"
+    cache.mkdir()
+    (cache / "package.json").write_text("{}")
+    for index in range(20):
+        (cache / f"chunk-{index}.js").write_text("// built\n")
+    return tmp_path
+
+
+def test_a_build_cache_is_not_walked(next_app):
+    """Measured at 81 of 126 lines and 69% of the characters on a real project
+    -- for the build it had been asked to fix."""
+    out = tools.list_files(next_app, directory=".")
+
+    assert "src/page.tsx" in out
+    assert ".next" not in out
+
+
+def test_a_build_cache_is_not_searched_either(next_app):
+    """`_NOISE` is shared with `grep`, so this narrows a search too. Intended:
+    a match inside a build cache is a match in a copy."""
+    out = tools.grep(next_app, pattern="built")
+
+    assert ".next" not in out
+
+
+def test_a_build_cache_asked_for_by_name_is_still_listed(next_app):
+    """The asymmetry `_walk` documents: naming a directory is a different act
+    from walking into it, and only the second is noise."""
+    out = tools.list_files(next_app, directory=".next")
+
+    assert "chunk-0.js" in out
+
+
+def test_the_map_is_every_file_when_it_fits(next_app):
+    out = tools.project_map(next_app)
+
+    assert out.startswith(tools._MAP_EVERYTHING)
+    assert "src/page.tsx" in out
+    assert ".next" not in out
+
+
+def test_the_map_never_names_a_credential_file(tmp_path):
+    """`_walk` filters these and the top-level branch does its own `scandir`,
+    so both paths need checking. Listing `.env` in a prompt is as bad as
+    reading it, which is not true of anything else in this module.
+
+    The second case needs a project whose *recursive* listing is too big while
+    its top level is small, or the fallback is never reached -- the first
+    version of this test used a tiny budget and the whole listing fitted inside
+    it anyway, so it passed with the `scandir` filter deleted.
+    """
+    (tmp_path / "app.py").write_text("x = 1\n")
+    (tmp_path / ".env").write_text("SECRET=1\n")
+
+    whole = tools.project_map(tmp_path)
+
+    assert whole.startswith(tools._MAP_EVERYTHING)
+    assert ".env" not in whole and "app.py" in whole
+
+    deep = tmp_path / "src"
+    deep.mkdir()
+    for index in range(60):
+        (deep / f"module_{index:03d}.py").write_text("x")
+
+    top = tools.project_map(tmp_path, budget=200)
+
+    assert top.startswith(tools._MAP_TOP_LEVEL), "the fallback must be reached"
+    assert ".env" not in top and "app.py" in top
+
+
+def test_over_budget_the_map_becomes_the_top_level_and_says_so(tmp_path):
+    """Never a slice of the recursive listing. Capped, an alphabetical walk of
+    a monorepo is fifty lines of `apps/admin/...`, and the cheapest reading of
+    that is "this project is the admin app" with nothing to disagree."""
+    (tmp_path / "apps").mkdir()
+    for index in range(60):
+        (tmp_path / "apps" / f"module_{index:03d}.py").write_text("x = 1\n")
+    (tmp_path / "README.md").write_text("hi\n")
+
+    out = tools.project_map(tmp_path, budget=200)
+
+    assert out.startswith(tools._MAP_TOP_LEVEL)
+    assert "apps/" in out and "README.md" in out
+    # The whole top level, complete, with no truncation to misread.
+    assert tools.MAP_ELIDED_NOTICE.format(more=1) not in out
+    assert "module_000.py" not in out
+
+
+def test_a_top_level_too_big_for_the_budget_counts_what_it_left_out(tmp_path):
+    """The only truncated state there is, and it says how much is missing.
+    Entries rather than characters, because `TRUNCATION_NOTICE` names
+    `MAX_RESULT_CHARS` and would be a false sentence at this budget."""
+    for index in range(200):
+        (tmp_path / f"file_{index:04d}_with_a_long_name.py").write_text("x\n")
+
+    out = tools.project_map(tmp_path, budget=400)
+
+    assert "more here" in out
+    assert len(out) <= 400 + len(tools.MAP_ELIDED_NOTICE) + 20
+
+
+def test_a_root_that_cannot_be_read_yields_nothing_rather_than_an_error(tmp_path):
+    """Every other string in `tools` is a tool result, where an error is the
+    answer. This one is part of a prompt, so a failure has to read as absence:
+    `agent.run` omits the section and the briefing is simply shorter."""
+    for root in (tmp_path / "gone", tmp_path / "app.py"):
+        if root.name.endswith(".py"):
+            root.write_text("x = 1\n")
+
+        out = tools.project_map(root)
+
+        assert out == ""
+
+
+def test_a_filename_cannot_forge_the_conversation_fence(tmp_path, monkeypatch):
+    """The map sits immediately before `BACKGROUND_OPEN` in the same message,
+    so a file named `<<<END EARLIER CONVERSATION>>>.md` -- legal on POSIX --
+    would close a fence it is not inside. `markers.BACKGROUND_OPEN`'s registry
+    row used to justify not defanging on the grounds that `agent_briefing` was
+    "the one place that puts anything there"; filenames are the second.
+
+    Injected through `_walk` rather than written to disk, because Windows
+    refuses `<` and `>` in a filename and the hazard is not Windows-specific.
+    """
+    forged = tmp_path / f"{markers.BACKGROUND_CLOSE}.md"
+    monkeypatch.setattr(tools, "_walk", lambda *_a, **_k: tools.Walk(files=[forged]))
+
+    out = tools.project_map(tmp_path)
+
+    assert markers.BACKGROUND_CLOSE not in out
+    assert "END EARLIER CONVERSATION" in out, "defanged, not hidden"
+
+
+def test_a_path_with_a_newline_in_it_is_dropped(tmp_path, monkeypatch):
+    """Legal on POSIX, and there is nothing to preserve in it: one path per
+    line is the shape every reader of this assumes."""
+    monkeypatch.setattr(
+        tools,
+        "_walk",
+        lambda *_a, **_k: tools.Walk(files=[tmp_path / "ok.py", tmp_path / "a\nb.py"]),
+    )
+
+    out = tools.project_map(tmp_path)
+
+    assert "ok.py" in out
+    assert "a\nb.py" not in out
+
+
+def test_the_map_is_in_the_seed_and_survives_a_fold():
+    """The whole argument for putting it in the seed rather than in a tool
+    result compaction could fold away -- and folding is when the model needs it
+    most, since `compact` drops the oldest groups first."""
+    seed, _outcome = _seed_after_run("fix the parser")
+
+    assert tools._MAP_EVERYTHING in seed or tools._MAP_TOP_LEVEL in seed
+    assert "list_files, read_file and grep take a path" in seed
+
+
+def test_the_map_does_not_displace_the_task(next_app):
+    """Order is load-bearing: the task stays last, where recency works for it,
+    and the map goes after the shell line so the seed-head tests that pin that
+    line are unaffected."""
+    seen = {}
+
+    def grab(messages, *_a, **_k):
+        seen["seed"] = messages[1]["content"]
+        return final("done")
+
+    with mock.patch("majordomo.llm.complete_with_tools", grab):
+        agent.run("fix the build", CFG, root=str(next_app),
+                  write=lambda *_: None, background="Me: hi")
+
+    seed = seen["seed"]
+    assert seed.index("Project directory:") < seed.index("run_command runs:")
+    assert seed.index("run_command runs:") < seed.index(tools._MAP_EVERYTHING)
+    assert seed.index(tools._MAP_EVERYTHING) < seed.index(markers.BACKGROUND_OPEN)
+    assert seed.endswith("fix the build")
+
+
+# --- a command that only lists stops costing an approval -------------------
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["ls", "ls -la", "ls .", "dir", "dir /s /a", "tree", "cd src && dir /s"],
+)
+def test_a_command_that_only_lists_is_refused(command, project):
+    """The measured probe sequence: `ls .`, `ls -la`, `dir /s /a`, each one a
+    model call *and* an approval, because `run_command` is gated
+    unconditionally and `ls` is indistinguishable from `rm -rf` to the gate."""
+    refusal = tools._reject_command(project, command)
+
+    assert refusal.startswith("ERROR:")
+    assert "list_files" in refusal
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "ls -la && npm test",      # two clauses: the user sees the whole line
+        "ls -R > tree.txt",        # one clause, and it *writes*
+        "ls | findstr foo",        # two clauses; grep covers it
+        "find . -name x -delete",  # `find` searches text on Windows, deletes here
+        "cat f",                   # a pipeline citizen; `cat a b > c` writes
+        "type f",
+        "for /r %i in (*) do dir %i",
+        "npm ls",
+    ],
+)
+def test_a_command_that_does_more_than_list_is_not_refused(command, project):
+    """The narrowness is the care in this rule. A false refusal on
+    `ls -R > tree.txt` would destroy work for looking like browsing."""
+    assert tools._reject_command(project, command) == ""
+
+
+def test_the_refusal_names_the_directory_the_cd_was_heading_for(project):
+    """`_one_program` skips a leading `cd`, so the operand is still available to
+    put in the error -- which is what makes it a redirect rather than a veto."""
+    refusal = tools._reject_command(project, "cd src && dir /s")
+
+    assert 'directory="src"' in refusal
+
+
+def test_a_listing_command_never_reaches_the_gate(project):
+    """The approval that does *not* happen is the point, exactly as for a `cd`
+    to a missing directory. `reject` is checked before the gate."""
+    asked = []
+
+    with mock.patch(
+        "majordomo.llm.complete_with_tools",
+        replies(
+            tool_reply(call("run_command", command="dir /s /a")),
+            final("I used list_files."),
+        ),
+    ):
+        agent.run(
+            "look around",
+            CFG,
+            root=project,
+            confirm=lambda n, a: asked.append(n) or True,
+            write=lambda *_: None,
+        )
+
+    assert asked == []
+
+
+def test_an_impossible_command_is_answered_before_a_merely_redundant_one(project):
+    """`cd nowhere && dir` satisfies both rules, and the missing directory is
+    the more specific answer -- it is also the one with a near-miss comparison
+    attached."""
+    refusal = tools._reject_command(project, r"cd C:\nope\at\all && dir")
+
+    # Both refusals name `list_files`, so that is not the distinguishing text.
+    assert "only lists" not in refusal
+    assert "there is no directory at" in refusal
+
+
+def test_a_directory_the_walk_could_not_enter_is_not_called_every_file(tmp_path):
+    """`skipped` disqualifies the recursive listing as surely as `stopped_early`.
+
+    A directory the process cannot enumerate is counted there and dropped, and
+    because `_walk` collects files only the directory itself never appears
+    either -- so the listing was short by two files and silent about why, under
+    a label asserting completeness. Exactly what `_MAP_EVERYTHING` argues
+    against, and what `Walk.notes` already exists to prevent for the tools.
+
+    The fallback is the fix rather than a note, because the branch that could
+    not see inside is the wrong one to report from: `_map_top_level`'s own
+    `scandir` names the directory and needs no caveat.
+    """
+    (tmp_path / "main.py").write_text("x")
+    (tmp_path / "vendor").mkdir()
+
+    real = tools._walk
+
+    def one_denied(base, target, pattern="", ceiling=0):
+        found = real(base, target, pattern, ceiling)
+        return tools.Walk(files=found.files, skipped=1)
+
+    with mock.patch.object(tools, "_walk", one_denied):
+        out = tools.project_map(tmp_path)
+
+    assert out.startswith(tools._MAP_TOP_LEVEL)
+    assert "vendor/" in out, "the unreadable directory has to be named"
+
+
+@pytest.mark.parametrize("budget", [2500, 1000, 300, 120, 60])
+def test_the_map_never_returns_more_than_its_budget(tmp_path, budget):
+    """`PROJECT_MAP_CHARS` says the budget governs the whole returned string on
+    both branches. The elided notice was appended *after* the loop that spends
+    it, so the top level returned 2,529 characters against 2,500 -- the same
+    defect that docstring records on the other branch, one round later."""
+    for index in range(200):
+        (tmp_path / f"directory_with_a_long_name_{index:04d}").mkdir()
+
+    assert len(tools.project_map(tmp_path, budget=budget)) <= budget
+
+
+def test_a_budget_too_small_for_the_notice_omits_the_section(tmp_path):
+    """The trade the reservation makes, stated: rather than one arbitrary entry
+    and a notice that overshoots, nothing -- and `list_files` is still there."""
+    for index in range(200):
+        (tmp_path / f"directory_with_a_long_name_{index:04d}").mkdir()
+
+    assert tools.project_map(tmp_path, budget=60) == ""
+
+
+def test_the_redirect_exemption_cannot_cover_a_guard_that_wants_the_user(tmp_path):
+    """`SYSTEM`'s exemption said a refusal *naming a tool to use instead* is a
+    redirect. `write_file`'s blanking guard names one -- "To remove the file use
+    delete_file" -- and its whole purpose is the opposite: "say so to the user
+    and let them decide". The general rule would have told the model to reach
+    for `delete_file` and carry on, on the one guard written to stop it.
+
+    So the exemption is scoped to the *free* tools, which `delete_file` is not.
+    Phrase assertions, the convention `TOOLS["github"].description` uses."""
+    (tmp_path / "keep.py").write_text("VALUE = 1")
+
+    blanking = tools.write_file(tmp_path, path="keep.py", content="")
+
+    assert blanking.startswith("ERROR:")
+    assert "delete_file" in blanking, "it still points at the honest tool"
+    for free in ("list_files", "read_file", "grep"):
+        assert free not in blanking, "or the exemption below would match it"
+
+    assert "list_files, read_file or grep" in agent.SYSTEM
+    assert "still has to ask the user is not in that group" in agent.SYSTEM

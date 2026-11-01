@@ -16,14 +16,16 @@ show first, then store exactly that.** ``agent_report`` and
 
 ── WHERE THE I/O IS ─────────────────────────────────────────────────────────
 Nothing here reads stdin or writes stdout directly. A ``Terminal`` carries the
-three callables a conversation needs — write, ask, confirm — and the default is
-headless: silence and a refusal. That is what lets ``chat`` be imported by
+callables a conversation needs — write, ask, confirm, and the one that answers a
+command still running — and the default is headless: silence and a refusal. That is what lets ``chat`` be imported by
 something with no console, and what stopped this module importing the CLI for
 ``safe_print`` and ``confirm_action``, which had the dependency pointing the
 wrong way round.
 ─────────────────────────────────────────────────────────────────────────────
 """
 from __future__ import annotations
+
+import re
 
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -87,7 +89,7 @@ class Terminal:
     """Where a conversation puts text and where it gets answers.
 
     Everything else in this module is a pure function of a ``Session`` and a
-    ``Config``. These three callables are the only places it touches a human,
+    ``Config``. These callables are the only places it touches a human,
     and collecting them here means the module never imports the CLI — which it
     did, for ``safe_print`` and ``confirm_action``, making the dependency point
     the wrong way.
@@ -107,6 +109,15 @@ class Terminal:
     ask: Callable[[str], str] = lambda _question: ""
     #: Approval for a tool call the agent wants to make: ``(name, arguments)``.
     confirm: Callable[[str, dict], bool] = lambda _name, _arguments: False
+    #: Whether a command that has outrun its limit should be given longer.
+    #:
+    #: Forwarded to ``agent.run`` rather than called here, and ``None`` rather
+    #: than a refusing default on purpose — ``tools`` reads ``None`` as "nobody
+    #: can be asked, so kill it", which is what a headless or piped run wants.
+    #: Whoever builds the terminal decides whether there is anyone to ask; a
+    #: lambda over ``ask`` would read the next line of a scripted session and
+    #: answer a timeout question with the user's next message.
+    keep_waiting: Callable[[str], bool] | None = None
 
     def yes(self, question: str) -> bool:
         """Was the answer to this yes? Anything else, including nothing, is no."""
@@ -472,6 +483,16 @@ def agent_report(outcome) -> AgentReport:
 
     Shared with ``cmd_do`` for the same reason ``run_agent`` is shared with
     ``/agent``: two renderings of one outcome drift.
+
+    ── ONE STRING, THREE READERS ────────────────────────────────────────────
+    The invariant above is about the string being *the same* everywhere. It says
+    nothing about it being *right* for everyone it is handed to, and that is
+    where the next defect lived: the salvaged label was written for a person
+    looking at a screen, and it is also given to the next chat turn as the
+    agent's own words and to the next agent run through ``agent_briefing``. It
+    said "no summary", so the conversation reported that the agent had not come
+    back — see ``markers.NO_SUMMARY``. The invariant is kept and the sentence is
+    now written for all three.
     """
     from majordomo import agent
 
@@ -483,9 +504,13 @@ def agent_report(outcome) -> AgentReport:
         # Labelled. Printed bare, a pytest trace reads exactly like the agent's
         # own answer — and this is reached precisely when there is no answer to
         # confuse it with.
-        return AgentReport(
-            f"[no summary — the last thing it got back]\n\n{salvaged}", salvaged=True
-        )
+        #
+        # The wording is `markers.NO_SUMMARY` and that is not tidiness: this
+        # label said "no summary", and the next chat turn — which is handed this
+        # same string as the agent's own words, by the invariant above — read it
+        # as the agent having never reported, and said so. See that constant for
+        # the transcript.
+        return AgentReport(f"{markers.NO_SUMMARY}\n\n{salvaged}", salvaged=True)
 
     if outcome.stopped_because:
         return AgentReport(f"(the agent stopped: {outcome.stopped_because})")
@@ -755,10 +780,9 @@ def agent_briefing(session: Session, budget: int = AGENT_BRIEFING_CHARS, skip: s
 
     text = _JOIN.join(reversed(lines))
     # Same reason `wrap_document` defangs its own markers: text inside a fence
-    # must not be able to close it.
-    for marker in (agent.BACKGROUND_OPEN, agent.BACKGROUND_CLOSE):
-        text = text.replace(marker, f"{marker[:-1]} {marker[-1]}")
-    return text.strip()
+    # must not be able to close it. Shared with `tools.project_map`, which is
+    # the second thing that goes near that fence — see the function.
+    return markers.defang_background(text).strip()
 
 
 #: How many times a mistyped project directory is worth re-asking for.
@@ -787,8 +811,291 @@ def is_home(directory: str | Path) -> bool:
         return False
 
 
+#: An absolute path as it appears in prose: a drive letter, a UNC prefix, or a
+#: POSIX root. Stops at whitespace and at the characters a shell or a sentence
+#: would use to delimit one, so a path at the end of a clause is still found.
+_ABSOLUTE_IN_TEXT = re.compile(r'''(?:[A-Za-z]:[\\/]|\\\\|/)[^\s"'<>|]*''')
+
+#: Words after which the next token is a place rather than a word in a sentence.
+#:
+#: The only thing that can tell "fix the build in majordomo" from "fix the
+#: build" when the project's name is an ordinary word -- and in this very repo
+#: ``build`` is a real directory, so that distinction is not hypothetical. It is
+#: the user saying *where*.
+_LOCATIVE = frozenset({"in", "inside", "at", "under", "within"})
+
+#: Files that say "a project starts here". Asked of a bare name on disk.
+#:
+#: ── WHY A QUESTION ON DISK AND NOT A LIST OF NAMES ───────────────────────────
+#: The first version of this rule had a list of directories that are never a
+#: project -- ``node_modules`` and such -- consulted only by the shape test. Two
+#: things were wrong with that. It needed maintaining, and the shape test was
+#: not where the problem was: the *locative* half readmitted every structural
+#: directory the shape test had just declined, because "in X" is the ordinary way
+#: to say where in a project something is, not which project. Measured with this
+#: repo as the base:
+#:
+#:     add a test in tests         ->  majordomo\\tests
+#:     update the docs in docs     ->  majordomo\\docs
+#:     fix the error in build      ->  majordomo\\build
+#:     fix the build in majordomo  ->  majordomo\\majordomo
+#:
+#: The last one is the sharp one. Run from inside the repo -- which is where
+#: anyone working on it runs ``mj`` -- that phrasing offered the *package*
+#: directory, which has no ``pyproject.toml``, no ``tests/`` and no ``README``.
+#: ``Path.cwd()`` was already the right answer there, so the rule turned a
+#: correct default into a wrong one. "It can only move the offer into a child"
+#: bounds that but does not prevent it: when the current directory is already
+#: the project, moving into a child *is* the damage.
+#:
+#: So the question is asked of the candidate rather than of its name, and it is
+#: one ``exists()`` per marker. Measured: both real projects on this machine are
+#: accepted and all five structural directories are rejected, ``node_modules``
+#: among them -- which is why the name list is gone rather than widened.
+#:
+#: This is still a list, and that is the honest cost; ``.git`` does most of the
+#: work and the rest are the ecosystems that actually turn up here.
+_PROJECT_MARKERS = (
+    ".git",
+    ".hg",
+    "pyproject.toml",
+    "setup.py",
+    "setup.cfg",
+    "requirements.txt",
+    "package.json",
+    "Cargo.toml",
+    "go.mod",
+    "pom.xml",
+    "build.gradle",
+    "Gemfile",
+    "composer.json",
+    "CMakeLists.txt",
+)
+
+
+def _looks_like_a_project_root(directory: Path) -> bool:
+    """Does a project start at this directory, rather than merely pass through?
+
+    The discriminator for a bare name, because a bare name is the only candidate
+    whose meaning has to be guessed. See ``_PROJECT_MARKERS`` for what this
+    replaced and what it measured.
+
+    Not asked of a path with a separator in it, and not asked by
+    ``directory_named_in`` either: a user who typed ``escalation-timer/src`` or
+    an absolute path has said which directory they mean, and second-guessing
+    that would be this function exceeding its remit. It exists to resolve an
+    ambiguity, and there is none left in a path somebody spelled out.
+    """
+    try:
+        return any((directory / marker).exists() for marker in _PROJECT_MARKERS)
+    except OSError:
+        return False
+
+
+def _without_prose_punctuation(text: str) -> str:
+    """A token with the sentence stripped off it. One copy, two callers.
+
+    Trailing punctuation is not part of a path, and a directory genuinely ending
+    in one of these is not worth the ambiguity. Leading brackets and quotes go
+    too, which only the bare-name rule needs -- ``_ABSOLUTE_IN_TEXT`` begins
+    matching at a drive letter or a separator, so it never picks them up.
+
+    A leading ``.`` is kept, deliberately. ``.next`` is declined for its first
+    character; a ``strip`` that ate the dot would hand the caller ``next``
+    instead, which is a different directory and might well exist.
+    """
+    return text.lstrip("(\"'").rstrip(".,;:)!?'\"")
+
+
+def _looks_like_a_name(token: str) -> bool:
+    """Is this token shaped like something somebody named, or like English?
+
+    The half of ``child_named_in``'s gate that works without a locative word, so
+    "fix the escalation-timer build" is understood. A name here contains a
+    hyphen, an underscore, a dot, a separator or a digit; an English word does
+    not. Measured against this repo, that is what keeps ``fix the build``,
+    ``run the tests`` and ``update the docs`` from redirecting the agent into
+    ``build/``, ``tests/`` and ``docs/``, all three of which exist.
+
+    Shape only. Whether the thing it names is a project is
+    ``_looks_like_a_project_root``'s question, and the first-character rule is
+    the caller's — one encoding each, after a version where this function held
+    all three and the locative half escaped two of them.
+    """
+    return bool(token) and (
+        any(character in token for character in "-_./\\")
+        or any(character.isdigit() for character in token)
+    )
+
+
+def directory_named_in(task: str) -> str:
+    """An existing directory the task mentions, or "".
+
+    ── WHAT THIS IS FOR ─────────────────────────────────────────────────────
+    ``project_directory`` defaulted to ``Path.cwd()`` and nothing looked at the
+    task. So a conversation started in a home directory offered the home
+    directory, the user pressed Enter -- which is what happens -- and the agent
+    was put one level *above* the project the task was about. After that every
+    command it ran had to spell out an absolute path, and that is the only place
+    a mistyped root can come from. Measured: one such typo cost eleven
+    approvals and a step cap.
+
+    Making this the default means commands start in the project and no absolute
+    path has to be typed at all, which removes the opportunity rather than
+    answering it afterwards.
+
+    ── THE RULES, AND WHY EACH ONE IS THERE ─────────────────────────────────
+    **Directories only.** A task naming a *file* -- "fix the bug in
+    C:/x/app.py" -- must not redirect the root to anything, and ``is_dir``
+    answers that in one call.
+
+    **The longest match wins.** ``C:/Users/x/project`` and ``C:/Users/x`` can
+    both appear in one sentence, and the narrower one is the one meant.
+
+    **A bare root is never offered.** "run the tests / lint the code" names no
+    directory, but a lone slash is a complete match for the pattern below and
+    ``Path("/")`` is a real directory on every platform. Taking it would put the
+    agent at the top of the filesystem on an ordinary phrasing -- the same
+    failure as the home directory, only larger.
+
+    **No match changes nothing.** The caller falls back to ``Path.cwd()``
+    exactly as before, so this widens a default and adds no failure mode: the
+    prompt still asks either way, and the answer is still the user's.
+
+    Resolved before being returned, because ``project_directory`` stores what it
+    is given and ``agent.run`` resolves again; two spellings of one directory in
+    the session file is the drift ``canonical_paths`` exists to prevent.
+    """
+    found: list[str] = []
+    for match in _ABSOLUTE_IN_TEXT.finditer(task or ""):
+        # Trailing sentence punctuation is not part of a path. A directory
+        # genuinely ending in one of these is not worth the ambiguity.
+        candidate = _without_prose_punctuation(match.group())
+        # A bare root is a match, not a mention. The POSIX alternative above is
+        # a slash followed by *zero* or more characters, so "run the tests /
+        # lint" matches "/", and ``Path("/").is_dir()`` is true on Windows too
+        # -- it resolves to the current drive root. Offering that would root the
+        # agent at the top of the filesystem, which is a worse version of the
+        # failure this function exists to prevent, reached by ordinary phrasing
+        # rather than a typo. One comparison covers both spellings: a root is
+        # the only path that is its own parent.
+        try:
+            if Path(candidate) == Path(candidate).parent:
+                continue
+            if Path(candidate).is_dir():
+                found.append(str(Path(candidate).resolve()))
+        except (OSError, ValueError):
+            # Too long, a bad drive, a reserved name. Not a directory we can
+            # offer, and not a reason to fail the prompt.
+            continue
+    return max(found, key=len, default="")
+
+
+def child_named_in(task: str, base: Path | None = None) -> str:
+    """A directory *inside* ``base`` that the task names, or "".
+
+    ── WHY THIS IS A SECOND RULE AND NOT A WIDER FIRST ONE ──────────────────
+    ``directory_named_in`` asks "does the task spell out a path". This asks "does
+    the task name something that is here". They have different gates, different
+    failure modes and different tests, and the previous round's fix is the
+    argument for keeping them apart: it covered the phrasing it was tested with
+    and not the phrasing people use. Measured, after that fix shipped:
+
+        'fix the build in escalation-timer'                 ->  nothing
+        'fix the build in C:/Users/nvps7/escalation-timer'  ->  the project
+
+    So a run was rooted at ``C:\\Users\\nvps7`` and spent four of its 24 steps
+    resolving ``src/lib/...`` to ``C:\\Users\\nvps7\\src\\lib\\...`` before the
+    step cap ended it.
+
+    ── THE SAFETY PROPERTY ──────────────────────────────────────────────────
+    ``base`` defaults to ``Path.cwd()``, which is the default ``project_directory``
+    falls through to anyway. So this can only ever move the offer *into a child
+    of where it was already going*. It cannot point somewhere else and it cannot
+    point above, and that is what makes the gate below the only thing worth
+    arguing about.
+
+    ── THE GATE ─────────────────────────────────────────────────────────────
+    A token is offered only if it names a real directory **and** either it
+    follows a word in ``_LOCATIVE`` or ``_looks_like_a_name`` accepts it. Both
+    halves are needed and each covers what the other cannot: the locative word
+    is the only way to recognise a project whose name is an ordinary word, and
+    the shape test is the only way to recognise a name nobody put a preposition
+    in front of. An ungated version is not an option -- in this repo it turns
+    "fix the build" into ``majordomo\\build``.
+
+    Then, whichever half let it through, a bare name must
+    ``_looks_like_a_project_root``. That is the half of the gate the first
+    version was missing, and the one that matters most: without it the locative
+    word readmitted every structural directory the shape test declined, and
+    "fix the build in majordomo" run from inside this repo offered the *package*
+    directory instead of the repo it was already sitting in.
+
+    Whatever the gate says, the token must **start with a letter or a digit**.
+    ``C:\\Users\\nvps7`` contains a directory literally named ``-p``, so "run it
+    with -p" would otherwise offer it; and ``.next`` ships a ``package.json``,
+    so the project test is not what can be relied on to decline a build cache.
+    Both found by listing directories rather than by imagining them.
+
+    ── THE REST ─────────────────────────────────────────────────────────────
+    **Must resolve to a descendant.** One containment check disposes of ``.``,
+    ``..``, ``../sibling`` and an absolute token at once -- an absolute path is
+    the other rule's job.
+
+    **Separators inside a token are fine**, so ``in escalation-timer/src``
+    works. ``_ABSOLUTE_IN_TEXT`` never matched a relative path either, so this
+    closes that gap at no cost and the two rules still cannot both claim one
+    token.
+
+    **Longest wins**, and every filesystem touch is guarded, both for the
+    reasons ``directory_named_in`` gives.
+    """
+    try:
+        here = (Path(base) if base is not None else Path.cwd()).resolve()
+    except OSError:
+        return ""
+
+    found: list[str] = []
+    words = (task or "").split()
+    for index, word in enumerate(words):
+        candidate = _without_prose_punctuation(word)
+        # Must begin with a letter or a digit, whichever half of the gate goes
+        # on to accept it. Two measurements made this one rule rather than two:
+        # `C:\Users\nvps7` holds a directory literally named `-p`, so "run it
+        # with -p" would offer it; and `.next` ships a `package.json`, so the
+        # project test below cannot be what declines a build cache.
+        if not candidate or not candidate[0].isalnum():
+            continue
+        previous = _without_prose_punctuation(words[index - 1]).lower() if index else ""
+        if previous not in _LOCATIVE and not _looks_like_a_name(candidate):
+            continue
+        try:
+            target = (here / candidate).resolve()
+            # A descendant, or nothing. `here` itself is not an offer -- it is
+            # the default already -- and anything outside it has to be spelled
+            # out in full, which is what the other rule reads.
+            if target == here or here not in target.parents:
+                continue
+            if not target.is_dir():
+                continue
+            # A bare name is the one candidate whose meaning has to be guessed,
+            # so it has to look like a project. A path with a separator in it
+            # was spelled out, and `directory_named_in` honours those without
+            # argument; asking more of this one would be inconsistent with the
+            # rule beside it.
+            if "/" not in candidate and "\\" not in candidate:
+                if not _looks_like_a_project_root(target):
+                    continue
+            found.append(str(target))
+        except (OSError, ValueError):
+            # Too long, a reserved name, a bad drive. Not a directory we can
+            # offer, and not a reason to fail the prompt.
+            continue
+    return max(found, key=len, default="")
+
+
 def project_directory(
-    session: Session, terminal: Terminal = HEADLESS
+    session: Session, terminal: Terminal = HEADLESS, task: str = ""
 ) -> str | None:
     """Where the agent should work. Asked once per conversation, then remembered.
 
@@ -815,7 +1122,16 @@ def project_directory(
     if session.directory:
         return session.directory
 
-    here = str(Path.cwd())
+    # The task's own directory in preference to wherever `mj` happens to be
+    # running, so pressing Enter lands the agent *in* the project rather than
+    # above it. `directory_named_in` has the measured cost of the old default.
+    #
+    # Two rules, in this order on purpose: a path the user spelled out beats a
+    # name matched against the current directory. `child_named_in` exists
+    # because the first rule only recognises a token with a separator in it, and
+    # "fix the build in escalation-timer" has none -- which cost a run its whole
+    # step budget.
+    here = directory_named_in(task) or child_named_in(task) or str(Path.cwd())
     for _attempt in range(MAX_DIRECTORY_ATTEMPTS):
         try:
             answer = terminal.ask(f"  Where should the agent work? [{here}] ").strip()
@@ -876,9 +1192,24 @@ def run_agent(
     # three entry points and they cannot disagree about the answer. The offers
     # call this first so the directory they *print* is the one that will be
     # used; by the time it is reached again here it is a read.
-    root = project_directory(session, terminal)
+    #
+    # The task is passed because it often *names* the directory, and whichever
+    # of the three call sites runs first decides the answer for the whole
+    # conversation. All three have it in scope, so none of them is the one that
+    # settles the root without looking.
+    root = project_directory(session, terminal, task)
     if root is None:
         return
+
+    # One run's worth of memory, not one conversation's. `cli.terminal()` builds
+    # its gate once per `mj chat` session, so without this a call declined in
+    # one task would be auto-declined in an unrelated later one, and an `a`
+    # given for one task would still be granting that program an hour later.
+    # Duck-typed because the headless default and every test lambda have no such
+    # method and need none.
+    forget = getattr(terminal.confirm, "forget", None)
+    if callable(forget):
+        forget()
 
     try:
         outcome = agent.run(
@@ -887,6 +1218,15 @@ def run_agent(
             root=root,
             confirm=terminal.confirm,
             write=terminal.write,
+            # The terminal answers it, because the user is the only one who
+            # knows whether a long `npm install` is progressing — and it is
+            # handed over rather than composed here, because what this needs is
+            # not just a reader of stdin but a decision about whether there is
+            # anybody there. `cli` makes that decision once, with the same
+            # predicate and the same function `mj do` uses, so the two paths
+            # cannot disagree about the identical call. `None` is the headless
+            # answer and means "kill on the limit".
+            keep_waiting=terminal.keep_waiting,
             # The whole point of the change: `/agent` used to hand over the task
             # string and nothing else, so a plan worked out over ten messages
             # arrived as one sentence and had to be retyped.
@@ -1023,8 +1363,36 @@ def _resolved(handoff, outcome: str) -> str:
     return "\n\n".join(parts)
 
 
-def _restate_last_answer(session: Session, content: str) -> None:
-    """Rewrite the assistant turn just stored, in both the context and the record.
+def last_answer(session: Session) -> tuple[Turn | None, Turn | None]:
+    """Which turn ``_restate_last_answer`` would rewrite, held as an identity.
+
+    Captured by a caller that is about to append *more* turns before it restates,
+    so "the last assistant turn" will have stopped meaning the one it meant. See
+    ``_restate_last_answer`` for what that cost.
+
+    One per record, because ``turns`` and ``log`` diverge — ``compact`` rewrites
+    the context and leaves the record whole — so a position in one is not a
+    position in the other. The objects are the address instead, which stays
+    valid however much is appended after them.
+
+    Spelled as a pair rather than built by a comprehension, so the type says
+    there is exactly one target per record: a one-element tuple would make the
+    ``zip`` below truncate in silence and ``log`` would never be rewritten,
+    which is the failure this module's type checking is turned up to catch.
+    """
+
+    def answer_in(record: list[Turn]) -> Turn | None:
+        return record[-1] if record and record[-1].role == "assistant" else None
+
+    return (answer_in(session.turns), answer_in(session.log))
+
+
+def _restate_last_answer(
+    session: Session,
+    content: str,
+    answer: tuple[Turn | None, Turn | None] | None = None,
+) -> None:
+    """Rewrite an assistant turn in both the context and the record.
 
     ``send`` appends the reply the moment it arrives, so by the time anything
     inspects it the raw text is already in ``turns`` *and* ``log``. Suppressing
@@ -1034,15 +1402,42 @@ def _restate_last_answer(session: Session, content: str) -> None:
     harm, kept in every place it did.
 
     The rule: what is stored is what you were shown.
+
+    ── WHY THE TURN IS NAMED AND NOT COUNTED ────────────────────────────────
+    This addressed it as ``record[-1]``, and ``_offer_agent`` calls it from a
+    ``finally`` *after* ``run_agent`` has appended the hand-off turn and the
+    agent's report. So the last assistant turn was no longer the model's reply:
+    **it was the report, and this overwrote it.**
+
+    Measured in a real session — the agent ran 24 steps, edited a file, and the
+    stored conversation held ``[I asked the agent to: ...]`` followed by
+    ``[Handed to the agent.]`` and nothing else. No report, and the bare
+    ``NEEDS_AGENT:`` line still sitting above it untouched. One mis-aimed line
+    destroyed the thing it should have left alone and left the thing it was
+    written to remove. The conversation then said, accurately, "no report from
+    the agent", re-issued the task three times, and finally wrote four files
+    into the chat by hand.
+
+    ``answer`` is ``last_answer``'s capture, taken before those appends. ``None``
+    means "the last one", which is right for every caller that restates before
+    anything else is written. A target that is no longer in the record is left
+    alone rather than falling back to the tail — falling back is the defect, and
+    ``_offer_agent`` relies on that no-op in place of a flag.
     """
-    for record in (session.turns, session.log):
-        if record and record[-1].role == "assistant":
-            # `kind` carried across rather than defaulted away. No assistant
-            # turn sets one today, so nothing is broken — but this rebuilt the
-            # Turn from scratch, so the first one that does would have had it
-            # silently erased by a function whose job is only to change the
-            # text. `replace` keeps every field this does not mean to touch.
-            record[-1] = replace(record[-1], content=content, at=_now())
+    targets = answer if answer is not None else last_answer(session)
+    for record, target in zip((session.turns, session.log), targets):
+        if target is None:
+            continue
+        for index in range(len(record) - 1, -1, -1):
+            if record[index] is target:
+                # `kind` carried across rather than defaulted away. No assistant
+                # turn sets one today, so nothing is broken — but this rebuilt
+                # the Turn from scratch, so the first one that does would have
+                # had it silently erased by a function whose job is only to
+                # change the text. `replace` keeps every field this does not
+                # mean to touch.
+                record[index] = replace(target, content=content, at=_now())
+                break
 
 
 def _offer_agent(session, config, reply, asked_for, terminal: Terminal = HEADLESS) -> bool:
@@ -1067,6 +1462,12 @@ def _offer_agent(session, config, reply, asked_for, terminal: Terminal = HEADLES
     handoff = prompts.classify_reply(reply, asked_for)
     if handoff is None:
         return False
+
+    # Captured now, while "the last assistant turn" still means the model's
+    # reply. On the accepted path `run_agent` appends the hand-off turn and the
+    # agent's report before the `finally` below runs, and without this the
+    # restate overwrote the report — see `_restate_last_answer`.
+    answer = last_answer(session)
 
     shown: list[str] = []
     if handoff.kept:
@@ -1110,7 +1511,7 @@ def _offer_agent(session, config, reply, asked_for, terminal: Terminal = HEADLES
         # process happens to be running is a fact about the process, not
         # something said in the conversation — the same line `run_agent` draws
         # for the compaction notice.
-        root = project_directory(session, terminal)
+        root = project_directory(session, terminal, task)
         if root is None:
             return True
         terminal.write(f"  (the agent will work in {root})")
@@ -1130,11 +1531,28 @@ def _offer_agent(session, config, reply, asked_for, terminal: Terminal = HEADLES
         # Accepted. The hand-off is recorded by `run_agent`, which appends
         # `[I asked the agent to: ...]` and the report — so this turn says
         # nothing further and is simply the prose the model wrote.
+        #
+        # ── WHY THIS ONE PATH RESTATES EARLY ────────────────────────────────
+        # `run_agent` builds the agent's background out of this conversation, so
+        # a turn still holding `NEEDS_AGENT:` hands the agent a marker from the
+        # chat protocol *inside the block it is told is not instructions* — and
+        # the task a second time, which is the double reading `skip` exists to
+        # prevent and cannot, because `_SKIP_MIN` is 40 characters and an
+        # ordinary hand-off task is shorter. Measured: the briefing read
+        # "Majordomo: NEEDS_AGENT: rework the parser".
+        #
+        # No flag is needed to stop the `finally` doing it twice. `answer` is an
+        # identity and this call installs a new `Turn`, so the capture matches
+        # nothing afterwards and the restate below no-ops — the behaviour
+        # `_restate_last_answer` already specifies for a target that is gone.
+        # It still fires on the decline and directory-abort paths, which is the
+        # only reason it exists.
         outcome = ""
+        _restate_last_answer(session, _resolved(handoff, outcome), answer)
         run_agent(session, config, task, terminal)
         return True
     finally:
-        _restate_last_answer(session, _resolved(handoff, outcome))
+        _restate_last_answer(session, _resolved(handoff, outcome), answer)
 
 
 def read_into(session: Session, path: str, terminal: Terminal = HEADLESS) -> bool:
@@ -1549,7 +1967,8 @@ def _offer_plan(session, config, plan: str, terminal: Terminal = HEADLESS) -> No
     ``agent.run``'s — and now asks for the one that will actually be used,
     before the question rather than after it.
     """
-    root = project_directory(session, terminal)
+    # The plan is the task here, and it is the thing that names a directory.
+    root = project_directory(session, terminal, plan)
     if root is None:
         return
 

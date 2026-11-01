@@ -2520,3 +2520,113 @@ def test_a_failure_body_of_any_json_shape_does_not_raise(body):
 
     assert "HTTP 500" in line
     assert body.decode()[:40] in line        # the raw body still comes through
+
+
+def test_a_lone_surrogate_in_a_reply_cannot_poison_the_conversation():
+    """`json.loads` turns a `\ud83d` escape into a real lone surrogate, so a
+    reply can carry one with no console anywhere near it. Nothing downstream
+    can encode one: the request body raises, and `session.save` raises too
+    because it writes with `ensure_ascii=False`. One broken escape would make
+    the conversation unsendable *and* unsaveable from then on."""
+    broken = json.loads('"\ud83d"')
+    assert 0xD800 <= ord(broken) <= 0xDFFF
+
+    text = llm.as_text(broken)
+
+    # Both the things that used to raise.
+    text.encode("utf-8")
+    json.dumps({"content": text}, ensure_ascii=False).encode("utf-8")
+
+
+def test_as_text_still_answers_the_null_content_rule():
+    """The rule it absorbed: free-tier models return `content: null` on a
+    filtered completion, and returning that verbatim pushed an AttributeError
+    up through callers that only guard against LLMError."""
+    assert llm.as_text(None) == ""
+    assert llm.as_text(0) == ""
+    assert llm.as_text({"text": "no"}) == ""
+
+
+def test_text_that_is_already_sendable_is_handed_back_unchanged():
+    """A real emoji is four well-formed bytes and must survive untouched --
+    this replaces broken halves, not anything a model legitimately wrote."""
+    for text in ("plain", "🔒 locked", "café", ""):
+        assert llm.as_text(text) == text
+
+
+def _reply_with_arguments(blob):
+    """One tool call carrying this arguments string, through `_sendable`."""
+    message = {
+        "role": "assistant",
+        "content": "writing it now",
+        "tool_calls": [
+            {
+                "id": "1",
+                "type": "function",
+                "function": {"name": "write_file", "arguments": blob},
+            }
+        ],
+    }
+    broken = set()
+    try:
+        json.loads(blob)
+    except ValueError:
+        broken.add(0)
+    return message, llm._sendable(message, broken)
+
+
+def test_a_lone_surrogate_in_tool_arguments_is_scrubbed_before_it_is_echoed():
+    """It is *valid JSON*, so `json.loads` succeeds, nothing is marked broken,
+    and until this the blob was echoed back untouched. httpx builds the body
+    with ``ensure_ascii=False``, so the request could not be built at all — and
+    that poisons every later request in the run, primary and fallback alike,
+    which is the shape `_sendable` was written for. `as_text` guards
+    ``Reply.text``; `agent.run` appends ``reply.raw``."""
+    blob = json.loads('"{\\"content\\": \\"\\ud83d\\"}"')
+    assert "\ud83d" in blob, "the fixture must carry a real half"
+
+    message, sent = _reply_with_arguments(blob)
+
+    # The thing that used to raise, done the way httpx 0.28.1 does it.
+    body = sent["tool_calls"][0]["function"]["arguments"]
+    json.dumps({"messages": [sent]}, ensure_ascii=False).encode("utf-8")
+    # Still parseable, which is the other requirement on the echo.
+    assert json.loads(body) == {"content": "?"}
+
+
+def test_a_surrogate_in_the_echoed_content_is_scrubbed_too():
+    """`as_text` cleans the text the program reads. This cleans the dict the
+    provider is sent, and they are different objects."""
+    message = {"role": "assistant", "content": "done \ud83d"}
+
+    sent = llm._sendable(message, set())
+
+    assert sent["content"] == "done ?"
+    json.dumps({"messages": [sent]}, ensure_ascii=False).encode("utf-8")
+
+
+def test_a_null_content_is_echoed_back_as_null():
+    """`as_text` answers "" for it, deliberately. The echo is meant to be
+    verbatim, and a provider that sent null is entitled to get it back — which
+    is why the scrub here is guarded by `isinstance` rather than reusing
+    `as_text`'s own answer for a non-string."""
+    message = {"role": "assistant", "content": None, "tool_calls": []}
+
+    assert llm._sendable(message, set())["content"] is None
+
+
+def test_a_message_with_nothing_wrong_is_handed_back_as_itself():
+    """Not a copy. ``Reply.raw``'s whole contract is that the next request
+    echoes it verbatim, so the common case must not go near a rebuild."""
+    message, sent = _reply_with_arguments('{"path": "a.txt"}')
+
+    assert sent is message
+
+
+def test_an_unparseable_blob_is_still_replaced_wholesale():
+    """The original fault, unchanged by the one beside it: the arguments are
+    already captured as ``__malformed__`` for the handler, so the echo only has
+    to parse."""
+    message, sent = _reply_with_arguments(r'{"re": "/\d+\path/"}')
+
+    assert sent["tool_calls"][0]["function"]["arguments"] == "{}"

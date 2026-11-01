@@ -64,6 +64,7 @@ possible — and means nothing in the code has to tell them apart.
 """
 from __future__ import annotations
 
+import codecs
 import shutil
 import sys
 from dataclasses import dataclass
@@ -97,6 +98,27 @@ _BACKSPACE = ("\b", "\x7f")
 #: only the first is what corrupted the prompt: the scan code stayed queued and
 #: arrived later as a letter.
 _PREFIXES = ("\x00", "\xe0")
+
+#: The two halves a character outside the basic plane arrives in.
+#:
+#: ``getwch`` returns one UTF-16 *code unit*, so every emoji is two calls: a
+#: high surrogate, then a low one. Exactly the ``_PREFIXES`` problem in a
+#: different alphabet — read one and leave the other, and the line is wrong.
+#:
+#: Inserting them separately is worse than a corrupted prompt, because a Python
+#: string keeps them as two code points and **nothing can encode a lone
+#: surrogate**. Measured, from a real session where one emoji was pasted into a
+#: message:
+#:
+#:     the model call failed: ... ('utf-8' codec can't encode characters in
+#:     position 36585-36586: surrogates not allowed)
+#:
+#: The request body could not be built, so the primary model and the fallback
+#: failed identically, before either was called. ``session.save`` writes with
+#: ``ensure_ascii=False`` and raises on one too, so a stored half would make a
+#: conversation unsendable *and* unsaveable from then on.
+_HIGH_SURROGATE = ("\ud800", "\udbff")
+_LOW_SURROGATE = ("\udc00", "\udfff")
 
 #: Scan codes for the keys worth handling, from the second ``getwch``.
 _UP, _DOWN = "H", "P"
@@ -288,6 +310,75 @@ _TAB = "\t"
 _TAB_WIDTH = 8
 
 
+def _console_encoding(out=None) -> str:
+    """The codepage a stream will encode to, or ``"ascii"`` when it cannot say.
+
+    Looked up rather than trusted. An ``encoding`` attribute naming a codec this
+    Python does not have would otherwise make `_drawable` refuse every character
+    it is given and turn a whole line into question marks, which is a worse
+    answer than assuming the narrowest codepage there is.
+    """
+    stream = out if out is not None else sys.stdout
+    encoding = getattr(stream, "encoding", None) or "ascii"
+    try:
+        codecs.lookup(encoding)
+    except (LookupError, TypeError):
+        return "ascii"
+    return encoding
+
+
+def _drawable(text: str, encoding: str | None = None) -> str:
+    """``text`` with anything this console's codepage refuses shown as ``?``.
+
+    ── WHY THE DEGRADING HAPPENS BEFORE THE DRAWING ─────────────────────────
+    `_redraw` moves the cursor and *then* writes. So a refusal part-way through
+    a repaint has already spent its ``\x1b[{row}A``, and retrying the same call
+    with the same ``row`` climbed a second time and drew the line one row higher
+    — over whatever was there. Measured on cp1252 at width 24, one emoji then
+    two keystrokes into a wrapped line: three rows of scrollback erased and the
+    line marching to row 0 and clamping there, where every later keystroke
+    repainted over the top of the screen. With an encodable character in the
+    same position nothing moved at all.
+
+    So this runs first, over the prompt as well as the text, and `_redraw` is
+    called once with a string that cannot refuse. There is still a net in
+    `_paint`, because an ``encoding`` attribute can lie, but it is no longer the
+    mechanism — which is the right order for a fault whose symptom is a cursor
+    in the wrong place.
+
+    **The prompt is degraded too, and that is the half that mattered.** The
+    prompt `chat.run` passes at every turn ends in U+203A, which cp437 and
+    cp850 have no byte for. `_paint` only ever rewrote the *text*, so on those
+    codepages the attempt and the retry both raised — and `read_line` wrote the
+    prompt raw before the loop in any case. That was a traceback out of ``mj
+    chat`` before a key was pressed, and `chat.run` catches ``EOFError`` and
+    ``KeyboardInterrupt`` only.
+
+    ── WHY ONE CHARACTER AT A TIME ──────────────────────────────────────────
+    ``text.encode(encoding, "replace").decode(encoding)`` is shorter and wrong
+    in a way that would be hard to find: how many characters come back is the
+    codec's business, and every column count in this module assumes one code
+    point is one column. Refusing per character makes that exact by
+    construction rather than by codec. The whole string is tried first, so the
+    ordinary keystroke still pays one ``encode`` and nothing else.
+    """
+    encoding = encoding or _console_encoding()
+    try:
+        text.encode(encoding)
+    except UnicodeEncodeError:
+        return "".join(_shown_as(character, encoding) for character in text)
+    return text
+
+
+def _shown_as(character: str, encoding: str) -> str:
+    """One character, or ``"?"`` if the codepage has no byte for it."""
+    try:
+        character.encode(encoding)
+    except UnicodeEncodeError:
+        return "?"
+    return character
+
+
 def _paint(prompt: str, text: str, cursor: int, row: int, ansi: bool) -> int:
     """Repaint the prompt for a buffer that may contain newlines.
 
@@ -307,7 +398,30 @@ def _paint(prompt: str, text: str, cursor: int, row: int, ansi: bool) -> int:
     """
     shown = on_one_line(text)
     at = cursor if shown is text else len(shown)
-    return _redraw(prompt, shown, at, row, ansi=ansi)
+    # The console cannot necessarily encode what is in the line — an emoji on a
+    # legacy codepage, now that a surrogate pair becomes one real character, or
+    # the prompt's own U+203A on cp437. The *buffer* keeps it, because it is
+    # what was typed and what will be sent; only the drawing degrades. A
+    # traceback here would cost the whole line instead of one glyph, which is
+    # the trade `cli.safe_print` makes for the same reason and in the same words
+    # — not shared with it because `keys` sits below `cli` in the import order
+    # and reaching up for it is how this module stopped being importable
+    # without a console.
+    try:
+        return _redraw(_drawable(prompt), _drawable(shown), at, row, ansi=ansi)
+    except UnicodeEncodeError:
+        # `_drawable` said this would encode and the stream disagreed, so the
+        # ``encoding`` attribute lied. Nothing left to believe, so: ASCII.
+        #
+        # **``0``, not ``row``.** This is the net for the fault `_drawable`
+        # describes, and repeating the ascent is exactly how that fault worked.
+        # Zero is not a guess: everything `_paint_frame` writes before the text
+        # is ASCII, so the climb and the ``\r\x1b[0J`` both landed, and the
+        # cursor is at the start of the line's first row with the screen below
+        # it already cleared. Which is what ``row=0`` means.
+        return _redraw(
+            _drawable(prompt, "ascii"), _drawable(shown, "ascii"), at, 0, ansi=ansi
+        )
 
 
 def _redraw(
@@ -698,7 +812,10 @@ def read_line(
     # The line in progress, kept while browsing so Down returns you to it.
     pending = ""
 
-    sys.stdout.write(prompt)
+    # Degraded like every other write of it. This one is before the loop, so
+    # `_paint` never gets the chance, and the prompt is the string in this
+    # module most likely to hold a character a legacy codepage refuses.
+    sys.stdout.write(_drawable(prompt))
     sys.stdout.flush()
 
     if dictate is not None and dictate_now:
@@ -714,6 +831,26 @@ def read_line(
 
     while True:
         char = msvcrt.getwch()
+
+        # One character, even when the console hands it over in halves. See
+        # `_HIGH_SURROGATE` for what the halves cost if they reach the buffer.
+        # Done before the rotation below, so `before`/`previous` see the
+        # character rather than a piece of one.
+        if _HIGH_SURROGATE[0] <= char <= _HIGH_SURROGATE[1]:
+            partner = msvcrt.getwch()
+            if _LOW_SURROGATE[0] <= partner <= _LOW_SURROGATE[1]:
+                # `surrogatepass` so the pairing rule is the standard library's
+                # and not a second copy of UTF-16 arithmetic living here.
+                char = (char + partner).encode("utf-16", "surrogatepass").decode(
+                    "utf-16"
+                )
+            else:
+                # A half with no partner, which the console should never send.
+                # The orphan is dropped and the key that *did* arrive is kept
+                # and handled as itself — including when it is a `_PREFIXES`
+                # byte, which the branch below then completes correctly.
+                char = partner
+
         # Rotated here, immediately after the read, so no branch below can
         # forget it — and every one of them `continue`s. `before` is what came
         # in last time; `previous` is already correct for next time.
@@ -866,6 +1003,22 @@ def read_line(
             # Tab is handled above, as spaces.
             continue
 
+        if _HIGH_SURROGATE[0] <= char <= _LOW_SURROGATE[1]:
+            # A half that survived the join above: a high one whose partner was
+            # another high one, or a low one that arrived first and so was never
+            # offered to the join at all. The console should never send either,
+            # and that is the argument for the guard rather than against it —
+            # what is at stake is not a wrong glyph but a conversation that can
+            # be neither sent nor saved, as `_HIGH_SURROGATE` records. So the
+            # invariant is enforced where the buffer is written, rather than
+            # inferred from the join: at most one half can reach this line, and
+            # none reaches the buffer.
+            #
+            # One comparison, because the two ranges are contiguous. An expanded
+            # tab sorts below it and a joined astral character above it, so
+            # both pass.
+            continue
+
         text = text[:cursor] + char + text[cursor:]
         # `len(char)`, not 1 — an expanded tab is eight characters. Written as 1
         # first, which left the cursor inside the run of spaces so everything
@@ -877,8 +1030,14 @@ def read_line(
             # 51 erase-to-end-of-screen repaints and 2,197 bytes. A terminal
             # echoing one character cannot flicker, because there is no frame in
             # which the line is missing.
-            sys.stdout.write(char)
-            sys.stdout.flush()
+            try:
+                sys.stdout.write(char)
+                sys.stdout.flush()
+            except UnicodeEncodeError:
+                # This fast path writes the raw character, so it is the one
+                # place the console's codepage can refuse. `_paint` knows how
+                # to degrade; the buffer is untouched either way.
+                row = _paint(prompt, text, cursor, row, ansi)
             continue
         row = _paint(prompt, text, cursor, row, ansi)
 
@@ -1008,6 +1167,10 @@ def _paint_options(
     where it is.
     """
     window = options[top : top + visible]
+    # The list is drawn from whatever the caller passed — model names, session
+    # titles — and goes to a console that may not be able to encode it. The same
+    # fault as the line editor's, so the same helper.
+    encoding = _console_encoding(out)
 
     if ansi is None:
         ansi = _ansi_available(out)
@@ -1016,9 +1179,13 @@ def _paint_options(
         # No cursor control, so no repainting: print the list once per keypress
         # and let it scroll. Ugly, and only reachable on a terminal that cannot
         # do what every terminal since 1979 can.
-        out.write(prompt + "\n")
+        out.write(_drawable(prompt, encoding) + "\n")
         for index, text in enumerate(window):
-            out.write(("> " if top + index == cursor else "  ") + text + "\n")
+            out.write(
+                ("> " if top + index == cursor else "  ")
+                + _drawable(text, encoding)
+                + "\n"
+            )
         out.flush()
         return 0
 
@@ -1028,14 +1195,14 @@ def _paint_options(
     out.write("\r\x1b[0J")
 
     width = _terminal_width(out)
-    out.write(prompt[: width - 1] + "\n")
+    out.write(_drawable(prompt, encoding)[: width - 1] + "\n")
     for index, text in enumerate(window):
         selected = top + index == cursor
         marker = "> " if selected else "  "
         # Reverse video for the selected row, and a marker as well rather than
         # instead: a highlight alone is invisible in a terminal whose theme
         # ignores it, and on a copy-pasted screenshot.
-        body = (marker + text)[: width - 1]
+        body = _drawable(marker + text, encoding)[: width - 1]
         out.write(f"\x1b[7m{body}\x1b[0m\n" if selected else body + "\n")
 
     # ASCII only. This writes straight to the stream rather than through
@@ -1063,9 +1230,10 @@ def _finish_options(painted: int, out) -> None:
 
 def _choose_by_number(prompt: str, options: list[str], out) -> int | None:
     """The fallback: a numbered list and one number."""
-    out.write(prompt + "\n")
+    encoding = _console_encoding(out)
+    out.write(_drawable(prompt, encoding) + "\n")
     for index, text in enumerate(options, start=1):
-        out.write(f"  {index:>2}. {text}\n")
+        out.write(f"  {index:>2}. {_drawable(text, encoding)}\n")
     out.flush()
 
     try:

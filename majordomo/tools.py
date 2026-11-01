@@ -55,6 +55,7 @@ and act on, which is almost always what you want.
 """
 from __future__ import annotations
 
+import difflib
 import os
 import re
 import signal
@@ -62,6 +63,8 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
+
+from majordomo import markers
 
 #: Longer than this and a tool result starts crowding out the conversation.
 #: Truncation is always stated, so the model can ask for a narrower slice.
@@ -215,9 +218,26 @@ class Tool:
     #: Returns an ``"ERROR: …"`` string when these arguments cannot be used at
     #: all, else "". Checked *before* the gate, so a call that could never run
     #: does not interrupt anyone to ask about it — see ``Tool.unusable``.
-    reject: Callable[[dict], str] | None = None
+    #:
+    #: **The boundary is wider than "cannot run", and deliberately so.** A call
+    #: is also refused when an ungated tool returns the same thing and the error
+    #: says which — ``_refuse_listing`` is the one case, and its docstring
+    #: argues it against ``_refuse_missing_directory``'s recorded objection to
+    #: exactly this widening. The condition on the wider half is strict: there
+    #: has to be an *exact* free equivalent, and the error has to name it, so
+    #: the model is redirected rather than stopped. Anything short of that
+    #: belongs in a tool description, not here.
+    #:
+    #: Takes the project root as well as the arguments, because one refusal
+    #: needs it: a ``cd`` to a directory that is not there is worth answering
+    #: with *the directory that is*, and a near-miss against it is worth
+    #: pointing out. The two older rejects are pure functions of their argv and
+    #: ignore it. Anything that wants the root must still be a pure function of
+    #: these two — ``_git_reject`` records the rule, and why
+    #: ``_refuse_foreign_repo`` stays after the gate instead: it shells out.
+    reject: Callable[[Path, dict], str] | None = None
 
-    def unusable(self, arguments: dict) -> str:
+    def unusable(self, root: Path, arguments: dict) -> str:
         """Why this call cannot run, or "" if it can.
 
         Exists because of what a real session looked like::
@@ -235,7 +255,7 @@ class Tool:
         if self.reject is None:
             return ""
         try:
-            return self.reject(arguments)
+            return self.reject(root, arguments)
         except Exception:  # pragma: no cover - a validator must never raise
             return ""
 
@@ -941,6 +961,9 @@ TOOLS: dict[str, Tool] = {
             command={"type": "string", "description": "The command to run"},
         ),
         needs_confirmation=True,
+        reject=lambda root, arguments: _reject_command(
+            root, arguments.get("command", "")
+        ),
     ),
     "git": Tool(
         name="git",
@@ -961,7 +984,7 @@ TOOLS: dict[str, Tool] = {
         ),
         needs_confirmation=True,
         gate=lambda arguments: _git_needs_approval(arguments.get("args")),
-        reject=lambda arguments: _git_reject(arguments.get("args")),
+        reject=lambda _root, arguments: _git_reject(arguments.get("args")),
     ),
     "github": Tool(
         name="github",
@@ -997,7 +1020,7 @@ TOOLS: dict[str, Tool] = {
         ),
         needs_confirmation=True,
         gate=lambda arguments: _gh_needs_approval(arguments.get("args")),
-        reject=lambda arguments: _gh_reject(arguments.get("args")),
+        reject=lambda _root, arguments: _gh_reject(arguments.get("args")),
     ),
 }
 
@@ -1261,8 +1284,26 @@ def _truncate(text: str) -> str:
 
 
 #: Directories never worth a model's context, and never worth walking.
+#:
+#: The framework build caches were added after a measurement on a real project:
+#: ``list_files`` on a Next.js app returned 126 lines, of which **81 lines and
+#: 3,363 of 4,887 characters were ``.next/``** — 69% of everything the model was
+#: shown about the project whose build it had been asked to fix.
+#:
+#: Only names that are unambiguously build output. ``out``, ``target`` and
+#: ``coverage`` are build directories in some projects and perfectly good source
+#: directories in others, and this repository is the argument: ``build`` is in
+#: the list and could as easily have been real. A wrong entry here is invisible
+#: — the files simply are never mentioned — which is the reason to hold the bar
+#: at "unambiguous" rather than at "usually".
+#:
+#: Shared with ``grep``, so this narrows what a search reaches too. Intended: a
+#: match inside a build cache is a match in a copy. Pointing ``directory`` *at*
+#: one still lists it, by the asymmetry ``_walk`` documents below.
 _NOISE = frozenset({".git", "__pycache__", ".pytest_cache", "node_modules",
-                    ".venv", "venv", ".mypy_cache", "dist", "build"})
+                    ".venv", "venv", ".mypy_cache", "dist", "build",
+                    ".next", ".nuxt", ".svelte-kit", ".turbo",
+                    ".parcel-cache", ".ruff_cache", ".tox"})
 
 #: How many files one walk looks at before it stops and says so.
 #:
@@ -1314,7 +1355,9 @@ class Walk:
         return notes
 
 
-def _walk(base: Path, target: Path, pattern: str = "") -> Walk:
+def _walk(
+    base: Path, target: Path, pattern: str = "", ceiling: int = 0
+) -> Walk:
     """Every file at or below ``target`` matching ``pattern``, confined to ``base``.
 
     Replaces ``sorted(target.rglob(...))``, which had three faults.
@@ -1348,6 +1391,12 @@ def _walk(base: Path, target: Path, pattern: str = "") -> Walk:
       deliberately *at* ``node_modules/foo`` now lists it instead of returning
       nothing. Asking for a directory by name is a different act from walking
       into it, and only the second is noise.
+
+    ``ceiling`` lowers ``MAX_WALK_FILES`` for one call, and exists for
+    ``project_map``, which runs *before the first model call* and would
+    otherwise inherit a bound chosen for a tool the model asks for. The default
+    of ``0`` means "the module's", so both tools are untouched. See
+    ``_MAP_WALK_CEILING`` for why a caller would want a smaller one.
     """
     pattern = (pattern or "*").strip() or "*"
     # `Path.match` anchors from the right, which is exactly the `**/` that
@@ -1365,13 +1414,14 @@ def _walk(base: Path, target: Path, pattern: str = "") -> Walk:
     found: list[Path] = []
     seen = 0
     stopped_early = False
+    most = ceiling or MAX_WALK_FILES
     for directory, subdirectories, names in os.walk(target, onerror=note_failure):
         # In place, and before descending.
         subdirectories[:] = [d for d in subdirectories if d not in _NOISE]
         here = Path(directory)
         for name in names:
             seen += 1
-            if seen > MAX_WALK_FILES:
+            if seen > most:
                 stopped_early = True
                 break
             path = here / name
@@ -1417,6 +1467,215 @@ def _relative(base: Path, path: Path) -> str:
 #: ``directory`` for list/grep.
 _PATH_ARGUMENTS = ("path", "directory")
 
+
+
+#: How much of the briefing a project map may take.
+#:
+#: Derived the way ``chat.AGENT_BRIEFING_CHARS`` is, and the two are the only
+#: things in the seed that are sized rather than given. Measured whole, label
+#: included: this repository is 2,012 characters and the Next.js app that
+#: prompted the change is 1,550 once ``.next`` is pruned.
+#:
+#: 2,500 rather than the 2,100 that would just admit both, and the headroom is
+#: the point: one file over the budget does not shorten the map, it **changes
+#: which map you get**, from every file to the top level. That cliff is
+#: invisible from outside, so the constant sits clear of where the measured
+#: projects are rather than exactly at it. Above this there is nothing to buy,
+#: because the fallback is strictly better than a slice of a recursive listing.
+#:
+#: ~2,500 characters is roughly 600 tokens. ``agent.run`` re-sends the seed on
+#: every one of up to ``MAX_TURNS`` calls and ``compact`` can never fold it, so
+#: this is ~15k tokens across a full run — under half of what the conversation
+#: briefing already spends, and bought against the model calls it saves.
+#:
+#: The budget governs the **whole returned string** on both branches, label and
+#: all. Measuring only the listing is how the two branches first disagreed:
+#: this repository was accepted at 2,012 characters against a 2,000 budget.
+PROJECT_MAP_CHARS = 2_500
+
+#: How many files the map's own walk looks at before giving up on completeness.
+#:
+#: Not ``MAX_WALK_FILES``. That is 20,000, chosen for a tool the model asks for,
+#: and its own comment measures a home directory at **124 seconds** even with
+#: ``_NOISE`` pruned. This walk runs before the first model call, on a directory
+#: that is routinely ``C:\Users\<name>`` because that is what pressing Enter at
+#: the prompt gives you, so inheriting that bound would mean a two-minute freeze
+#: before the agent said anything.
+#:
+#: 500 because the budget above cannot show more than about 250 paths at any
+#: plausible path length, so a project with more files than this is going to get
+#: the top level regardless. Double that, so the "it fits whole" decision is
+#: never taken on a walk that stopped early.
+_MAP_WALK_CEILING = 500
+
+#: The two labels, and the difference between them is the point.
+#:
+#: A listing has to say which of the two things it is, because a *silently*
+#: partial one is how a model becomes confidently wrong: capped at any size
+#: worth re-sending, a recursive alphabetical listing of a monorepo is fifty
+#: lines of ``apps/admin/...``, and the cheapest reading of that is "this
+#: project is the admin app" with nothing in the seed to disagree.
+#:
+#: So there is no partial recursive state at all. Either every file, or the top
+#: level, each labelled for what it is.
+_MAP_EVERYTHING = "Every file in the project:"
+_MAP_TOP_LEVEL = "The project's top level, and only that:"
+
+#: Appended when even the top level did not fit. Named like
+#: ``WALK_CEILING_NOTICE``, and counting entries rather than characters because
+#: ``TRUNCATION_NOTICE`` states ``MAX_RESULT_CHARS`` and would be a false
+#: sentence at this budget.
+MAP_ELIDED_NOTICE = "… and {more:,} more here. list_files will show them."
+
+
+def project_map(root: Path, budget: int = PROJECT_MAP_CHARS) -> str:
+    """The project's files, for the agent's briefing. "" when they cannot be read.
+
+    ── WHAT THIS IS FOR ─────────────────────────────────────────────────────
+    The agent used to be told the project *path* and nothing about its contents,
+    so its first move had to be a discovery call — and measured, it spent those
+    calls on the shell: ``ls .``, then ``ls -la``, then ``dir /s /a``. Each one
+    is a model call against the step budget **and** an approval prompt, because
+    ``run_command`` is gated unconditionally and ``ls`` is indistinguishable
+    from ``rm -rf`` to ``Tool.requires_approval``.
+
+    Four things already told the model not to do that: ``run_command``'s own
+    description, ``agent.BROWSING_NOTE``, the README, and a test's docstring.
+    They fail for one structural reason, and it is not that they are too gentle
+    — it is *where* they are. A tool description is read once the model has
+    already chosen that tool; the note arrives after the approvals are spent;
+    the README is never read at all. This is in the first message, before
+    anything has been decided, and it answers the question instead of
+    forbidding the wrong way to ask it.
+
+    ── WHY THERE IS NO TRUNCATED RECURSIVE LISTING ──────────────────────────
+    See ``_MAP_EVERYTHING``. Complete, or the top level, never a slice.
+
+    ── WHAT IT OWES ITS CALLER ──────────────────────────────────────────────
+    **Never an ``ERROR:``.** Every other string in this module is a tool result,
+    where an error is the answer. This one is part of a prompt, so a failure has
+    to read as absence: an unreadable or vanished root yields ``""`` and
+    ``agent.run`` omits the section. ``Tool.unusable`` has the house style for a
+    validator that must not raise; this is the same rule one layer up.
+
+    **Nothing that can forge the fence.** It sits immediately before
+    ``BACKGROUND_OPEN`` in the same message, so a file named
+    ``<<<END EARLIER CONVERSATION>>>.md`` — legal on POSIX — would close a fence
+    it is not inside, or open one. ``markers.defang_background`` is shared with
+    ``chat.agent_briefing`` for this. A path containing a newline is dropped
+    outright rather than defanged: there is nothing to preserve in it and it
+    would break the one-path-per-line shape everything below assumes.
+
+    **The same exclusions as the tool.** ``is_sensitive`` is applied on both
+    paths, because the top-level branch does its own ``scandir`` and would
+    otherwise *name* ``.env`` in the prompt — the one place in this module
+    where listing a path and reading it are equally bad.
+    """
+    try:
+        base = Path(root).resolve()
+        if not base.is_dir():
+            return ""
+    except OSError:
+        return ""
+
+    whole = _map_everything(base, budget)
+    return whole or _map_top_level(base, budget)
+
+
+def _map_everything(base: Path, budget: int) -> str:
+    """The recursive listing, or "" if it is incomplete or too big to send.
+
+    ``skipped`` disqualifies it as surely as ``stopped_early`` does, and that
+    is the finding this function was written with and missed. A directory the
+    process cannot enumerate is counted there and dropped — and because
+    ``_walk`` collects files only, the directory itself never appears either.
+    Measured on a project of four files with one denied subdirectory: two
+    files listed, no mention of the subdirectory, under a label that asserts
+    completeness. Which is precisely what ``_MAP_EVERYTHING`` argues against,
+    and what ``Walk.notes`` already exists to prevent for the tools.
+
+    It does not become a *note* here, though, and that is deliberate: this
+    is the branch that could not see inside the directory, so it is the wrong
+    one to report from. Declining sends it to ``_map_top_level``, whose own
+    ``scandir`` names the unreadable directory correctly and needs no caveat.
+    It matters most where the root is a home directory, which is full of
+    directories a user process may not enumerate.
+    """
+    try:
+        walk = _walk(base, base, ceiling=_MAP_WALK_CEILING)
+    except OSError:
+        return ""
+    if walk.stopped_early or walk.skipped:
+        return ""
+    # Defanged per path rather than over the whole string at the end, so what
+    # is measured against the budget below is the text that is returned.
+    paths = [
+        markers.defang_background(path)
+        for path in (_relative(base, p) for p in walk.files)
+        if "\n" not in path
+    ]
+    if not paths:
+        # An empty project is not a failure, but it is also not worth a section
+        # of the prompt. The top-level branch will say the same thing shorter.
+        return ""
+    listing = f"{_MAP_EVERYTHING}\n" + "\n".join(paths)
+    # The label counts against the budget. See `PROJECT_MAP_CHARS`.
+    if len(listing) > budget:
+        return ""
+    return listing
+
+
+def _map_top_level(base: Path, budget: int) -> str:
+    """One level, directories marked. The fallback that is always complete."""
+    entries = []
+    try:
+        with os.scandir(base) as scan:
+            for entry in scan:
+                if entry.name in _NOISE or "\n" in entry.name:
+                    continue
+                try:
+                    is_directory = entry.is_dir()
+                except OSError:
+                    # Counted nowhere, unlike `_walk`'s `skipped`. This is a
+                    # prompt, and "3 entries could not be read" is a sentence
+                    # about this program rather than about the project.
+                    continue
+                if is_sensitive(base / entry.name):
+                    continue
+                # Defanged here, so the budget below measures what is sent.
+                name = markers.defang_background(entry.name)
+                entries.append(f"{name}/" if is_directory else name)
+    except OSError:
+        return ""
+    if not entries:
+        return ""
+
+    # The notice is *reserved* before an entry is accepted, not appended after
+    # the loop. Appending it after is how this branch returned 2,529 characters
+    # against a 2,500 budget — the same defect `PROJECT_MAP_CHARS` records on
+    # the other branch, one round later and one branch over. The reservation
+    # shrinks as entries drop, because the count inside the notice does.
+    #
+    # A budget too small for one entry plus its notice therefore yields "",
+    # and the section is omitted. That is the right answer: `list_files` is
+    # still there, and a listing of one arbitrary entry is not orientation.
+    ordered = sorted(entries)
+    kept: list[str] = []
+    spent = len(_MAP_TOP_LEVEL)
+    for index, name in enumerate(ordered):
+        left_out = len(ordered) - index - 1
+        reserved = (
+            len(MAP_ELIDED_NOTICE.format(more=left_out)) + 1 if left_out else 0
+        )
+        if spent + len(name) + 1 + reserved > budget:
+            break
+        kept.append(name)
+        spent += len(name) + 1
+    if not kept:
+        return ""
+    if len(kept) < len(ordered):
+        kept.append(MAP_ELIDED_NOTICE.format(more=len(ordered) - len(kept)))
+    return _MAP_TOP_LEVEL + "\n" + "\n".join(kept)
 
 def canonical_paths(root: Path, arguments: dict) -> dict:
     """The model's path arguments in the form the tools report back.
@@ -1613,6 +1872,29 @@ def _line_window(
     return first, last
 
 
+def _no_such(kind: str, given: str, target: Path) -> str:
+    """"ERROR: no file at x", plus where the tool actually looked.
+
+    Five handlers reported a miss by echoing the model's own string back —
+    ``no directory at src/lib`` — which cannot distinguish a wrong relative
+    path from a wrong project root. ``resolve`` already names the root when it
+    refuses a path for being outside the project, and ``_check_toplevel`` names
+    both the absolute path and the root, so these five were the inconsistency
+    rather than a policy waiting to be invented. One helper so they cannot
+    drift, which is the reason ``_format_result`` gives for existing at all.
+
+    The sentence about relative paths is not decoration. ``canonical_paths``
+    records a measured failure on this very surface — the model "had glued the
+    absolute root it was told in the seed (backslashes) onto a relative path it
+    wrote itself (forward slashes)" — so putting five more absolute paths into
+    results without steering back would lean on a known fault.
+    """
+    return (
+        f"ERROR: no {kind} at {given} — resolved to {target}. "
+        f"Paths are relative to the project directory."
+    )
+
+
 def read_file(
     root: Path,
     path: str = "",
@@ -1631,7 +1913,7 @@ def read_file(
     except Refused as exc:
         return f"ERROR: {exc}"
     if not target.is_file():
-        return f"ERROR: no file at {path}"
+        return _no_such("file", path, target)
 
     # Extraction is tried before the refusal, so a PDF reads as text where the
     # extra is installed and refuses clearly where it is not. Each failure names
@@ -1726,7 +2008,7 @@ def list_files(root: Path, directory: str = ".", pattern: str = "", **_ignored) 
     except Refused as exc:
         return f"ERROR: {exc}"
     if not target.is_dir():
-        return f"ERROR: no directory at {directory}"
+        return _no_such("directory", directory or ".", target)
 
     base = Path(root).resolve()
     walk = _walk(base, target, pattern)
@@ -1760,7 +2042,7 @@ def grep(
     # passed as `directory` walked nothing and reported "(no matches)", which
     # reads as "your pattern is wrong" rather than "that is not a directory".
     if not target.is_dir():
-        return f"ERROR: no directory at {directory}"
+        return _no_such("directory", directory or ".", target)
 
     base = Path(root).resolve()
     # grep prints matching *lines*, so confining the directory is not enough on
@@ -1882,7 +2164,7 @@ def delete_file(root: Path, path: str = "", **_ignored) -> str:
         # Named rather than silently succeeding. "Already gone" and "wrong path"
         # need different answers, and reporting success for both is how a typo
         # becomes a task that reports itself finished.
-        return f"ERROR: no file at {path}"
+        return _no_such("file", path, target)
     try:
         target.unlink()
     except OSError as exc:
@@ -1904,7 +2186,7 @@ def edit_file(
     except Refused as exc:
         return f"ERROR: {exc}"
     if not target.is_file():
-        return f"ERROR: no file at {path}"
+        return _no_such("file", path, target)
     if not old:
         return "ERROR: `old` is empty — use write_file to create a file"
 
@@ -1954,9 +2236,359 @@ def shell_name() -> str:
     return "/bin/sh"
 
 
-def run_command(root: Path, command: FromModel = "", **_ignored) -> str:
-    # Same guard as write_file and edit_file. A list here would reach
-    # subprocess with shell=True and fail somewhere less legible.
+#: Shell words that arrive somewhere before doing anything.
+_DIRECTORY_CHANGERS = ("cd", "chdir", "pushd")
+
+#: How close a failed path has to be to the project root before the refusal
+#: invites a comparison between the two. A guess, not a measurement: 0.8 keeps
+#: ``C:\Users\nvs7\x`` against ``C:\Users\nvps7`` (0.93 on the measured case)
+#: and drops an unrelated drive. Said plainly because the last round found a
+#: "measured" constant that had quietly stopped being one.
+_NEAR_MISS_RATIO = 0.8
+
+
+def _first_clause(command: str) -> str:
+    """The command line up to its first separator. Not a shell parser.
+
+    The only question asked of it is "does this line *begin* by changing
+    directory", so the separators are enough and the quoting rules are not. A
+    ``cd`` in a later clause is deliberately out of scope: ``npm i && cd dist
+    && ls`` is ordinary work, and the shape worth catching is a line whose whole
+    purpose is to arrive somewhere first.
+
+    ``&&`` is split before ``&`` so the longer operator wins; the order of this
+    tuple is load-bearing.
+    """
+    out = command
+    for separator in ("&&", "||", ";", "|", "&"):
+        out = out.split(separator)[0]
+    return out.strip()
+
+
+def _first_token(command: str) -> str:
+    """The first word of a command line, lowercased, or "".
+
+    One place, because there were four: this function, the ``cd`` refusal's
+    message, the gate's "is this the program I already approved" question, and
+    ``agent._is_browsing``. Four spellings of "the word at the front" is four
+    chances for one of them to disagree with the others, which is the shape of
+    defect this package keeps paying for elsewhere.
+
+    The whole line rather than ``_first_clause``, which is the same answer by
+    construction -- the first word cannot be in a later clause -- and does not
+    need the separator table to be right.
+    """
+    parts = command.strip().split()
+    return parts[0].lower() if parts else ""
+
+
+def _starts_by_changing_directory(command: str) -> bool:
+    """Does this line open with ``cd``, ``chdir`` or ``pushd``?"""
+    return _first_token(command) in _DIRECTORY_CHANGERS
+
+
+def _clauses(command: str) -> list[str]:
+    """Every clause of a command line, in order. Still not a shell parser.
+
+    ``_first_clause`` answers "what does this line start with" and throws the
+    rest away. Counting them is a different question -- *how many things does
+    this line run* -- and the gate needs it, because an approval that
+    generalises must not generalise over a command it never saw.
+
+    Quoting is ignored here as it is there, and the consequence is worth
+    stating: ``echo "a && b"`` counts as two. That direction is the safe one.
+    It makes the gate ask again about a line it could have let through, where
+    the other direction would let an unseen second command run.
+    """
+    return [part.strip() for part in re.split(r"&&|\|\||;|\||&", command) if part.strip()]
+
+
+def _one_program(command: str) -> str:
+    """The single program this line runs, or "" when it runs more than one.
+
+    ── WHAT THIS IS FOR ─────────────────────────────────────────────────────
+    An ``a`` at the gate -- approve this program for the rest of the task -- has
+    to be keyed on something. Two obvious choices are both wrong.
+
+    **Not the exact command line.** Measured: a run was asked about
+    ``npm install``, then ``timeout 60 npm install``, then ``npm install
+    --legacy-peer-deps``, then ``npm run build``. Byte-identical matching would
+    have recognised two of those eight prompts.
+
+    **Not the first word.** Every one of those eight lines began ``cd
+    escalation-timer &&``, because the agent was rooted above the project. An
+    ``a`` keyed on the first word would have been an ``a`` on ``cd``, which is
+    most of a shell.
+
+    So: a leading directory change is skipped, and the program is the first word
+    of what follows.
+
+    ── AND WHY IT REFUSES A CHAINED LINE ────────────────────────────────────
+    The blast radius, which is the only part of this that can hurt someone. If
+    one remembered program let any line containing it through, then an ``a`` on
+    ``npm`` would silently run ``npm install && rm -rf dist`` -- an approval the
+    user gave for one program, spent on a command they never read. So after the
+    optional ``cd`` there must be **exactly one** clause left. Anything chaining
+    more than one command is shown and confirmed every time, however familiar
+    its first word.
+
+    That rule is deliberate and is the thing to keep if this is ever widened.
+    """
+    clauses = _clauses(command)
+    if clauses and _starts_by_changing_directory(clauses[0]):
+        clauses = clauses[1:]
+    if len(clauses) != 1:
+        return ""
+    return _first_token(clauses[0])
+
+
+def _directory_target(command: str) -> str:
+    """The path a leading ``cd`` moves to, or "" when there is not one.
+
+    The whole remainder of the clause is the operand, not its first
+    whitespace-separated token: ``cd "C:\\Program Files\\x"`` would otherwise
+    yield ``"C:\\Program`` and be reported as a missing directory, which is a
+    false refusal on a command that works.
+
+    ``shlex`` is not used for the quotes. ``shlex.split(posix=True)`` treats a
+    backslash as an escape and eats every Windows path handed to it, while
+    ``posix=False`` keeps the quotes it was asked to remove. Stripping one
+    matched pair is the entire requirement and has no platform behaviour to get
+    wrong.
+    """
+    head, _, tail = _first_clause(command).partition(" ")
+    if head.lower() not in _DIRECTORY_CHANGERS:
+        return ""
+    tail = tail.strip()
+    # cmd's `/d` changes drive as well as directory and is the form most real
+    # Windows command lines use. Not skipping it would exempt exactly those.
+    if tail[:3].lower() == "/d ":
+        tail = tail[3:].strip()
+    if len(tail) >= 2 and tail[0] == tail[-1] and tail[0] in "\"'":
+        tail = tail[1:-1]
+    return tail
+
+
+def _approval_key(command: str) -> str:
+    """What an ``a`` at the gate remembers, or "" when nothing can be.
+
+    The program **and the place it was to run in**, because ``_one_program``
+    skips a leading directory change and the operand it skipped is part of what
+    the user was shown and approved. Keyed on the program alone, an ``a`` given
+    for ``cd app && npm install`` also covered ``cd C:\\elsewhere && npm run
+    whatever`` -- a different `package.json`, outside the project, and
+    ``npm run`` is arbitrary code. That is the same "approval spent on a command
+    nobody read" the chained-clause rule exists to stop: the clause count caught
+    an unseen *program* and exempted an unseen *location*.
+
+    The operand is the literal text, not a resolved path. ``cd app`` and ``cd
+    ./app`` are therefore different keys and the gate asks again, which is the
+    safe direction, and it avoids deciding that two spellings "are the same" --
+    ``_git_reject``'s docstring has what a second definition of that costs.
+
+    The measured win survives whole: all eight prompts in the run this was built
+    for began ``cd escalation-timer &&``, so they share one key and ``a`` still
+    answers five of them.
+    """
+    program = _one_program(command)
+    if not program:
+        return ""
+    # NUL, so no directory operand can collide with the separator.
+    return f"{_directory_target(command)}\0{program}"
+
+
+def _looks_absolute(target: str) -> bool:
+    """Is this a whole path rather than one relative to where we already are?
+
+    A token holding ``%``, ``$``, a backtick or ``!`` is left alone: it is an
+    expansion, and its value is not knowable from here. On Windows a leading
+    ``/`` is a flag far more often than a root, so it counts only on POSIX.
+    """
+    if any(character in target for character in "%$`!"):
+        return False
+    if re.match(r"^[A-Za-z]:[\\/]", target):
+        return True
+    if target.startswith("\\\\"):
+        return True
+    return target.startswith("/") and os.name != "nt"
+
+
+def _refuse_missing_directory(root: Path, command: str) -> str:
+    """"ERROR: …" for a command that opens by moving somewhere that is not there.
+
+    ── WHAT THIS IS FOR ─────────────────────────────────────────────────────
+    Measured. The model was told ``Project directory: C:\\Users\\nvps7`` in the
+    seed and then ran::
+
+        cd "C:\\Users\\nvs7\\escalation-timer" && dir -Recurse | findstr "src"
+
+    ``nvs7``. One character, in a path it had retyped and hand-escaped into
+    JSON. cmd.exe said "The system cannot find the path specified", and the run
+    then spent **eleven further steps and eleven further approvals** walking the
+    filesystem to find out where it was, hitting the step cap having built
+    nothing. The user reports the same corruption recurring, so it is treated
+    here as expected input rather than as an accident.
+
+    ── WHY THIS IS A REFUSAL AND NOT ADVICE ─────────────────────────────────
+    Because of what ``&&`` does: the shell stops at the failed ``cd`` and
+    nothing after it runs. The call is therefore impossible, which is exactly
+    what ``Tool.reject`` promises to catch and what makes skipping the prompt
+    honest — ``unusable``'s docstring has the principle, that "a prompt that
+    cannot lead anywhere is worse than no prompt".
+
+    An earlier draft refused an absolute ``cd`` *as such*, on the grounds that
+    ``run_command`` already starts in the project directory. That was dropped
+    and should stay dropped. It is a spelling filter rather than a guard —
+    ``cd ..`` and ``cd ..\\..`` are relative, would have been allowed, and walk
+    exactly the same tree, since ``run_command`` is deliberately outside the
+    path rules. The eleven probes would have rerun in a different spelling. It
+    would also have widened ``reject`` from "cannot run" to "discouraged", and
+    the next refusal added would inherit the looser meaning.
+
+    That last sentence came true: ``_refuse_listing`` is the next refusal and it
+    *is* on the wider ground. What it rests on is the *first* objection above
+    rather than this one — there was no free equivalent of ``cd``, so refusing
+    one spelling of it only moved the cost, where ``list_files`` is exactly what
+    ``ls`` does and the error names it. This warning was right about the price,
+    and it is paid in ``Tool.reject``'s comment, which now states both halves of
+    the boundary instead of one.
+
+    ── WHY IT HOLDS UP THE RIGHT PATH ───────────────────────────────────────
+    A refusal that says only "that is not there" throws away what is known. The
+    comparison is offered only on a near miss, because inviting one between two
+    paths with nothing in common is noise. It is measured against a *same-length
+    prefix* of the target: the target usually carries a subdirectory the root
+    does not, and comparing the whole strings scores the real case at 0.59,
+    below any threshold worth having.
+
+    This is not a confinement boundary and must not be described as one.
+    ``cmd /c "cd …"``, ``bash -lc``, ``make -C``, ``git -C`` and
+    ``npm --prefix`` all reach the same places; catching those would mean
+    parsing an arbitrary shell line, which this module avoids everywhere else
+    (``git`` and ``gh`` take argv lists and run without a shell). One
+    impossible shape is refused. Nothing is policed.
+    """
+    target = _directory_target(command)
+    if not target or not _looks_absolute(target):
+        return ""
+    try:
+        if Path(target).is_dir():
+            return ""
+    except OSError:
+        # Unusable as a path for some other reason. The shell can say so.
+        return ""
+
+    base = str(Path(root).resolve())
+    ratio = difflib.SequenceMatcher(
+        None, target[: len(base)].casefold(), base.casefold()
+    ).ratio()
+    near = (
+        f" — compare it with what you wrote"
+        if ratio >= _NEAR_MISS_RATIO
+        else ""
+    )
+    return (
+        f"ERROR: there is no directory at {target}, so this command cannot "
+        f"run: the shell stops at the failed `{_first_token(command)}` "
+        f"and nothing after it happens.\n"
+        f"The project directory is {base}{near}. run_command already starts "
+        f"there, so a path relative to it needs no prefix — and to look around, "
+        f"list_files and grep take a path as an argument and ask nobody."
+    )
+
+
+
+#: Programs whose whole job is to list a directory, which `list_files` does for
+#: free. Three, and the membership is the whole of the care in this rule.
+#:
+#: ``find`` is **not** here. On Windows ``find`` searches text inside files
+#: (``find "foo" x.txt``), a different program with a different purpose; on
+#: POSIX it carries ``-delete`` and ``-exec``. Telling those apart means parsing
+#: flags, which this module refuses to do everywhere else, and ``find`` was not
+#: in the measured sequence, so excluding it costs nothing.
+#:
+#: ``cat``/``type``/``head``/``tail`` are not here either, though ``read_file``
+#: is their free equivalent. They are pipeline and redirection citizens, and
+#: ``cat a b > c`` is a single clause that **writes a file**. Nothing is closed
+#: by refusing them anyway: ``read_file`` already refuses credential files, so
+#: a refusal here would only move where that is answered.
+_LISTING_PROGRAMS = frozenset({"ls", "dir", "tree"})
+
+
+def _refuse_listing(command: str) -> str:
+    """"ERROR: …" for a command that only lists, which an ungated tool does.
+
+    ── WHAT THIS IS FOR ─────────────────────────────────────────────────────
+    Measured. Asked to look at a project, the agent spent its opening steps on
+    ``ls .``, then ``ls -la``, then ``dir /s /a`` — guessing the shell's
+    syntax, one model call and **one approval prompt each**, because
+    ``run_command`` is gated unconditionally and ``ls`` is indistinguishable
+    from ``rm -rf`` to ``Tool.requires_approval``.
+
+    Four things already said not to: ``run_command``'s own description,
+    ``agent.BROWSING_NOTE``, the README, and a test's docstring. They fail for
+    one reason and it is not that they are too gentle — it is where they are. A
+    tool description is read once the model has already picked that tool; the
+    note arrives after the approvals are gone; the README it cannot read.
+
+    ── WHY THIS IS A REFUSAL, WHEN ``cd`` AS SUCH IS NOT ────────────────────
+    ``_refuse_missing_directory`` rejected exactly this shape of rule and the
+    rejection is worth reading before changing this: an absolute ``cd`` was
+    "a spelling filter rather than a guard", because ``cd ..`` reaches the same
+    place and "the eleven probes would have rerun in a different spelling". It
+    also warned that this widens ``reject`` from "cannot run" to "discouraged",
+    and that the next refusal would inherit the looser meaning. Both are true
+    here and the second is paid for in ``Tool.reject``'s own comment, which now
+    states the wider boundary.
+
+    What makes this one worth it is the half that differs. There was no free
+    equivalent of ``cd``, so refusing it only moved the cost. ``list_files``
+    *is* the equivalent of ``ls``, exactly, and the error names it — so the
+    model has somewhere strictly better to go, and with ``project_map`` in the
+    briefing it has no reason to look in the first place.
+
+    **It is still not a boundary and must not be described as one.**
+    ``cmd /c dir``, ``python -c "import os"`` and a dozen other spellings reach
+    the same listing, and none of them is caught. What this buys is that the
+    *obvious* spelling stops costing the user an approval, and that the model is
+    pointed at the tool rather than left to guess a shell. One shape is
+    redirected. Nothing is policed.
+
+    ── THE TWO EXCLUSIONS IN THE RULE ITSELF ────────────────────────────────
+    ``_one_program`` rather than ``_first_token``, because it already encodes
+    both rules this needs and its docstring asks to be widened this way: it
+    skips a leading ``cd``, so ``cd src && dir /s`` is caught and the error can
+    name the directory; and it returns "" for anything with more than one
+    clause, so ``ls -la && npm test`` goes to the gate untouched.
+
+    **Redirection is let through.** ``ls -R > tree.txt`` is one clause whose
+    first program is ``ls``, and it *creates a file*. Refusing it would destroy
+    work on the grounds that it looked like browsing. A ``cd`` operand never
+    contains ``<`` or ``>``, so testing the whole line is safe.
+    """
+    if _one_program(command) not in _LISTING_PROGRAMS:
+        return ""
+    if any(character in command for character in "<>"):
+        return ""
+    directory = _directory_target(command)
+    where = f'directory="{directory}"' if directory else "the directory you want"
+    return (
+        f"ERROR: that only lists — use list_files with {where}, which is free "
+        "and interrupts nobody. It gives paths, not sizes or dates; if you need "
+        "those, run a command that reports them rather than one that lists."
+    )
+
+def _reject_command(root: Path, command: FromModel) -> str:
+    """Why this command cannot run, or "". The gate and both handlers share it.
+
+    ``_git_reject`` states why that sharing is the only thing which makes
+    skipping a prompt safe: the gate and the handler cannot be allowed to
+    disagree about what is refusable. It also absorbs the two shape guards that
+    ``run_command`` and ``command_runner.run`` were carrying as identical
+    copies, so the rule is wired once rather than twice.
+    """
+    # A list here would reach subprocess with shell=True and fail somewhere far
+    # less legible. Same guard as write_file and edit_file.
     if not isinstance(command, str):
         return (
             f"ERROR: `command` must be a string, not {type(command).__name__} "
@@ -1964,10 +2596,21 @@ def run_command(root: Path, command: FromModel = "", **_ignored) -> str:
         )
     if not command.strip():
         return "ERROR: no command given"
+    # Impossible before merely redundant: a `cd` to a directory that is not
+    # there is the more specific answer, and `cd nowhere && dir` satisfies both.
+    return _refuse_missing_directory(root, command) or _refuse_listing(command)
+
+
+def run_command(root: Path, command: FromModel = "", **_ignored) -> str:
+    refusal = _reject_command(root, command)
+    if refusal:
+        return refusal
     return _run_command(root, command, COMMAND_TIMEOUT)
 
 
-def command_runner(timeout: int) -> Callable[..., str]:
+def command_runner(
+    timeout: int, keep_waiting: Callable[[str], bool] | None = None
+) -> Callable[..., str]:
     """``run_command`` with ``timeout`` captured. For ``agent.run``.
 
     A closure rather than a parameter, and that is the whole point. Handlers are
@@ -1976,22 +2619,207 @@ def command_runner(timeout: int) -> Callable[..., str]:
     the first thing a model does when a command is killed is ask for longer.
     A captured value is not reachable that way.
 
+    ``keep_waiting`` is captured for exactly the same reason, and it matters
+    more: it is the user's decision, and a model that could reach it could grant
+    itself the extension the limit exists to withhold.
+
     The same separation ``agent_shell`` keeps: ``agent`` resolves the config and
     hands this module a plain int, so ``tools`` still knows nothing about
     ``Config``.
     """
 
     def run(root: Path, command: FromModel = "", **_ignored) -> str:
-        if not isinstance(command, str):
-            return (
-                f"ERROR: `command` must be a string, not {type(command).__name__} "
-                f"— send the whole command line as one string"
-            )
-        if not command.strip():
-            return "ERROR: no command given"
-        return _run_command(root, command, timeout)
+        refusal = _reject_command(root, command)
+        if refusal:
+            return refusal
+        return _run_command(root, command, timeout, keep_waiting)
 
     return run
+
+
+#: The question put to the user when a command outlives its limit.
+#:
+#: Phrased as a question about *waiting* rather than about the command, because
+#: the command is still running while it is on screen and the user is deciding
+#: one thing only: whether to go on. The number is cumulative, so saying yes
+#: four times shows what it has cost.
+#:
+#: **ASCII, and that is not a style choice.** This string is the only one in
+#: this module that becomes an ``input()`` prompt, and a prompt is encoded with
+#: the console's codepage rather than written through ``cli.safe_print``. It
+#: held an em dash, and measured: ``cp437``, ``cp850`` and ``cp932`` cannot
+#: encode U+2014, so ``input()`` raised ``UnicodeEncodeError`` *out of*
+#: ``_wait_out_the_limit`` and past the kill below — leaving the process tree
+#: alive holding the pipes, which is the failure the tree kill exists to fix.
+#: Every other prompt in the package is plain ASCII for the same reason; the
+#: prose with dashes in it goes through ``safe_print``, which can afford them.
+STILL_RUNNING = "still running after {seconds}s - keep waiting? [y/N] "
+
+
+def _wait_out_the_limit(
+    process: subprocess.Popen,
+    timeout: int,
+    keep_waiting: Callable[[str], bool] | None,
+) -> tuple[tuple[Any, Any] | None, int]:
+    """Wait for a command, asking before giving up on it.
+
+    Returns ``(streams, 0)`` when it finished, and ``(None, seconds)`` when the
+    user would not wait any longer -- in which case nothing has been killed yet
+    and the caller does that.
+
+    ── WHY ASKING IS THE WHOLE FIX ──────────────────────────────────────────
+    Measured. A run was asked to install and build a Next.js project; both
+    `npm install` and `npm run build` outran the 120-second limit, and the agent
+    spent eight approvals trying to get around it -- including
+    `timeout 60 npm install` twice, which on cmd.exe is a *sleep* with different
+    syntax. There is no smaller version of an install, so the limit was not
+    something the model could work with; it was a wall.
+
+    The user, however, is sitting at the prompt and knows whether the install is
+    progressing. Asking them costs nothing, because **the command keeps running
+    while the question is on screen** -- a yes is one more ``communicate``
+    slice, and nothing has been lost by having asked.
+
+    ── WHY NOT A SILENCE TIMER ──────────────────────────────────────────────
+    The tempting alternative is to kill on N seconds of *no output* rather than
+    N seconds total, so a long-but-productive command survives. It does not
+    work here, for a reason outside this package: npm suppresses its progress
+    output when the streams are not a terminal (npm/cli#7507), and these are
+    pipes. A piped `npm install` is therefore silent for long stretches and a
+    silence timer would kill exactly the command that motivated it.
+    ``_decode_output`` is also not chunk-safe, which is the second reason.
+
+    ── WHY NO ATTEMPT COUNTER ───────────────────────────────────────────────
+    Each yes grants one more full slice and there is no limit on them, which is
+    a departure from ``MAX_DIRECTORY_ATTEMPTS`` and deliberate: there the loop
+    was machine-driven and a bound was the only thing that could stop it, while
+    here every iteration waits for a person to type a letter. A human answering
+    is the bound.
+
+    ── WHY ANY FAILURE TO ASK IS A NO ───────────────────────────────────────
+    **Nothing the asker does may skip the kill.** A command is running at this
+    point and the only code that will stop it is below. The first version let
+    ``KeyboardInterrupt`` through and orphaned the tree; that was guarded in
+    ``cli`` and then an em dash in the prompt did the identical thing through
+    ``UnicodeEncodeError``. Enumerating the ways an asker can fail is how that
+    happened twice, so this stops enumerating: whatever it raises, the answer is
+    no and the caller kills the command. ``KeyboardInterrupt`` is still caught
+    in ``cli``, where it can print the newline a user who pressed Ctrl+C
+    expects — this is the floor under that, not a replacement for it.
+    """
+    waited = 0
+    while True:
+        try:
+            return process.communicate(timeout=timeout), 0
+        except subprocess.TimeoutExpired:
+            waited += timeout
+            if keep_waiting is None:
+                return None, waited
+            try:
+                answered_yes = keep_waiting(STILL_RUNNING.format(seconds=waited))
+            except Exception:
+                return None, waited
+            if not answered_yes:
+                return None, waited
+
+
+def _stopped_on_the_limit(process: subprocess.Popen, waited: int) -> str:
+    """Kill a command that outlived its limit, and say so usefully.
+
+    ── WHAT THIS USED TO THROW AWAY ─────────────────────────────────────────
+    The drain after the kill was ``process.communicate(timeout=10)`` with its
+    result unassigned -- called for the side effect of closing the pipes, and
+    discarding every byte the command had printed. So a build that spent 120
+    seconds emitting a real compiler error returned that error to nobody, and
+    the model was left with one sentence about a time limit.
+
+    That is most of why the measured run kept *varying the command* rather than
+    the approach: there was nothing in the result to reason about. The output is
+    now kept, and it is the useful half of this function.
+
+    ── THE TAIL, NOT THE HEAD ───────────────────────────────────────────────
+    ``_truncate`` keeps the beginning, which is right for a file and wrong here:
+    whatever a killed build has to say is at the *end* of what it printed. So
+    this is a deliberate local exception, and it still appends
+    ``TRUNCATION_NOTICE`` so ``was_truncated`` keeps answering and the model is
+    told it was cut.
+
+    ── WHAT THE MESSAGE MAY AND MAY NOT PROMISE ─────────────────────────────
+    It used to say only "command exceeded 120s and was stopped", which is true
+    and invites a fix that cannot work: the one inference available is "bound
+    the runtime", and on cmd.exe the thing called `timeout` is a *sleep* with
+    different syntax. Measured — the model ran `timeout 60 npm install`, got
+    "Invalid syntax. Default option is not allowed more than '1' time(s).",
+    tried `timeout 60s`, and hit the step cap.
+
+    So the `timeout`-wrapper sentence stays. What goes is *"run a smaller
+    step"*, which was the same defect one layer up: there is no smaller version
+    of `npm install`, so that was a second remedy the system cannot honour, and
+    the fifth instance of this module's recorded bug -- a message implying a
+    remedy that does not exist gets retried until the cap. See ``_truncate``,
+    where ``line_range`` was widened thirteen times.
+
+    What replaces it is the one lever that does exist:
+    ``brain.agent_command_timeout``. It is not the model's to change, so the
+    sentence says whose it is. ``cli`` has recommended exactly this to the user
+    for as long as the setting has existed; the message never named it.
+
+    There is no ``exit code`` line, because there is no exit code. The command
+    was killed, and printing a number would be inventing one.
+    """
+    _kill_tree(process)
+    # Safe now: the tree is dead, so the pipes close and this returns at once.
+    # This is the call that used to block for the command's full duration.
+    #
+    # The 10s bound and the bare `except` are both load-bearing: `_kill_tree` is
+    # best effort by construction, so a grandchild that survived `taskkill`
+    # would otherwise hang here. Nothing printed is a normal answer -- anything
+    # the command buffered rather than flushed is gone -- and the message below
+    # reads correctly without it.
+    partial = ""
+    try:
+        stdout, stderr = process.communicate(timeout=10)
+        partial = _partial_output(stdout, stderr)
+    except Exception:
+        pass
+    return (
+        f"ERROR: command exceeded {waited}s and was stopped by majordomo, "
+        f"not by the shell.\n"
+        f"A `timeout` wrapper cannot change this, and some commands have no "
+        f"smaller version. If this one needs longer, say so and stop — the "
+        f"limit is `brain.agent_command_timeout` and only the user can change "
+        f"it." + partial
+    )
+
+
+def _partial_output(stdout: Any, stderr: Any) -> str:
+    """What a killed command had printed, labelled as incomplete.
+
+    Decoded and shaped here rather than through ``_format_result``, which opens
+    with an exit code this has not got. The labels say *partial* because the
+    model must not read a half-written test summary as a finished one.
+
+    **The cap is applied once, to the pair.** Measured: tail-keeping each stream
+    separately returned 16,126 characters against a ``MAX_RESULT_CHARS`` of
+    8,000, because each half was given the whole budget -- and this path can
+    fire repeatedly in one run, once per ``keep_waiting`` no. ``_format_result``
+    bounds the joined text and so does this. Bounding the join also decides
+    *which* half goes when something has to: ``stderr`` is last, so it is what
+    survives, which is the right half of a killed build to keep.
+    """
+    blocks = []
+    for label, raw in (("stdout", stdout), ("stderr", stderr)):
+        text = (_decode_output(raw) if isinstance(raw, bytes) else raw or "").strip()
+        if text:
+            blocks.append(f"{label} before it was stopped:\n{text}")
+    return ("\n" + _keep_the_tail("\n".join(blocks))) if blocks else ""
+
+
+def _keep_the_tail(text: str) -> str:
+    """``_truncate``, from the other end. See ``_stopped_on_the_limit``."""
+    if len(text) <= MAX_RESULT_CHARS:
+        return text
+    return f"{TRUNCATION_NOTICE}\n{text[-MAX_RESULT_CHARS:]}"
 
 
 def _kill_tree(process: subprocess.Popen) -> None:
@@ -2029,8 +2857,17 @@ def _kill_tree(process: subprocess.Popen) -> None:
         pass
 
 
-def _run_command(root: Path, command: str, timeout: int) -> str:
+def _run_command(
+    root: Path,
+    command: str,
+    timeout: int,
+    keep_waiting: Callable[[str], bool] | None = None,
+) -> str:
     """Run one shell command with a stated limit. The shared body.
+
+    ``keep_waiting`` is asked, when the limit runs out, whether to go on
+    waiting -- see ``_wait_out_the_limit``. ``None`` means nobody can be asked,
+    and the command is killed as it always was.
 
     ── WHY THIS IS NOT ``subprocess.run`` ───────────────────────────────────
     It was, and the limit did not work. ``subprocess.run(shell=True,
@@ -2081,40 +2918,77 @@ def _run_command(root: Path, command: str, timeout: int) -> str:
     except OSError as exc:
         return f"ERROR: could not run it: {exc}"
 
-    try:
-        stdout, stderr = process.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        _kill_tree(process)
-        # Safe now: the tree is dead, so the pipes close and this returns at
-        # once. This is the call that used to block for the command's full
-        # duration.
-        try:
-            process.communicate(timeout=10)
-        except Exception:
-            pass
-        # Whose limit it is, and what can actually be done about it.
-        #
-        # It used to say only "command exceeded 120s and was stopped", which is
-        # true and invites a fix that cannot work: the one inference available
-        # is "bound the runtime", and on cmd.exe the thing called `timeout` is a
-        # *sleep* with different syntax. Measured — the model ran
-        # `timeout 60 npm install`, got "Invalid syntax. Default option is not
-        # allowed more than '1' time(s).", tried `timeout 60s`, and hit the step
-        # cap.
-        #
-        # The fourth instance of one bug in this module: a message implying a
-        # remedy the system cannot honour gets retried until the cap. See
-        # `_truncate`, where `line_range` was widened thirteen times, and
-        # `read_file`, whose comment states the rule this now follows.
-        return (
-            f"ERROR: command exceeded {timeout}s and was stopped by majordomo, "
-            f"not by the shell.\n"
-            f"A `timeout` wrapper cannot change this. Run a smaller step, or "
-            f"ask the user to run this one."
-        )
+    streams, waited = _wait_out_the_limit(process, timeout, keep_waiting)
+    if streams is None:
+        return _stopped_on_the_limit(process, waited)
+    stdout, stderr = streams
 
-    return _format_result(
-        subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+    # Decoded here rather than inside `_format_result` so the check below sees
+    # the whole of stderr. See `_missed_a_path` for why that is not a detail.
+    out, err = _decode_output(stdout), _decode_output(stderr)
+    formatted = _format_result(
+        subprocess.CompletedProcess(command, process.returncode, out, err)
+    )
+    if process.returncode != 0 and _missed_a_path(command, err):
+        # The `gh auth` pattern: a tool that knows a narrower way in says so
+        # itself, after the truncation, on its own line.
+        #
+        # Its payload is recency, not information. `agent.run`'s seed already
+        # names the project directory, and `compact` never folds it away — the
+        # measured run had it in context for all sixteen steps. A line attached
+        # to the failure gets read; a line sixteen steps above it did not.
+        formatted += (
+            f"\n(the shell could not find that path. Commands already start "
+            f"in {Path(root).resolve()} — a path relative to it needs no "
+            f"prefix. To look around, list_files and grep take a path and ask "
+            f"nobody.)"
+        )
+    return formatted
+
+
+#: Shell wordings for "that path is not there", for the hint ``_run_command``
+#: appends. Narrow on purpose, because the obvious phrase misfires constantly:
+#: "no such file or directory" on a non-zero exit is one of the commonest
+#: *legitimate* outputs in this workload with the working directory entirely
+#: innocent — ``gcc``'s missing header, ``npm ci`` with no lockfile, a
+#: ``FileNotFoundError`` for a file the task is meant to *create*. On those the
+#: hint is not merely noise, it points the model at the wrong thing.
+#:
+#: So the two cmd.exe strings stand alone: cmd says them only about a path and
+#: no toolchain emits them. The generic one is accepted only for a command that
+#: opens by changing directory, which is the single case where it means what
+#: this hint says it means.
+#:
+#: The cmd.exe wordings are measured on Windows through
+#: ``subprocess.Popen(shell=True)``, the path this module actually uses. The
+#: POSIX ones are **not** measured here: ``sh`` is dash on some systems and bash
+#: on others and the two word this differently, so both known spellings are
+#: listed rather than betting on which a given machine produces.
+_PATH_MISS_ALWAYS = (
+    "the system cannot find the path specified",
+    "the system cannot find the file specified",
+    "can't cd to",
+)
+_PATH_MISS_WHEN_CHANGING_DIRECTORY = ("no such file or directory",)
+
+
+def _missed_a_path(command: str, stderr: str) -> bool:
+    """Did the shell fail because a path was not there?
+
+    Asked of **stderr before truncation**, which is the half that matters.
+    ``_format_result`` orders the result ``exit code`` / ``stdout`` / ``stderr``
+    and then truncates the join, so stderr is the first thing cut — a command
+    with voluminous stdout loses it entirely, which is exactly when a failure is
+    hardest to read. The ``gh auth`` hint checks the formatted string and shares
+    this latent flaw; this does not copy it, and does not fix it there either.
+    """
+    lowered = stderr.casefold()
+    if any(phrase in lowered for phrase in _PATH_MISS_ALWAYS):
+        return True
+    if not _starts_by_changing_directory(command):
+        return False
+    return any(
+        phrase in lowered for phrase in _PATH_MISS_WHEN_CHANGING_DIRECTORY
     )
 
 
