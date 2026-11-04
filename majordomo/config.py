@@ -148,6 +148,30 @@ DEFAULTS: dict[str, Any] = {
         # compared ids — so the role that writes the spoken briefing had no
         # fallback at all.
         "fallback_model": "nvidia/nemotron-3-ultra-550b-a55b",
+        # The agent's own fallback, because one id cannot serve five roles.
+        #
+        # `fallback_model` above stands in for `worker`, `fuser`, `reducer` and
+        # `chat`, which need a model that writes prose. The agent needs one that
+        # calls tools against a 6,209-character schema and does it two dozen
+        # times in a task. Those are different requirements, and the single
+        # field could only ever satisfy one set.
+        #
+        # Measured on this endpoint, eight sequential agent-shaped calls each
+        # (~30k-token prompt, all nine schemas), median round trip:
+        #
+        #     nemotron-3.5-super-vl-120b-a12b   1.0s   12B active
+        #     nemotron-3-ultra-550b-a55b        1.9s   55B active
+        #     mistral-large-4-1t-a52b          12.1s   emits parallel calls
+        #     minimax-m3.1-flash              103.0s   unusable, despite "flash"
+        #
+        # All four emit valid tool calls, which the registry cannot tell you:
+        # NVIDIA publishes `id` and `owned_by` and nothing else. Chosen for
+        # being the fastest of them, not for being the largest — the agent pays
+        # this latency once per step, up to `agent_max_steps`.
+        #
+        # Empty means "use `fallback_model`", which is what `agent_fallback`
+        # resolves. Set to "" if you want the single-fallback behaviour back.
+        "agent_fallback_model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
         # When a chat's total context passes this, fold the oldest turns into a
         # summary and keep the recent ones verbatim. This is the alarm, not the
         # target.
@@ -472,7 +496,17 @@ MODEL_ROLES: tuple[tuple[str, str, str], ...] = (
     ("chat", "chat_model", "mj ask, mj chat"),
     ("agent", "agent_model", "mj do, /agent"),
     ("fallback", "fallback_model", "when a role's model fails"),
+    ("agent-fallback", "agent_fallback_model", "when the agent's model fails"),
 )
+
+#: The fields whose requests go to the fallback leg rather than the primary's.
+#:
+#: Two consumers in ``cli`` — which registry ``--pick`` asks, and which rows get
+#: an expiry column — and they must not disagree about it. Both were written as
+#: ``field == "fallback_model"`` while there was one such field; a second one
+#: would have been silently pointed at the wrong provider's catalogue, and shown
+#: expiry dates from a registry that has never heard of it.
+FALLBACK_FIELDS = frozenset({"fallback_model", "agent_fallback_model"})
 
 
 @dataclass(frozen=True)
@@ -515,6 +549,19 @@ ROLE_NEEDS: dict[str, RoleNeeds] = {
     # Stands in for *any* role, including the agent, so it needs the union of
     # what they need. `complete_with_tools` routes through it.
     "fallback": RoleNeeds(tools=True),
+    # The agent's own second choice, so it needs exactly what `agent` needs.
+    #
+    # **Deliberately no `min_context`**, though there is an argument for one:
+    # the agent packs history up to `agent_threshold`, which derives from the
+    # *primary's* window and is capped at `limits.MAX_THRESHOLD` (128,000), and
+    # a fallback with a smaller window would fail on a long task. It is not a
+    # filter because it cannot be an honest one. The providers worth falling
+    # back to publish no context length at all — NVIDIA's listing is `id` and
+    # `owned_by` — so the filter would silently hide every model on exactly the
+    # legs this role exists for. Both candidates measured here accepted a
+    # 167,000-token prompt; `agent_compact_threshold_tokens` is the setting for
+    # a fallback that cannot.
+    "agent-fallback": RoleNeeds(tools=True),
 }
 
 
@@ -532,6 +579,13 @@ class BrainConfig:
     chat_model: str = "dots-studio/dots-3-note-preview:free"
     agent_model: str = "cohere/north-mini-code:free"
     fallback_model: str = "nvidia/nemotron-3-ultra-550b-a55b:free"
+    # Empty means *inherit* `fallback_model`, resolved by `agent_fallback`.
+    #
+    # Empty on the dataclass while `DEFAULTS` names a model, for the reason the
+    # three `fallback_*` endpoint fields below give: every hand-built
+    # `BrainConfig` in the suite keeps the behaviour it was written for, and
+    # only a config that went through `build` gets the agent its own fallback.
+    agent_fallback_model: str = ""
     # 0 means "ask the model how big its context window is". Resolved by
     # `majordomo.limits`, which also holds the fallback for when it cannot be
     # asked — so the real numbers live in exactly one place instead of three.
@@ -757,6 +811,23 @@ def fallback_leg(brain: BrainConfig) -> Leg:
         base_url=brain.fallback_base_url or brain.base_url,
         api_key_env=brain.fallback_api_key_env or brain.api_key_env,
     )
+
+
+def agent_fallback(brain: BrainConfig) -> str:
+    """Which model the agent falls back to. The one place this ``or`` appears.
+
+    The same discipline ``fallback_leg`` states and for the same reason: an
+    ``agent_fallback_model or fallback_model`` expression at each use site is how
+    two call sites start disagreeing about what empty means. There are two here
+    already — ``llm.complete_with_tools`` and ``cli``'s report — and the comment
+    at ``llm._explain``'s handler records that "the two paths disagreed" is this
+    codebase's recurring defect.
+
+    Note it is **only the model id**. The agent's fallback goes to the same
+    ``fallback_leg`` as everything else's, because a second *endpoint* for one
+    role would be a third credential to keep and nothing measured asks for it.
+    """
+    return (brain.agent_fallback_model or brain.fallback_model or "").strip()
 
 
 def same_account(one: Leg, other: Leg) -> bool:
@@ -1183,7 +1254,26 @@ def load(path: str | None) -> Config:
 #:
 #: Naming any of them is choosing a provider, and the fallback's endpoint is part
 #: of that choice rather than something to be defaulted around it.
-_ENDPOINT_CHOICES = ("provider", "base_url", "api_key_env", "fallback_model")
+_ENDPOINT_CHOICES = (
+    "provider",
+    "base_url",
+    "api_key_env",
+    "fallback_model",
+    # ── AND NOT `agent_fallback_model`, WHICH WAS HERE BRIEFLY ──────────────
+    # The symmetry with `fallback_model` is appealing and the argument for it
+    # does not survive reading why `fallback_model` is here. That one is a
+    # *backward-compatibility* claim about a key configs already named when
+    # `brain` had one endpoint: the default moving to NVIDIA would have broken
+    # files written before there was a second provider.
+    #
+    # `agent_fallback_model` is new. No file predates it, so there is no
+    # arrangement to protect — and membership actively hurt. Naming only
+    # `agent_fallback_model`, which is exactly what somebody does after reading
+    # `mj config --pick agent-fallback`, took this branch, moved the fallback
+    # leg to the primary, and left the NVIDIA id they had just chosen pointed at
+    # OpenRouter. The feature's own happy path produced the failure the branch
+    # above exists to prevent.
+)
 
 
 def _keep_fallback_together(file_data: dict) -> dict:
@@ -1254,6 +1344,28 @@ def _keep_fallback_together(file_data: dict) -> dict:
         "fallback_provider": "",
         "fallback_base_url": "",
         "fallback_api_key_env": "",
+        # And the agent's fallback *model*, which is this branch's own scenario
+        # with the providers swapped.
+        #
+        # This branch has just taken the fallback leg back to the primary, and
+        # `DEFAULTS["agent_fallback_model"]` is an id chosen for the NVIDIA leg
+        # it took away — so leaving the default in place would have the agent,
+        # and only the agent, post `nvidia/nemotron-3.5-super-vl-120b-a12b` to
+        # openrouter.ai forever. Measured on the shape `mj config --init`
+        # writes, and a strict regression: before there was a second fallback
+        # field the agent fell back to `fallback_model`, which keeps its
+        # OpenRouter `:free` spelling and works on that leg.
+        #
+        # `brain.get` rather than `""`, so a file that names the key keeps what
+        # it named. Blanking only the default is what lets `agent_fallback` fall
+        # through to `fallback_model` — the id the config was actually written
+        # with, on the endpoint it was written for.
+        #
+        # It also repairs something sharper in the keyless-local shape, where
+        # `fallback_model: ""` means *disabled*: a defaulted
+        # `agent_fallback_model` was resurrecting a fallback the user had
+        # switched off, and pointing it at localhost.
+        "agent_fallback_model": brain.get("agent_fallback_model", ""),
     }
     return merged
 
@@ -1300,6 +1412,9 @@ def build(data: dict[str, Any]) -> Config:
             chat_model=str(brain.get("chat_model", d_brain["chat_model"])),
             agent_model=str(brain.get("agent_model", d_brain["agent_model"])),
             fallback_model=str(brain.get("fallback_model", d_brain["fallback_model"])),
+            agent_fallback_model=str(
+                brain.get("agent_fallback_model", d_brain["agent_fallback_model"])
+            ),
             fallback_provider=str(
                 brain.get("fallback_provider", d_brain["fallback_provider"])
             ),

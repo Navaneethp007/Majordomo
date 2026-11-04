@@ -139,6 +139,51 @@ HANDOFF_FAILED = (
 #: shared now is that a stored sentence is what became load-bearing.
 OFFER_SENTENCE = "That needs the agent, which can read and change files here."
 
+#: Heads the ``user`` turn ``chat.run_agent`` writes when a run starts.
+#:
+#: A literal in ``chat`` until ``/continue`` needed to find it again. One
+#: constant for ``OFFER_SENTENCE``'s reason, with more at stake: that one was
+#: two copies of a sentence nobody parsed, and this one is written by
+#: ``run_agent`` and **read back** by ``/continue`` to recover a task. A drift
+#: between those two is a command that silently finds nothing.
+#:
+#: Square brackets because that is this package's mark for a fact about the
+#: process rather than something said, and the ``user`` role because it is a
+#: record of what was asked — see ``HANDED_OFF`` for why the assistant turn
+#: beside it says only that it happened.
+ASKED_THE_AGENT = "[I asked the agent to: "
+
+#: How Python recognises that turn. ``ASKED_THE_AGENT`` is the sentence the
+#: *model* reads in the transcript; this is the field ``last_handoff`` asks.
+#:
+#: They were the same thing for one round, matched with ``startswith`` on
+#: content, and that is the mistake ``SUMMARY_KIND`` exists to record. The
+#: measurement here: ``_as_material`` returns a single line untouched, so a
+#: one-line paste beginning with the prefix became an ordinary ``user`` turn,
+#: and newest-first meant it outranked the genuine hand-off below it. The
+#: ``role != "user"`` check already stopped a model writing itself one; it
+#: cannot tell a pasted line from a typed one, because nothing can.
+HANDOFF_KIND = "handoff"
+
+#: Said next to the task when the reply had more lines than a hand-off can
+#: carry. ``prompts.needs_agent`` takes the first non-blank line and discards
+#: the rest, and it discarded them everywhere at once — not in the offer, not
+#: in ``turns``, not in ``log``. The user approved a one-part task and nothing
+#: in the system still held the other parts.
+#:
+#: Here rather than in either caller for ``OFFER_SENTENCE``'s reason: chat and
+#: ``cli.cmd_ask`` both show the task, both need this beside it, and a
+#: near-duplicate is how those two came to disagree about the offer wording.
+#:
+#: Not stored. The offer is deliberately absent from the transcript, and the
+#: stored ``[I asked the agent to: ...]`` is accurate as it stands — the
+#: truncated line *is* what was asked. This is for the person who can still
+#: say "no, all of it".
+DROPPED_LINES = (
+    "({count} more line{s} of that reply cannot be carried - a hand-off is "
+    "its first line only. Ask again if the rest mattered.)"
+)
+
 #: Heads the trail ``agent.digest`` builds, inside the stored agent report.
 #:
 #: Square brackets for the reason ``HANDED_OFF`` gives: this package's mark for
@@ -240,6 +285,21 @@ class Marker:
 #: content is defanged, or says why not.** That one line is what the four
 #: defects above have in common.
 MARKERS: tuple[Marker, ...] = (
+    Marker(
+        ASKED_THE_AGENT,
+        FROM_STORED,
+        defanged=False,
+        exempt_because=(
+            "Written by chat.run_agent and read back by chat.last_handoff, so "
+            "defanging it would break the one reader it has -- the same reason "
+            "BACKGROUND_OPEN is exempt. What makes that safe is that the "
+            "recognition does not depend on the literal at all: last_handoff "
+            "matches Turn.kind == HANDOFF_KIND, which only run_agent sets, and "
+            "uses the prefix solely to strip the task back out of a turn it has "
+            "already identified. A document quoting this sentence is text; a "
+            "turn carrying the field is a hand-off."
+        ),
+    ),
     Marker(NEEDS_AGENT_MARKER, FROM_REPLY, defanged=True),
     Marker(REMEMBER_MARKER, FROM_REPLY, defanged=True),
     Marker(PLAN_OPEN, FROM_REPLY, defanged=True),
@@ -336,11 +396,21 @@ MARKERS: tuple[Marker, ...] = (
         WRITE_ONLY,
         defanged=False,
         exempt_because=(
-            "Same as HANDED_OFF and DECLINED_HANDOFF: written once by "
-            "chat._did_not_run, parsed never. The reason for the failure is "
-            "appended beneath it rather than interpolated into it, so the "
-            "token stays a literal that can be grepped and tested for while "
-            "the varying half stays obviously variable."
+            "Parsed never, which is the whole of the exemption: nothing "
+            "matches on it, so a forged one has no mechanical effect. It is "
+            "written by chat._did_not_run, and — unlike HANDED_OFF and "
+            "DECLINED_HANDOFF — it is also shown to the model, quoted inside "
+            "prompts._PAST_FAILURES as one of the lines a past failure looks "
+            "like. That makes it the one WRITE_ONLY token a model could emit, "
+            "and the row says so because the registry's job is to be right "
+            "about where each token comes from. The consequence is prose: a "
+            "forged line could mislead a later turn, which is exactly what "
+            "_PAST_FAILURES tells the model not to be misled by, so the "
+            "classification stands and the sentence is what needed fixing. "
+            "The reason for the failure is appended beneath the token rather "
+            "than interpolated into it, so the token stays a literal that can "
+            "be grepped and tested for while the varying half stays obviously "
+            "variable."
         ),
     ),
     Marker(
@@ -349,12 +419,14 @@ MARKERS: tuple[Marker, ...] = (
         defanged=False,
         exempt_because=(
             "Written by agent.digest into the stored report and never matched "
-            "again. The facts it carries are derived from Outcome.steps on "
-            "every call, so a conversation that quotes the heading gets a turn "
-            "that reads oddly and changes no control flow ""— the same "
-            "reason HANDED_OFF is a sentence rather than a token. Nothing "
-            "splits the report back apart on it, which is the mistake "
-            "SUMMARY_KIND exists to record."
+            "again. It is also shown to the model: prompts._PAST_FAILURES "
+            "quotes it when telling chat to read the last run's trail before "
+            "handing off again, so a model could emit it. The facts it carries "
+            "are derived from Outcome.steps on every call, so a conversation "
+            "that quotes the heading gets a turn that reads oddly and changes "
+            "no control flow — the same reason HANDED_OFF is a sentence "
+            "rather than a token. Nothing splits the report back apart on it, "
+            "which is the mistake SUMMARY_KIND exists to record."
         ),
     ),
     Marker(

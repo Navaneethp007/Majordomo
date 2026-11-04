@@ -820,3 +820,179 @@ def test_a_missing_prefix_says_so_rather_than_deleting_the_nearest(
 
     assert "no saved conversation" in capsys.readouterr().err
     assert len(list(tmp_path.glob("*.jsonl"))) == 1
+
+
+# ---------------------------------------------------------------------------
+# `mj chat --forget` with no id
+#
+# It was the one asymmetry left with `--resume`: bare `--resume` opens the
+# picker, bare `--forget` was an argparse error, so deleting an older
+# conversation meant `--list`, reading an id off the screen, and a second
+# command. The tests patch `stdin_is_interactive` rather than driving a
+# console, because `test_asr_and_keys.py` records that `--resume` with no id
+# shipped broken for exactly the reason that guard hides it.
+# ---------------------------------------------------------------------------
+
+
+def test_bare_forget_offers_the_list_and_then_asks(monkeypatch, capsys, tmp_path):
+    paths = _saved(tmp_path, monkeypatch, "20260101-000000", "20260202-000000")
+    from majordomo import chat as chat_mod
+
+    monkeypatch.setattr(cli, "stdin_is_interactive", lambda: True)
+    monkeypatch.setattr(
+        chat_mod, "pick_conversation", lambda *_a, **_k: paths[0]
+    )
+    monkeypatch.setattr("builtins.input", lambda _q: "y")
+
+    cli.main(["chat", "--forget"])
+
+    assert not paths[0].exists()
+    assert paths[1].exists(), "only the one that was chosen"
+    assert "Deleted" in capsys.readouterr().out
+
+
+def test_bare_forget_says_what_the_picker_is_for(monkeypatch, tmp_path):
+    """Its other caller is `--resume`, and the two lists are otherwise
+    identical. A destructive picker that looks non-destructive is a trap."""
+    _saved(tmp_path, monkeypatch, "20260101-000000")
+    from majordomo import chat as chat_mod
+
+    asked = {}
+
+    def picker(_write, **kwargs):
+        asked["prompt"] = kwargs.get("prompt")
+        return None            # nothing chosen, so nothing is deleted here
+
+    monkeypatch.setattr(cli, "stdin_is_interactive", lambda: True)
+    monkeypatch.setattr(chat_mod, "pick_conversation", picker)
+
+    cli.main(["chat", "--forget"])
+
+    assert "delete" in (asked["prompt"] or "").lower()
+
+
+def test_bare_forget_with_nobody_to_ask_deletes_nothing(monkeypatch, capsys, tmp_path):
+    """**The one place these two flags must not be symmetric.** Bare `--resume`
+    takes the newest silently, because a script wants the newest and must not
+    block on a picker. Doing that here would delete a conversation nobody
+    named, so the bare form has no non-interactive meaning at all."""
+    paths = _saved(tmp_path, monkeypatch, "20260101-000000", "20260202-000000")
+    monkeypatch.setattr(cli, "stdin_is_interactive", lambda: False)
+
+    with pytest.raises(SystemExit) as caught:
+        cli.main(["chat", "--forget"])
+
+    assert caught.value.code == 1
+    assert all(path.exists() for path in paths), "nothing was deleted"
+    err = capsys.readouterr().err
+    assert "needs an id" in err
+    assert "--list" in err
+
+
+def test_cancelling_the_picker_deletes_nothing(monkeypatch, capsys, tmp_path):
+    paths = _saved(tmp_path, monkeypatch, "20260101-000000")
+    from majordomo import chat as chat_mod
+
+    monkeypatch.setattr(cli, "stdin_is_interactive", lambda: True)
+    monkeypatch.setattr(chat_mod, "pick_conversation", lambda *_a, **_k: None)
+
+    cli.main(["chat", "--forget"])
+
+    assert paths[0].exists()
+    assert "nothing deleted" in capsys.readouterr().out
+
+
+def test_declining_after_the_picker_deletes_nothing(monkeypatch, capsys, tmp_path):
+    """Two questions, not one: which, then whether. The REPL's `/forget` states
+    it — *"Picking is a choice; deleting is an authorisation."*"""
+    paths = _saved(tmp_path, monkeypatch, "20260101-000000")
+    from majordomo import chat as chat_mod
+
+    monkeypatch.setattr(cli, "stdin_is_interactive", lambda: True)
+    monkeypatch.setattr(chat_mod, "pick_conversation", lambda *_a, **_k: paths[0])
+    monkeypatch.setattr("builtins.input", lambda _q: "n")
+
+    cli.main(["chat", "--forget"])
+
+    assert paths[0].exists()
+    assert "(kept)" in capsys.readouterr().out
+
+
+def test_a_picked_conversation_is_still_confirmed(monkeypatch, capsys, tmp_path):
+    """Two questions, and the second one names the file.
+
+    The first version of this asserted a `must_ask=True` parameter and **passed
+    with that parameter removed**, because the picker path is itself behind
+    `stdin_is_interactive` and no state exists where the flag changes the
+    answer. So the parameter went and this asserts the behaviour instead: an
+    arrow key is not an authorisation, and what is confirmed is named.
+    """
+    paths = _saved(tmp_path, monkeypatch, "20260101-000000")
+    from majordomo import chat as chat_mod
+
+    monkeypatch.setattr(cli, "stdin_is_interactive", lambda: True)
+    monkeypatch.setattr(chat_mod, "pick_conversation", lambda *_a, **_k: paths[0])
+    asked = []
+    monkeypatch.setattr("builtins.input", lambda question: asked.append(question) or "y")
+
+    cli.main(["chat", "--forget"])
+
+    assert len(asked) == 1, "asked once, after the picking"
+    assert paths[0].name in asked[0], "and said which one"
+    assert not paths[0].exists()
+
+
+def test_forget_with_an_id_does_not_go_through_the_picker(
+    monkeypatch, capsys, tmp_path
+):
+    """An id is already an answer to "which one", and the bare form's whole job
+    is asking that question. Routing a named id through the picker would ask it
+    again — and, with two conversations saved, would let an arrow key delete the
+    other one."""
+    paths = _saved(tmp_path, monkeypatch, "20260101-000000", "20260202-000000")
+    from majordomo import chat as chat_mod
+
+    monkeypatch.setattr(cli, "stdin_is_interactive", lambda: False)
+    monkeypatch.setattr(
+        chat_mod,
+        "pick_conversation",
+        lambda *_a, **_k: pytest.fail("an id must not reach the picker"),
+    )
+
+    cli.main(["chat", "--forget", "20260101"])
+
+    assert not paths[0].exists(), "the one that was named"
+    assert paths[1].exists(), "and only that one"
+
+
+@pytest.mark.parametrize("raised", [EOFError, KeyboardInterrupt, UnicodeEncodeError])
+def test_an_interrupt_at_the_delete_confirm_is_a_no(
+    tmp_path, monkeypatch, capsys, raised
+):
+    """Ctrl+C is the most natural way to say "no" at a destructive prompt, and
+    it was the one answer this prompt could not take: the `input` here was the
+    only bare one in `cli.py`, and `main` has no handler, so it escaped to the
+    terminal as a traceback. Nothing was deleted either way — the cost was the
+    traceback — and `pick_conversation` one branch above already catches the
+    same key and answers.
+
+    All three, because a prompt is encoded with the console's codepage and
+    `_ask_to_allow`'s docstring records an em dash raising `UnicodeEncodeError`
+    here and escaping past a guard written for `KeyboardInterrupt`.
+    """
+    from majordomo import cli
+
+    kept, = _saved(tmp_path, monkeypatch, "20260901-120000")
+    monkeypatch.setattr(cli, "stdin_is_interactive", lambda: True)
+
+    def interrupt(_prompt):
+        if raised is UnicodeEncodeError:
+            raise UnicodeEncodeError("utf-8", "x", 0, 1, "console codepage")
+        raise raised()
+
+    monkeypatch.setattr("builtins.input", interrupt)
+
+    cli.main(["chat", "--forget", "20260901"])          # nothing escapes
+
+    assert kept.exists(), "an interrupt is not an authorisation"
+    assert "(kept)" in capsys.readouterr().out, "and it says so"

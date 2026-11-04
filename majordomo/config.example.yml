@@ -52,6 +52,13 @@
 #                   your primaries — the point is surviving one provider having
 #                   a bad day. Set to "" to disable.
 #
+#   agent_fallback_model
+#                   The same, for the agent only, because the agent needs a
+#                   model that calls tools and the other roles need one
+#                   that writes prose. Empty means use fallback_model. It
+#                   goes to the same endpoint as fallback_model; only the
+#                   id differs.
+#
 brain:
   provider: openrouter
   base_url: https://openrouter.ai/api/v1
@@ -70,6 +77,26 @@ brain:
   # lines below point the fallback at NVIDIA's endpoint. The suffix is
   # OpenRouter's listing convention, not part of the model's name.
   fallback_model: nvidia/nemotron-3-ultra-550b-a55b
+
+  # The agent's own second choice. One id cannot serve five roles: this one
+  # has to call tools against a 6,209-character schema up to
+  # `agent_max_steps` times, where the other four only write prose.
+  #
+  # Measured on NVIDIA's endpoint, eight agent-shaped calls each, median
+  # round trip: super-vl 1.0s, nemotron-3-ultra 1.9s, mistral-large-4
+  # 12.1s, minimax-m3.1-flash 103s. All four emit valid tool calls, which
+  # NVIDIA's registry cannot tell you — it publishes `id` and `owned_by`
+  # and nothing else. So `mj config --pick agent-fallback` tries whichever
+  # you choose once, for real, before writing it.
+  #
+  # Empty means use fallback_model — including when you blank that to turn
+  # the fallback off, which turns it off for the agent too.
+  #
+  # And if you pin `fallback_model` without naming a fallback endpoint, this
+  # default is dropped rather than kept: the shipped value is an id for
+  # NVIDIA's endpoint, and pinning the model that way puts your fallback
+  # back on your primary provider, which has never heard of it.
+  agent_fallback_model: nvidia/nemotron-3.5-super-vl-120b-a12b
 
   # Where the fallback goes. EMPTY MEANS INHERIT the three primary lines above,
   # the way voice.asr_* inherits voice's — and, as there, empty means *inherit*

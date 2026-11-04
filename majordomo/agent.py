@@ -162,7 +162,9 @@ SYSTEM = (
     "You are Majordomo's coding agent, working in a project directory on the "
     "user's machine.\n\n"
     "Work in small steps and use the tools rather than guessing. Read a file "
-    "before you edit it, so the edit matches what is actually there. Prefer "
+    "before you edit it, so the edit matches what is actually there — but "
+    "read_file numbers the lines for you, and those numbers are not in the "
+    "file, so leave them out of edit_file's `old`. Prefer "
     "edit_file over write_file for an existing file — a full rewrite discards "
     "anything you did not know was in it.\n\n"
     "Use the git tool for the repository you are in, and the github tool for "
@@ -325,6 +327,21 @@ MAX_DIGEST_CHARS = 1_200
 #: Paths listed under one verb before the rest become a count.
 MAX_DIGEST_SUBJECTS = 8
 
+#: How long one subject may be before it is cut.
+#:
+#: The missing half of ``MAX_DIGEST_SUBJECTS``, which caps how *many* subjects
+#: a verb lists and never how long any one of them is. ``MAX_DIGEST_CHARS`` is
+#: applied to the joined body from the tail, and the verb lines are emitted in
+#: a fixed order — so one enormous subject on an early line did not merely
+#: make the trail long, it **deleted the later lines entirely**. Measured: a
+#: 3,000-character ``read_file`` subject took the whole 1,200-character budget
+#: and the run's real ``edited:`` line never reached the transcript, under a
+#: "(trail shortened)" that does not say a category went missing.
+#:
+#: A path plus a window is comfortably inside this; a command long enough to
+#: be cut was never going to be read in a trail anyway.
+MAX_SUBJECT_CHARS = 120
+
 #: Which verb a tool's steps are grouped under.
 #:
 #: The three read tools share one line because "what did it look at" is one
@@ -345,6 +362,21 @@ _VERBS = {
 
 
 def _subject(step: Step) -> str:
+    """``_subject_text``, bounded. See ``MAX_SUBJECT_CHARS``.
+
+    A wrapper rather than a cap on each of six returns, so no later branch can
+    be added that forgets it — and `run_command`'s whole command line goes
+    through it too, which was uncapped for the same reason reads were.
+    """
+    text = _subject_text(step)
+    if len(text) <= MAX_SUBJECT_CHARS:
+        return text
+    # Labelled, the rule `tools._truncate` states: a shortened string that does
+    # not say so reads as the whole of a shorter thing.
+    return text[:MAX_SUBJECT_CHARS] + "… (shortened)"
+
+
+def _subject_text(step: Step) -> str:
     """The one thing a step was about, for a digest line.
 
     Reads carry their window and whether the result was cut, because that is
@@ -871,10 +903,17 @@ def run(
 
         messages.append(reply.raw)
 
-        for call in reply.tool_calls:
-            step = _run_one(call, project, confirm, write, handlers)
+        for index, call in enumerate(reply.tool_calls):
+            step = _run_one(
+                call, project, confirm, write, handlers, earlier=outcome.steps
+            )
             _note_if_repeated(step, outcome.steps)
             _note_if_browsing(step, outcome.steps)
+            # Last of the batch only, so one turn carries one copy. `turn + 1`
+            # rather than `outcome.turns_used` so this does not depend on the
+            # order of two assignments in the same loop body.
+            if index == len(reply.tool_calls) - 1:
+                _note_if_running_out(step, turn + 1, steps_allowed)
             outcome.steps.append(step)
             messages.append(
                 {
@@ -914,6 +953,82 @@ REPEATED_CALL = (
     "answer — calling it again will not change it, so do something "
     "different or say why you cannot)"
 )
+
+
+#: How many identical failures before the tool stops offering to try again.
+#:
+#: A guess, labelled one the way ``_BROWSING_LIMIT`` labels itself. **Two, so
+#: the third attempt is refused.** One retry is legitimate — a model that
+#: read something new in between sends different arguments and is never touched
+#: by this — and the measured run made eight.
+_RETRY_LIMIT = 2
+
+#: What a call gets instead of being run for the third time.
+#:
+#: ``REPEATED_CALL``'s voice and not its job. That note says "calling it again
+#: will not change it", which is true and advisory: it was appended seven times
+#: to a run that went on calling anyway, while the user approved each one.
+#: This is the same fact as a refusal.
+#:
+#: ``ERROR:`` deliberately, so ``digest`` files it under ``failed:`` and
+#: ``last_result`` skips it — a refusal is not a result worth salvaging into
+#: the next run's briefing.
+ALREADY_FAILED = (
+    "ERROR: this exact call has already failed {spent} times with the same "
+    "error, so it is refused rather than run again — the answer will not "
+    "change. Do something different, or say why you cannot."
+)
+
+
+#: The stable head of ``ALREADY_FAILED``, so a refusal is not counted as a
+#: failure of the call it refuses.
+#:
+#: Two decisions collided. This refusal is ``ERROR``-prefixed on purpose, so
+#: ``digest`` files it under ``failed:``; the count below counts earlier
+#: ``ERROR`` results. So by the eighth attempt it read "already failed 7
+#: times", when the call had failed twice and five of the seven were this
+#: sentence carrying a different error. The number is the part of a refusal
+#: doing the work on a model that has stopped reading advisory notes.
+_REFUSAL_HEAD = ALREADY_FAILED.split("{")[0]
+
+
+def _already_failed(call, earlier: list[Step]) -> str:
+    """Why this call is refused on the strength of the run so far, or "".
+
+    Where ``unusable`` sits and for its reason: before the gate, so nobody is
+    asked about a call that cannot help, and before the handler, so it costs
+    one step instead of a prompt and a write.
+
+    Measured, and it is the whole of why this exists: eight identical
+    ``edit_file`` calls in one run, eight ``allow this? [y/N] y``, eight
+    refusals from the tool, the file unchanged, twenty of twenty-four steps
+    gone. ``_note_if_repeated`` fired from the second one and was ignored. An
+    advisory note cannot stop a loop, and the only thing it costs the model is
+    a line it is already not reading.
+
+    The same byte-identical comparison ``_note_if_repeated`` defines — same
+    tool, same arguments — because two rules about what "the same call" means
+    is how they come to disagree. What differs is the third term: that one needs
+    a matching *result* and so can only speak after the fact, while this one
+    asks whether the arguments have **already** produced an error and so can
+    speak before.
+
+    Scoped to ``ERROR`` results deliberately. ``run_command`` reports a failing
+    command as ``exit code 3``, so retrying a build, a test run or an install
+    is untouched; only calls the tool layer itself has already refused are
+    counted.
+    """
+    spent = sum(
+        1
+        for step in earlier
+        if step.name == call.name
+        and step.arguments == call.arguments
+        and step.result.startswith("ERROR")
+        and not step.result.startswith(_REFUSAL_HEAD)
+    )
+    if spent < _RETRY_LIMIT:
+        return ""
+    return ALREADY_FAILED.format(spent=spent)
 
 
 def _note_if_repeated(step: Step, earlier: list[Step]) -> None:
@@ -1011,6 +1126,57 @@ BROWSING_NOTE = (
 )
 
 
+#: How many steps have to be left before the run is told to wrap up.
+#:
+#: A guess, and labelled one the way ``_BROWSING_LIMIT`` labels itself —
+#: nothing here derives it. Three leaves room for one more look and a summary,
+#: and is short enough that a run with real work left is not talked out of
+#: doing it.
+_WRAP_UP_AT = 3
+
+#: The generic half, in ``REPEATED_CALL``'s voice: not advice about the task,
+#: which the model knows better than this does, but the one fact it cannot see
+#: from inside a single result. It has no way to count its own turns, and
+#: ``steps_allowed`` has never reached it — the screen gets
+#: ``[used N of M steps]`` and the model gets nothing.
+#:
+#: It asks for a hand-over rather than a stop, because that is the part that
+#: was missing. A capped run is stored as ``markers.NO_SUMMARY`` and one raw
+#: tool result, and that is the whole of what the next run inherits: three
+#: measured runs on one conversation ended that way, 72 agent turns for one
+#: helper function, each run re-reading what the last had already found.
+WRAP_UP_NOTE = (
+    "({left} of {allowed} steps left. If the task will not fit in them, stop "
+    "now and say what you changed, what you found, and what is still to do — "
+    "a run that ends mid-step is stored as one raw tool result, so whoever "
+    "picks this up next starts from nothing.)"
+)
+
+
+def _note_if_running_out(step: Step, used: int, allowed: int) -> None:
+    """Say how many steps are left, in the last few of them. Mutates ``step``.
+
+    Once per turn, on the last result of the batch — which is why this takes
+    the counts rather than reading them off ``outcome``, and why the caller
+    decides when to call it. ``_note_if_repeated`` is per-step because
+    repetition is a property of a step; running out is a property of the run,
+    and a turn with three tool calls carrying three copies of this would be
+    the padding ``REPEATED_CALL``'s docstring argues against.
+    """
+    left = allowed - used
+    # `<= 0`, not `< 0`. At zero the note is appended on the final iteration of
+    # the loop and the loop then exits, so no model call ever sees it — and it
+    # does not simply go to waste: it mutates `step.result`, which is what
+    # `agent.last_result` returns for a capped run, so it reached the screen,
+    # the conversation as the agent's own words, and the next run's briefing.
+    # Measured: a stored report ending "(0 of 4 steps left ... stop now and say
+    # what you changed)" *after* the run had already ended, which is the
+    # degenerate case this note exists to describe.
+    if left <= 0 or left > _WRAP_UP_AT:
+        return
+    step.result += "\n" + WRAP_UP_NOTE.format(left=left, allowed=allowed)
+
+
 def _is_browsing(step: Step) -> bool:
     """An approved command that looked at something instead of changing it."""
     if step.name != "run_command" or not (step.gated and step.approved):
@@ -1061,7 +1227,7 @@ def _note_if_browsing(step: Step, earlier: list[Step]) -> None:
         step.result += "\n" + BROWSING_NOTE.format(spent=spent)
 
 
-def _run_one(call, project: Path, confirm, write, handlers=None) -> Step:
+def _run_one(call, project: Path, confirm, write, handlers=None, earlier=None) -> Step:
     """Execute one tool call, gating it if it changes anything.
 
     ``handlers`` is the per-run map ``run`` builds so ``run_command`` carries the
@@ -1093,6 +1259,18 @@ def _run_one(call, project: Path, confirm, write, handlers=None) -> Step:
     # path. `tools.canonical_paths` says why this is done to the argument rather
     # than to each of the places that render it.
     call = replace(call, arguments=tools.canonical_paths(project, call.arguments))
+
+    # **Before `unusable`, and that ordering is the whole of it.** This sat
+    # after it first, on the reasoning that a diagnosable fault should be named
+    # twice before the call is refused for repeating — which is right about
+    # what should happen and wrong about how to get it. `unusable` *returns*,
+    # so with `edit_file` now carrying a validator every repeat exited there
+    # and this was unreachable for exactly the case it was built for. The two
+    # earlier attempts already produced their specific errors, and this counts
+    # them, so putting it first loses nothing and reaches the third.
+    refused = _already_failed(call, earlier or [])
+    if refused:
+        return Step(call.name, call.arguments, refused)
 
     # Before the gate: a call that cannot run must not interrupt anyone to ask
     # about it. A real session showed `git (bad arguments)` / `allow this?` /

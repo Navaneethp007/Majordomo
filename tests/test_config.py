@@ -355,3 +355,112 @@ def test_every_type_ignore_names_a_code_and_says_why():
                 bare.append(f"{path}:{n + 1} has no comment explaining it")
 
     assert bare == []
+
+
+# ---------------------------------------------------------------------------
+# A second fallback field inside `_keep_fallback_together`'s scenario
+# ---------------------------------------------------------------------------
+
+
+def _loaded(tmp_path, brain):
+    import yaml
+
+    path = tmp_path / "config.yml"
+    path.write_text(yaml.safe_dump({"brain": brain}), encoding="utf-8")
+    return config_module.load(path).brain
+
+
+def test_a_pinned_fallback_does_not_strand_the_agent_on_the_wrong_endpoint(tmp_path):
+    """This branch's own scenario with the providers swapped.
+
+    A file that pins `fallback_model` and names no fallback endpoint has its
+    fallback leg taken back to the primary — that is the whole point of the
+    branch. `DEFAULTS["agent_fallback_model"]` is an id chosen for the NVIDIA
+    leg the branch just removed, so leaving it in place had the agent, and only
+    the agent, posting `nvidia/nemotron-3.5-super-vl-120b-a12b` to openrouter.ai
+    permanently.
+
+    A strict regression while it lasted: before there were two fallback fields
+    the agent fell back to `fallback_model`, which keeps its OpenRouter `:free`
+    spelling and works on that leg.
+    """
+    brain = _loaded(
+        tmp_path,
+        {
+            "provider": "openrouter",
+            "base_url": "https://openrouter.ai/api/v1",
+            "api_key_env": "OPENROUTER_API_KEY",
+            "fallback_model": "nvidia/nemotron-3-ultra-550b-a55b:free",
+        },
+    )
+
+    assert config_module.fallback_leg(brain).base_url == "https://openrouter.ai/api/v1"
+    # Falls through to the id the config was actually written with.
+    assert config_module.agent_fallback(brain) == "nvidia/nemotron-3-ultra-550b-a55b:free"
+
+
+def test_a_file_that_names_the_agent_fallback_keeps_it(tmp_path):
+    """Blanking only the *default* is what makes the fall-through right. A value
+    somebody typed is a choice and survives the branch."""
+    brain = _loaded(
+        tmp_path,
+        {
+            "base_url": "https://openrouter.ai/api/v1",
+            "fallback_model": "vendor/prose:free",
+            "agent_fallback_model": "vendor/tools:free",
+        },
+    )
+
+    assert config_module.agent_fallback(brain) == "vendor/tools:free"
+
+
+def test_a_disabled_fallback_stays_disabled_for_the_agent_too(tmp_path):
+    """Sharper than the endpoint mismatch, and the same cause.
+    `fallback_model: ""` means *disabled* — it is the spelling `README` and
+    `firstrun` both use for a local setup. A defaulted `agent_fallback_model`
+    was resurrecting a fallback the user had switched off, and pointing it at
+    localhost."""
+    brain = _loaded(
+        tmp_path,
+        {
+            "provider": "ollama",
+            "base_url": "http://localhost:11434/v1",
+            "api_key_env": "",
+            "fallback_model": "",
+        },
+    )
+
+    assert config_module.agent_fallback(brain) == "", "switched off means switched off"
+
+
+def test_naming_only_the_agent_fallback_keeps_the_endpoint_it_was_chosen_for(
+    tmp_path,
+):
+    """Why `agent_fallback_model` is **not** in `_ENDPOINT_CHOICES`, though the
+    symmetry with `fallback_model` is appealing.
+
+    That one is there as a backward-compatibility claim about files written when
+    `brain` had a single endpoint. This key is new, so there is nothing to
+    protect — and membership actively hurt: naming only `agent_fallback_model`,
+    which is exactly what `mj config --pick agent-fallback` does, took the
+    branch, moved the fallback leg to the primary, and left the NVIDIA id just
+    chosen pointed at OpenRouter. The feature's happy path produced the failure
+    the branch exists to prevent.
+    """
+    brain = _loaded(tmp_path, {"agent_fallback_model": "nvidia/nemotron-3.5-bolt-e4b"})
+
+    assert config_module.fallback_leg(brain).provider == "nvidia"
+    assert config_module.agent_fallback(brain) == "nvidia/nemotron-3.5-bolt-e4b"
+
+
+def test_the_shipped_default_still_matches_the_shipped_endpoint(tmp_path):
+    """The control. A config that names nothing, and the one that names the
+    fallback endpoint, both keep the measured default on the leg it was measured
+    on."""
+    for brain in ({}, {"fallback_base_url": "https://integrate.api.nvidia.com/v1"}):
+        loaded = _loaded(tmp_path, brain)
+
+        assert "nvidia.com" in config_module.fallback_leg(loaded).base_url
+        assert config_module.agent_fallback(loaded) == (
+            "nvidia/nemotron-3.5-super-vl-120b-a12b"
+        )

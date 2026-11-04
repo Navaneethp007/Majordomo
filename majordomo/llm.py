@@ -29,7 +29,7 @@ from pathlib import Path
 
 import httpx
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from majordomo import config as config_mod
 from majordomo import limits
@@ -544,6 +544,66 @@ def _worth_waiting(response: httpx.Response) -> bool:
     return seconds is None or seconds <= QUOTA_HORIZON_SECONDS
 
 
+#: Past this, a bare clock time stops being readable: "clears at 05:30" is
+#: ambiguous about *which* 05:30, and that ambiguity is the defect this round
+#: is about — the user's own stale sentence was a daily cap whose date was the
+#: only thing making it checkable. Not `QUOTA_HORIZON_SECONDS`, which answers
+#: a different question (can this clear inside one call) and sits at two
+#: minutes, where a date would be noise.
+_DATE_AFTER_SECONDS = 3600
+
+
+def _clock_time(seconds: float, *, with_date: bool) -> str:
+    """A distance from now, as a local clock time that survives being replayed.
+
+    Three call sites spelled these two lines out, in two formats, and the
+    formats differ for a real reason rather than by drift: a per-minute window
+    cannot be expressed in ``%H:%M`` at all, and a daily cap cannot be read
+    without a date. So the format stays a decision at the call site and only
+    the arithmetic lives here — which is the part that was duplicated.
+
+    ``with_date`` is explicit rather than derived because ``_daily_limit``'s
+    guard already guarantees a long distance there, and deriving it would have
+    quietly changed that sentence for the 121s-to-an-hour case: a cap wearing
+    a daily marker but clearing in minutes would have lost its date. The one
+    site that genuinely cannot know is ``failure_headline``, which takes any
+    distance a provider sends and asks ``_DATE_AFTER_SECONDS``.
+    """
+    stamp = datetime.now(timezone.utc) + timedelta(seconds=seconds)
+    shape = "%H:%M on %d %b" if with_date else "%H:%M:%S"
+    return stamp.astimezone().strftime(shape)
+
+
+def _per_minute_sentence(seconds: float) -> str:
+    """The per-minute limit, as a sentence that is still true when replayed.
+
+    **Why an instant rather than a distance.** This string becomes
+    ``RateLimited``'s message, which becomes ``exc.headline``, which becomes
+    ``agent.run``'s ``stopped_because``, which ``chat.run_agent`` stores in the
+    conversation and saves. Every later turn resends it — and
+    ``Session.messages`` sends ``role`` and ``content`` only, dropping
+    ``Turn.at``, so the model has no clock to date it against.
+
+    "It clears in about 25s" is therefore stale at the next turn and simply
+    false twelve turns later, read as perpetually twenty-five seconds away. It
+    was the worst case of a real failure measured on the user's own chat, where
+    a *quota* report six hours old was restated as current and the model
+    declined a hand-off over it.
+
+    ``_daily_limit`` already chose the absolute form for the same reason; this
+    follows it. Seconds are included because ``%H:%M`` cannot express a
+    one-minute window, which is the whole range this limit lives in.
+
+    One function because there were two call sites with byte-identical strings,
+    which is how a wording change reaches one of them.
+    """
+    return (
+        "Too many requests to free models in one minute (the limit is per "
+        "account, not per model). It clears at "
+        f"{_clock_time(seconds, with_date=False)}."
+    )
+
+
 def _daily_limit(response: httpx.Response) -> str:
     """A sentence if the whole *account* is out of requests, else "".
 
@@ -580,8 +640,7 @@ def _daily_limit(response: httpx.Response) -> str:
 
     when = ""
     if seconds is not None:
-        stamp = datetime.now(timezone.utc) + timedelta(seconds=seconds)
-        when = f" It clears at {stamp.astimezone().strftime('%H:%M on %d %b')}."
+        when = f" It clears at {_clock_time(seconds, with_date=True)}."
 
     return (
         "Out of free requests for today on this account." + when
@@ -753,6 +812,7 @@ def _finished_reply(
     brain: BrainConfig,
     model: str,
     extra: dict,
+    fallback: str | None = None,
 ) -> dict:
     """``raw``, or the same reply with its severed tail asked for and joined.
 
@@ -785,7 +845,7 @@ def _finished_reply(
             break
         pieces.append(text)
         conversation = _carry_on(conversation, text)
-        raw = _request(conversation, brain, model, extra)
+        raw = _request(conversation, brain, model, extra, fallback)
 
     if not pieces:
         return raw
@@ -828,8 +888,16 @@ def complete_with_tools(
         # problem that matters here.
         payload_extra["reasoning"] = {"enabled": False}
 
-    raw = _request(messages, brain, model, payload_extra)
-    raw = _finished_reply(raw, messages, brain, model, payload_extra)
+    # The agent's own fallback, not the one the other four roles share.
+    #
+    # Resolved here because this function *is* the agent's entry point -- its
+    # only caller is `agent.run`'s step loop -- so "which role is asking" is
+    # answerable without a role argument. Stated rather than left implicit,
+    # because the discriminator is the function and a second tool-using caller
+    # would silently inherit a fallback chosen for the agent.
+    fallback = config_mod.agent_fallback(brain)
+    raw = _request(messages, brain, model, payload_extra, fallback)
+    raw = _finished_reply(raw, messages, brain, model, payload_extra, fallback)
 
     message = raw.get("message") or {}
     calls: list[ToolCall] = []
@@ -982,6 +1050,168 @@ def complete(messages: list[dict], brain: BrainConfig, model: str) -> str:
         LLMError:      the primary and the fallback both failed.
     """
     return complete_detailed(messages, brain, model).text
+
+
+#: What ``verify_model`` asks for. Short, and answerable only by doing it.
+#:
+#: Naming a path makes the tool the obvious reply; a question would invite prose
+#: from a model perfectly capable of tools, which would read here as a failure.
+_VERIFY_TASK = "Read the file README.md. Use your tool; do not answer in prose."
+
+#: Its reply budget. Enough for one tool call and nothing else — the point is
+#: whether a call arrives, not what it says, and the cheapest honest request is
+#: the one that stops as soon as the answer is known.
+_VERIFY_REPLY_TOKENS = 128
+
+#: Where a provider puts the sentence a human should read.
+#:
+#: Four spellings across two providers, measured: NVIDIA uses ``detail`` beside
+#: ``title`` for a routing 404 and ``message`` for a 400 from the model server,
+#: OpenRouter nests its own under ``error``. Tried in order, first hit wins.
+_PROVIDER_SENTENCE_KEYS = ("message", "detail", "error", "title")
+
+
+def _provider_sentence(text: str, limit: int = 120) -> str:
+    """One readable line out of a provider's failure, for a terminal.
+
+    Not ``headline_of``: that returns ``LLMError.headline``, and
+    ``failure_headline`` enriches 429 and nothing else, so every other refusal
+    came back as ``HTTP 400`` with the sentence that explains it left behind in
+    the body. Not the raw body either, which is what the first version did and
+    what running it showed to be wrong: three rejected picks printed 540
+    characters of JSON, most of it a function UUID and an account id, to say
+    three times that a model was not found.
+
+    So the body's own human field is preferred when there is one, and the whole
+    thing is capped well under a terminal width — ``keys.choose`` truncates its
+    labels for the same reason, and this prints directly beneath them.
+
+    Falls back to the flattened text, because a provider that answers
+    ``404 page not found`` in plain prose exists and is perfectly clear.
+    """
+    squeezed = " ".join((text or "").split())
+    start = squeezed.find("{")
+    if start != -1:
+        try:
+            body = json.loads(squeezed[start:])
+        except ValueError:
+            body = None
+        sentence = _sentence_in(body)
+        if sentence:
+            squeezed = f"{squeezed[:start].strip()} {sentence}".strip()
+    if len(squeezed) <= limit:
+        return squeezed
+    return squeezed[: limit - 1].rstrip() + chr(0x2026)
+
+
+def _sentence_in(body, depth: int = 0) -> str:
+    """The first human-readable field in a provider's error body."""
+    if not isinstance(body, dict) or depth > 2:
+        return ""
+    for key in _PROVIDER_SENTENCE_KEYS:
+        value = body.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        nested = _sentence_in(value, depth + 1)
+        if nested:
+            return nested
+    return ""
+
+
+#: How long a verification waits. ``brain.timeout`` is 120s, which is right for
+#: a completion somebody is waiting on the result of and wrong for a check
+#: standing between a keystroke and a config write. Measured: the candidates
+#: answer a request this size in about a second, so 30 is slack, not a budget.
+#: ``limits.REGISTRY_TIMEOUT`` (5s) is the nearer precedent in spirit; this is
+#: longer because a cold model is a real thing and a registry lookup is not.
+VERIFY_TIMEOUT = 30.0
+
+
+def verify_model(brain: BrainConfig, leg, model: str, want_tools: bool) -> str:
+    """One real request. ``""`` when the model did the job, else one line why.
+
+    **Why a request rather than a lookup.** A registry says what a provider
+    publishes, which is not what an account can call. Measured on the shipped
+    NVIDIA leg: ``google/gemma-2b`` is listed and answers *404 Not found for
+    account*, ``nvidia/nemotron-3-embed-1b`` is listed and is not on the chat
+    route at all, and ``meta/llama-guard-4-12b`` answers *400 "auto" tool choice
+    requires --enable-auto-tool-choice*. OpenRouter's own listing has the same
+    hole from the other side: ``cli._endpoint_serves`` documents ``inkling:free``
+    reporting ``status: 0`` and still answering 403.
+
+    **Prose counts as a failure when tools are wanted**, and that is the whole
+    reason the task names a file instead of asking a question. A model with no
+    tool support does not error — it answers. So "it replied" is not the test;
+    "it replied *with a call*" is.
+
+    Deliberately **not** retried and **not** fallen back: this asks whether one
+    id on one endpoint works, so borrowing ``_request``'s fallback would answer
+    about a different model. It goes through ``_request_one``, which keeps the
+    retry-on-transient behaviour but stays on the one leg it was given.
+
+    Returns the reason as one line because it goes straight to a terminal beside
+    the picker's list. **Not ``headline_of``**, though that is the obvious
+    choice: ``failure_headline`` enriches 429 and nothing else, so a refusal
+    reduced to ``HTTP 400`` — and the provider's own sentence, *"auto tool
+    choice requires --enable-auto-tool-choice and --tool-call-parser to be
+    set"*, is the entire value of having asked. ``_provider_sentence`` keeps the
+    body's readable half and the width both.
+    """
+    extra: dict = {}
+    if want_tools:
+        from majordomo import tools as tools_mod
+
+        wanted = [
+            schema
+            for schema in tools_mod.schemas()
+            if (schema.get("function") or {}).get("name") == "read_file"
+        ]
+        if not wanted:
+            # The schema set is ours, so this cannot happen without a rename —
+            # and guessing which tool to substitute would verify the wrong
+            # thing. Saying so beats a request that proves nothing.
+            return "cannot check tool calling: no read_file schema to send"
+        extra["tools"] = wanted
+
+    messages = [{"role": "user", "content": _VERIFY_TASK}]
+    try:
+        choice = _request_one(
+            messages,
+            replace(brain, timeout=min(brain.timeout, VERIFY_TIMEOUT)),
+            leg,
+            model,
+            {**extra, "max_tokens": _VERIFY_REPLY_TOKENS},
+        )
+    except MissingApiKey as exc:
+        return _provider_sentence(str(exc))
+    except LLMError as exc:
+        if "timed out" in str(exc).lower():
+            # Latency is the one thing a single request cannot really measure,
+            # and the one thing the cap can still rule out. Measured:
+            # `minimax-m3.1-flash` answers this request in 103-114 seconds, so
+            # it fails here at 30 — and "The read operation timed out" describes
+            # a socket where "too slow" describes the decision. The agent pays
+            # this once a step, up to `agent_max_steps` times.
+            return (
+                f"it did not answer within {VERIFY_TIMEOUT:.0f}s, which is too "
+                "slow for a model the agent calls once a step"
+            )
+        # `str`, not the headline: this goes through `_request_one` rather than
+        # `_request`, so no `_explain` advice has been appended and the message
+        # is exactly `describe_failure`'s — the headline with the provider's own
+        # words behind it, which is what somebody choosing a model needs.
+        return _provider_sentence(str(exc))
+
+    message = choice.get("message") or {}
+    if want_tools and not (message.get("tool_calls") or []):
+        answered = as_text(message.get("content")).strip().replace("\n", " ")
+        # The reply is quoted because it is the evidence, and truncated because
+        # a model that ignores a tool can produce a great deal of it.
+        return (
+            "it answered in prose instead of calling the tool"
+            + (f": {answered[:60]!r}" if answered else "")
+        )
+    return ""
 
 
 #: How many times a cut-off reply is asked to carry on before we give up.
@@ -1180,8 +1410,19 @@ def failure_headline(response: httpx.Response, model: str) -> str:
             headline += f" (via {provider})"
         seconds = _reset_seconds(response)
         if seconds is not None:
+            # An instant, not a distance, for the reason
+            # `_per_minute_sentence` gives: a headline becomes
+            # `stopped_because` and then permanent conversation content, and
+            # "in about 25s" read later is not stale but false.
+            #
+            # And dated past an hour, which the first version of this missed:
+            # it takes whatever distance a provider sends, including a daily
+            # cap's twenty hours, and rendered every one of them as a bare
+            # clock time. That is the user's own sentence with the one part
+            # that made it checkable removed.
             headline += (
-                f" - clears in about {seconds:.0f}s"
+                " - clears at "
+                + _clock_time(seconds, with_date=seconds > _DATE_AFTER_SECONDS)
                 if seconds
                 else " - it says the limit has already cleared"
             )
@@ -1347,12 +1588,18 @@ def _explain(
     # printing the default location told anyone using `--config other.yml` to edit
     # the wrong file — confidently. `mj config` already prints which file is in
     # use, so pointing at it is both shorter and correct in every case.
-    lines.append("  `mj config` shows all six roles and which file they came from.")
+    lines.append(
+        "  `mj config` shows all seven roles and which file they came from."
+    )
     return message + "\n" + "\n".join(lines)
 
 
 def _request(
-    messages: list[dict], brain: BrainConfig, model: str, extra: dict
+    messages: list[dict],
+    brain: BrainConfig,
+    model: str,
+    extra: dict,
+    fallback: str | None = None,
 ) -> dict:
     """The shared request layer: retries, then the fallback model.
 
@@ -1362,7 +1609,14 @@ def _request(
     """
     primary_leg = config_mod.primary_leg(brain)
     fallback_leg = config_mod.fallback_leg(brain)
-    fallback = (brain.fallback_model or "").strip()
+    # `None` means "whatever this config's shared fallback is", so every
+    # caller that does not care is unchanged; `complete_with_tools` passes the
+    # agent's. An empty *string* is different from `None` and still means
+    # disabled, which is what `config.agent_fallback` returns for a config that
+    # blanked both fields.
+    fallback = (
+        (brain.fallback_model or "").strip() if fallback is None else fallback.strip()
+    )
     # Same endpoint *and* same credential means one pool, which is the premise
     # every decision below turns on. Asked once, here, so the cap rule and the
     # same-model rule cannot disagree about it.
@@ -1607,11 +1861,7 @@ def _request_one(
                     # the limit is on the account, so a second model is exactly
                     # as limited and trying it spends a request to learn
                     # nothing.
-                    raise RateLimited(
-                        f"Too many requests to free models in one minute "
-                        f"(the limit is per account, not per model). It clears "
-                        f"in about {delay:.0f}s."
-                    )
+                    raise RateLimited(_per_minute_sentence(delay))
 
                 if not _worth_waiting(response):
                     # This limit lifts in minutes, not seconds, so retrying the
@@ -1648,11 +1898,7 @@ def _request_one(
                         budget.spent = True
                         time.sleep(delay)
                         continue
-                    raise RateLimited(
-                        f"Too many requests to free models in one minute "
-                        f"(the limit is per account, not per model). It clears "
-                        f"in about {delay:.0f}s."
-                    )
+                    raise RateLimited(_per_minute_sentence(delay))
 
                 last_exc = Exception(
                     f"HTTP {response.status_code} carrying an error: {message}"
@@ -1700,6 +1946,40 @@ def _request_one(
             # timeout on attempt three would otherwise report the timeout under
             # the earlier attempt's headline.
             last_headline = getattr(exc, "headline", "")
+            # Logged here for the reason the HTTP branch above logs there, and
+            # because *not* logging here had a measured cost: a hand-off died on
+            # "The read operation timed out" and `failures.jsonl` had no record
+            # of it at all, so afterwards there was no way to tell whether the
+            # fallback had answered or stalled. `record_failure` only ever ran
+            # inside `if not response.is_success`, and a transport failure never
+            # gets a response to be unsuccessful.
+            #
+            # `status=None` is already this module's word for "it never got that
+            # far", which is exactly what happened.
+            record_failure(
+                model,
+                None,
+                f"{type(exc).__name__}: {exc}",
+                messages=messages,
+                tools=bool(extra.get("tools")),
+                base_url=leg.base_url,
+            )
+
+            # A **read** timeout is not worth retrying on this leg.
+            #
+            # The connection was accepted and the server then stalled for the
+            # whole of `brain.timeout`, so two more attempts spend two more
+            # timeouts to ask the same stalled endpoint the same question — 120
+            # seconds each, measured, six minutes for one blip. The other leg is
+            # a different provider entirely and is the thing actually worth
+            # trying, so this breaks out to let `_request` reach it.
+            #
+            # A **connect** timeout keeps its retry: nothing was accepted, the
+            # failure is cheap, and a dropped SYN is the case a second attempt
+            # genuinely fixes.
+            if isinstance(exc, httpx.ReadTimeout):
+                break
+
             if attempt < MAX_ATTEMPTS - 1:
                 time.sleep(min(2.0**attempt, MAX_BACKOFF_SECONDS))
 

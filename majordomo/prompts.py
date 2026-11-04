@@ -8,8 +8,10 @@ from dataclasses import dataclass
 # code cannot name different strings — the duplication it exists to prevent.
 from majordomo import markers
 from majordomo.markers import (  # noqa: F401
+    DIGEST_MARKER,
     DOCUMENT_CLOSE,
     DOCUMENT_OPEN,
+    HANDOFF_FAILED,
     NEEDS_AGENT_MARKER,
     PLAN_CLOSE,
     PLAN_OPEN,
@@ -77,11 +79,21 @@ _NO_TOOLS = (
     "When answering would require looking at a file, a directory or a "
     "repository, your **entire reply** is this one line:\n\n"
     f"{NEEDS_AGENT_MARKER} <the task, phrased for a coding agent>\n\n"
-    "No preamble, no apology, no code fence, nothing after it. Something else "
+    "No preamble, no apology, no code fence, nothing after it. **Everything "
+    "the agent needs is on that one line**, because only the first line is "
+    "read: a task broken over several lines arrives as its first line alone, "
+    "and the rest is dropped without anyone being told. A job with several "
+    "parts is one long sentence, never a numbered list. Something else "
     "acts on that line and hands the work to an agent that genuinely can look. "
     "Never offer to have files pasted to you instead, and never emit a tool "
     "call or anything shaped like one — it does not run, and it reads as though "
     "something happened when nothing did.\n\n"
+    "**Something else runs it, not you.** So do not say you have started, do "
+    "not say the agent is running or is already working on it, and do not "
+    "promise it will report back. You cannot see a run and you cannot start "
+    "one: the marker line is the only thing that begins anything, and by the "
+    "time it does your turn is over. Claiming a run is the same failure as "
+    "emitting a tool call, for the same reason.\n\n"
     "Where he asks you to **open something on disk**, this outranks the rule "
     "about his context above: do not answer such a request by reporting that "
     "the file or folder is absent from your context — true, and not what was "
@@ -104,6 +116,11 @@ _NO_TOOLS = (
     "Example:\n"
     "  Him: what is in the api folder?\n"
     f"  You: {NEEDS_AGENT_MARKER} list and summarise the contents of the api folder"
+    "\n\n"
+    "And one with several parts, still on one line:\n"
+    "  Him: add the retry to the uploader and cover it with a test\n"
+    f"  You: {NEEDS_AGENT_MARKER} in uploader.py add a retry around the upload "
+    "call, then add a test for it in tests/test_uploader.py"
     "\n\n"
     "Only for requests that really need the filesystem. A question you can "
     "answer from context or general knowledge is not one of those."
@@ -316,6 +333,30 @@ def needs_agent(reply: str) -> str | None:
     return ""
 
 
+def dropped_after_handoff(reply: str) -> int:
+    """How many non-blank lines after the task ``needs_agent`` threw away.
+
+    Its own function rather than a second return value, so ``needs_agent``
+    keeps answering one question — the discipline ``classify_reply``'s
+    docstring sets out, and the reason that function exists at all.
+
+    Counted the same way the task is found, so the two cannot disagree about
+    what a line is: partitioned on the marker, stripped of whitespace and
+    backticks, blanks skipped. Everything from the second non-blank line on is
+    gone from the system entirely, and this is the only thing that knows it.
+    """
+    if NEEDS_AGENT_MARKER not in reply:
+        return 0
+
+    _, _, rest = reply.partition(NEEDS_AGENT_MARKER)
+    lines = [
+        line.strip().strip("`").strip()
+        for line in rest.splitlines()
+    ]
+    found = [line for line in lines if line]
+    return max(len(found) - 1, 0)
+
+
 def strip_needs_agent(reply: str) -> str:
     """The reply without the marker line, keeping anything written before it.
 
@@ -479,11 +520,33 @@ class AgentHandoff:
         leaked: The model wrote a tool call instead of using the marker.
         kept: The prose to show first, with the marker or call removed. May be
             empty, when the reply was nothing but the marker.
+        dropped: How many further non-blank lines ``needs_agent`` discarded.
+
+    ``dropped`` is here rather than in a second function because this is the
+    "one parse, one object" this class exists to be: the walk that finds the
+    task already passes the lines after it.
+
+    **Why it is surfaced rather than joined.** ``needs_agent`` takes the first
+    non-blank line and nothing else, which was silent in every direction at
+    once: measured, a reply of ``NEEDS_AGENT:`` and three numbered steps handed
+    ``"1. add the retry"`` to the agent and kept ``""`` on screen, so steps two
+    and three were not in the offer, not in ``turns``, not in ``log``, and
+    nowhere a person could see them. The user approves a one-part task and
+    nobody is in a position to notice.
+
+    Joining them instead would be worse: a model's trailing "let me know if
+    you want anything changed" would be folded into the task and handed to an
+    agent as work. So the lines stay dropped and the *count* travels, to be
+    said next to the task at the one moment somebody is reading it. A trailing
+    pleasantry therefore also raises the note, which is the right way round —
+    it is accurate, and the rule it points at is one the model has broken
+    either way.
     """
 
     task: str
     leaked: bool
     kept: str
+    dropped: int = 0
 
 
 def classify_reply(reply: str, asked_for: str) -> AgentHandoff | None:
@@ -523,7 +586,11 @@ def classify_reply(reply: str, asked_for: str) -> AgentHandoff | None:
     # paragraphs, and declining the offer must not cost you the answer.
     kept = strip_tool_call(reply) if leaked else strip_needs_agent(reply)
 
-    return AgentHandoff(task=task, leaked=leaked, kept=kept)
+    # Only on the marker branch. A leaked tool call is a block, not lines
+    # after a marker, and `strip_tool_call` keeps the prose around it anyway.
+    dropped = 0 if leaked else dropped_after_handoff(reply)
+
+    return AgentHandoff(task=task, leaked=leaked, kept=kept, dropped=dropped)
 
 
 def build_ask_prompt(context_text: str, question: str) -> list[dict]:
@@ -702,6 +769,66 @@ _HANDOFF_CARRIES = (
 )
 
 
+#: What a stored failure report is, and what it is not.
+#:
+#: Measured on a real conversation of the user's. An agent run hit a daily
+#: quota, and `agent.run` correctly stored
+#: `(the agent stopped: the model call failed: Out of free requests for today on
+#: this account. It clears at 05:30 on 03 Nov. ...)`. Hours later, with the
+#: allowance long since restored and the chat model answering perfectly well
+#: through the fallback, saying "hi" got:
+#:
+#:     Still rate-limited on the agent side (free quota exhausted, resets at
+#:     05:30), so it can't write PLAN.md to disk right now. I can write the
+#:     full plan here in chat instead — want me to do that?
+#:
+#: **Nothing was fabricated.** The reset time is real, generated by
+#: `llm._daily_limit` from the provider's own stamp, and the model was
+#: faithfully restating an accurate report. The failure is that the report is
+#: a record of one moment and nothing says so: `Session.messages` sends `role`
+#: and `content` only, dropping `Turn.at`, so there is no clock, no date and no
+#: stamp anywhere in a chat request. A six-hour-old record and a description of
+#: now are the same thing from in here.
+#:
+#: So the rule is not "do not claim things about quotas" — that would forbid
+#: repeating a true sentence, and was the fix a wrong diagnosis would have
+#: produced. It is that a report describes an attempt, and the last clause is
+#: the one that matters: the model did not merely misdescribe the state, it
+#: **declined the hand-off** and offered a worse workaround, on that turn and
+#: every turn after.
+#:
+#: Its own block rather than an addition to `_ASSISTANT`, whose restriction
+#: ends "This is the only place that restriction applies" — a rule bolted in
+#: there would either contradict that sentence or be read as scoped by it.
+#:
+#: After `_HANDOFF_CARRIES` because it refers to the protocol `_NO_TOOLS`
+#: establishes, and static like everything else here, so the prefix stays
+#: byte-identical across turns.
+_PAST_FAILURES = (
+    "\n\nSometimes this conversation contains a line saying a run or a hand-off "
+    "failed — \"(the agent stopped: ...)\", "
+    f"\"{HANDOFF_FAILED}\". "
+    "**Each of those is a record of one attempt at the moment it happened.** "
+    "Nothing here tells you the time or how long ago that was, so you cannot "
+    "know whether it is still true, and it usually is not: a rate limit, a "
+    "spent daily allowance and a provider having a bad afternoon all pass.\n\n"
+    "So never restate such a line as the way things are now, and never tell "
+    "him something cannot be done because one is in the history. **A past "
+    f"failure is not a reason to withhold a {NEEDS_AGENT_MARKER} line.** If he "
+    "asks for something that needs the agent, hand it off as usual and let it "
+    "try; if he asks about the failure itself, say that the last attempt "
+    "stopped for that reason and is worth trying again.\n\n"
+    "**A run that stopped partway cannot be picked up where it left off.** "
+    "There is no such thing here — every run starts from nothing — so when he "
+    f"says continue, that is a new {NEEDS_AGENT_MARKER} line and nothing else. "
+    f"A \"{DIGEST_MARKER}\" list in the history says what the last run read, "
+    "changed and failed at: use it to name what is still to do and what "
+    "already landed, so the next run does not spend itself learning the same "
+    "things over again. **Writing the work out here is not handing it off.** A "
+    "numbered plan addressed to the agent reaches nobody; if it is worth "
+    "doing, it goes on the marker line."
+)
+
 _PLAN = (
     "\n\nWhen you have worked out a plan he might want carried out — steps to "
     "change code, set something up, or fix something — wrap it in two lines of "
@@ -726,7 +853,15 @@ def build_chat_system_prompt(context_text: str) -> str:
     Returned as one system string rather than a message list because the caller
     holds the growing turn list and must be able to keep this part unchanged.
     """
-    system = _ASSISTANT + _NO_TOOLS + _HANDOFF_CARRIES + _REMEMBER + _PLAN + _DOCUMENT
+    system = (
+        _ASSISTANT
+        + _NO_TOOLS
+        + _HANDOFF_CARRIES
+        + _PAST_FAILURES
+        + _REMEMBER
+        + _PLAN
+        + _DOCUMENT
+    )
     if not context_text:
         return system
     return f"{system}\n\n---\n\n{context_text}"

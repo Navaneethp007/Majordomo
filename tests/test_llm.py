@@ -1439,6 +1439,8 @@ def test_it_waits_at_most_once_per_call(monkeypatch):
 
 
 def test_the_message_says_it_is_the_account_and_when_it_clears(monkeypatch):
+    """The "when" is now a clock time rather than a distance — see
+    `test_a_stored_limit_does_not_claim_to_be_perpetually_about_to_clear`."""
     monkeypatch.setenv("OPENROUTER_API_KEY", "k")
     monkeypatch.setattr(llm, "_post", mock.Mock(return_value=per_minute()))
     monkeypatch.setattr(llm.time, "sleep", lambda _s: None)
@@ -1448,7 +1450,7 @@ def test_the_message_says_it_is_the_account_and_when_it_clears(monkeypatch):
 
     said = str(caught.value)
     assert "per account, not per model" in said
-    assert "clears in about" in said
+    assert "clears at" in said
     assert "HTTP 429" not in said        # the friendlier error, as for a cap
 
 
@@ -1626,13 +1628,22 @@ def test_a_rate_limit_says_so_and_names_the_model():
 def test_it_reports_a_wait_the_user_could_not_otherwise_see():
     """The reset stamp is nested in `error.metadata.headers` and the message
     truncates the body at 300 chars — so this is new information, not a
-    rewording. `_reset_seconds` was already parsing it and dropping it."""
+    rewording. `_reset_seconds` was already parsing it and dropping it.
+
+    The claim is that the stamp reaches the headline at all. It used to do so
+    as a distance ("in about 47s"); it is a clock time now, because the same
+    string ends up stored in a conversation and resent on every later turn,
+    where a distance is not stale but false.
+    """
     body = "x" * 400 + _rate_limit_body(reset_in=47)
     line = llm.describe_failure(_resp(429, body), "m")
 
-    assert "47s" in line
-    assert "47" not in line[:0] or True        # the number is not in the first 300 chars
-    assert "X-RateLimit-Reset" not in line.split("\n")[0]
+    first = line.split("\n")[0]
+    assert "clears at" in first, "the stamp reached the headline"
+    assert "X-RateLimit-Reset" not in first, "and not as the raw header"
+    # Past the 300-character truncation, so it could only have come from the
+    # parse rather than from the body being echoed.
+    assert "x" * 400 not in first
 
 
 def test_it_names_the_upstream_that_was_busy():
@@ -1707,7 +1718,7 @@ def _scripted(monkeypatch, *pairs):
     sent: list[list[dict]] = []
     script = list(pairs)
 
-    def request(messages, _brain, _model, _extra):
+    def request(messages, _brain, _model, _extra, _fallback=None):
         sent.append(list(messages))
         content, finish = script[min(len(sent) - 1, len(script) - 1)]
         return {"message": {"content": content}, "finish_reason": finish}
@@ -1854,7 +1865,7 @@ def _tooled(monkeypatch, *responses):
     sent: list[list[dict]] = []
     script = list(responses)
 
-    def request(messages, _brain, _model, _extra):
+    def request(messages, _brain, _model, _extra, _fallback=None):
         sent.append(list(messages))
         return script[min(len(sent) - 1, len(script) - 1)]
 
@@ -2246,7 +2257,7 @@ def test_the_agent_path_turns_reasoning_off(monkeypatch):
     monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-x")
     seen: dict = {}
 
-    def request(_messages, _brain, _model, extra):
+    def request(_messages, _brain, _model, extra, _fallback=None):
         seen.update(extra)
         return {"message": {"content": "ok"}, "finish_reason": "stop"}
 
@@ -2264,7 +2275,7 @@ def test_reasoning_can_be_put_back(monkeypatch):
     monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-x")
     seen: dict = {}
 
-    def request(_messages, _brain, _model, extra):
+    def request(_messages, _brain, _model, extra, _fallback=None):
         seen.update(extra)
         return {"message": {"content": "ok"}, "finish_reason": "stop"}
 
@@ -2472,7 +2483,10 @@ def test_a_limit_that_will_not_clear_soon_says_when_it_will(monkeypatch):
         llm.complete(MSG, NO_FALLBACK, "some/model")
 
     assert slept == []                       # it did not wait pointlessly
-    assert "600s" in str(exc.value) or "599s" in str(exc.value)
+    # Said as an instant rather than as "600s": ten minutes away is exactly the
+    # case where a distance goes stale, and this string can outlive the wait by
+    # hours inside a stored conversation.
+    assert "clears at" in str(exc.value)
 
 
 def test_an_account_wide_cap_is_still_the_friendlier_error(monkeypatch):
@@ -2630,3 +2644,597 @@ def test_an_unparseable_blob_is_still_replaced_wholesale():
     message, sent = _reply_with_arguments(r'{"re": "/\d+\path/"}')
 
     assert sent["tool_calls"][0]["function"]["arguments"] == "{}"
+
+
+# ---------------------------------------------------------------------------
+# The agent's own fallback
+#
+# One `fallback_model` had to stand in for five roles. `worker`, `fuser`,
+# `reducer` and `chat` need a model that writes prose; the agent needs one that
+# calls tools against a 6,209-character schema, up to `agent_max_steps` times.
+# A single field could only ever satisfy one of those.
+# ---------------------------------------------------------------------------
+
+
+from majordomo import tools as tools_module
+
+#: The one schema  sends. Ours, so a test cannot pass against a
+#: shape the agent never uses.
+READ_FILE = [
+    schema
+    for schema in tools_module.schemas()
+    if schema["function"]["name"] == "read_file"
+]
+
+
+def brains(**brain):
+    """A built config's brain, so the cross-provider defaults are in force."""
+    return config_module.build(
+        config_module._deep_merge(config_module.DEFAULTS, {"brain": brain})
+    ).brain
+
+
+def a_tool_call(name="read_file", arguments='{"path": "README.md"}'):
+    r = response(
+        {
+            "choices": [
+                {
+                    "message": {
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "c1",
+                                "type": "function",
+                                "function": {"name": name, "arguments": arguments},
+                            }
+                        ],
+                    }
+                }
+            ]
+        }
+    )
+    r.headers = {}
+    return r
+
+
+def test_the_agent_falls_back_to_its_own_model(monkeypatch):
+    """The whole feature in one assertion. Before this the agent's second
+    choice was whatever the briefing writer's second choice was."""
+    both_keys(monkeypatch)
+    brain = brains(
+        agent_model="vendor/agent",
+        agent_fallback_model="vendor/agent-second",
+        fallback_model="vendor/prose-second",
+    )
+
+    post = mock.Mock(side_effect=[failing(404), a_tool_call()])
+    with mock.patch.object(llm, "_post", post):
+        reply = llm.complete_with_tools(MSG, brain, "vendor/agent", READ_FILE)
+
+    assert [call.kwargs["json"]["model"] for call in post.call_args_list] == [
+        "vendor/agent",
+        "vendor/agent-second",
+    ]
+    assert reply.tool_calls and reply.tool_calls[0].name == "read_file"
+
+
+def test_the_other_roles_keep_the_shared_fallback(monkeypatch):
+    """The half of the change that must *not* happen. `complete` serves four
+    roles and none of them should start using a model chosen for tool calling
+    and latency."""
+    both_keys(monkeypatch)
+    brain = brains(
+        agent_fallback_model="vendor/agent-second", fallback_model="vendor/prose-second"
+    )
+
+    post = mock.Mock(side_effect=[failing(404), ok()])
+    with mock.patch.object(llm, "_post", post):
+        assert llm.complete(MSG, brain, "vendor/fuser") == "ok"
+
+    assert post.call_args_list[-1].kwargs["json"]["model"] == "vendor/prose-second"
+
+
+def test_an_unset_agent_fallback_inherits_the_shared_one(monkeypatch):
+    """Empty means inherit, not disabled — the same spelling the three
+    `fallback_*` endpoint fields use, and the reason `agent_fallback` exists
+    rather than an `or` at each use site."""
+    both_keys(monkeypatch)
+    brain = brains(agent_fallback_model="", fallback_model="vendor/prose-second")
+
+    post = mock.Mock(side_effect=[failing(404), a_tool_call()])
+    with mock.patch.object(llm, "_post", post):
+        llm.complete_with_tools(MSG, brain, "vendor/agent", READ_FILE)
+
+    assert post.call_args_list[-1].kwargs["json"]["model"] == "vendor/prose-second"
+
+
+def test_blanking_both_disables_the_layer_for_the_agent(monkeypatch):
+    both_keys(monkeypatch)
+    brain = brains(agent_fallback_model="", fallback_model="")
+
+    post = mock.Mock(side_effect=[failing(503)] * llm.MAX_ATTEMPTS)
+    with mock.patch.object(llm, "_post", post):
+        with pytest.raises(llm.LLMError):
+            llm.complete_with_tools(MSG, brain, "vendor/agent", READ_FILE)
+
+    assert {call.kwargs["json"]["model"] for call in post.call_args_list} == {
+        "vendor/agent"
+    }
+
+
+def test_a_continuation_falls_back_to_the_same_model_as_the_first_call(monkeypatch):
+    """`_finished_reply` re-enters `_request` for the rest of a severed reply.
+    Without the fallback threaded through it too, a cut-off agent turn would
+    continue on the *prose* fallback — a different model finishing another
+    model's sentence."""
+    both_keys(monkeypatch)
+    brain = brains(
+        agent_fallback_model="vendor/agent-second", fallback_model="vendor/prose-second"
+    )
+
+    def truncated(text):
+        r = response(
+            {"choices": [{"message": {"content": text}, "finish_reason": "length"}]}
+        )
+        r.headers = {}
+        return r
+
+    # First call truncates; the continuation's primary fails, so the
+    # continuation is the request that has to choose a fallback.
+    post = mock.Mock(side_effect=[truncated("half "), failing(404), ok()])
+    with mock.patch.object(llm, "_post", post):
+        llm.complete_with_tools(MSG, brain, "vendor/agent", READ_FILE)
+
+    assert post.call_args_list[-1].kwargs["json"]["model"] == "vendor/agent-second"
+
+
+def test_the_agent_fallback_goes_to_the_shared_fallback_leg(monkeypatch):
+    """It is a model id, not an endpoint. A fourth `*_base_url` would be a third
+    credential to keep and nothing measured asks for one."""
+    both_keys(monkeypatch)
+    brain = brains(agent_fallback_model="vendor/agent-second")
+    seen = []
+
+    def post(url, headers=None, json=None, **_kwargs):
+        seen.append((url, headers.get("Authorization")))
+        return failing(404) if len(seen) == 1 else a_tool_call()
+
+    monkeypatch.setattr(llm, "_post", post)
+    llm.complete_with_tools(MSG, brain, "vendor/agent", READ_FILE)
+
+    assert seen[1] == (
+        "https://integrate.api.nvidia.com/v1/chat/completions",
+        "Bearer fallback-key",
+    )
+
+
+# ---------------------------------------------------------------------------
+# verify_model
+#
+# A registry says what a provider publishes, which is not what an account can
+# call. Measured on the shipped NVIDIA leg: a listed model answering
+# `404 Not found for account`, two not on the chat route at all, and one
+# answering `400 "auto" tool choice requires --enable-auto-tool-choice`.
+# ---------------------------------------------------------------------------
+
+
+def a_leg(brain):
+    return config_module.fallback_leg(brain)
+
+
+def test_a_model_that_calls_the_tool_passes(monkeypatch):
+    both_keys(monkeypatch)
+
+    with mock.patch.object(llm, "_post", return_value=a_tool_call()):
+        assert llm.verify_model(BRAIN, a_leg(BRAIN), "vendor/good", True) == ""
+
+
+def test_prose_is_a_failure_when_the_role_needs_tools(monkeypatch):
+    """The case no status code catches, and the reason the task names a file
+    instead of asking a question. A model with no tool support does not error @
+    it answers. So "it replied" is not the test."""
+    both_keys(monkeypatch)
+
+    with mock.patch.object(llm, "_post", return_value=ok()):
+        reason = llm.verify_model(BRAIN, a_leg(BRAIN), "vendor/talker", True)
+
+    assert "prose" in reason
+    assert "'ok'" in reason, "the reply is the evidence, so it is quoted"
+
+
+def test_prose_is_fine_when_the_role_does_not_need_tools(monkeypatch):
+    both_keys(monkeypatch)
+
+    with mock.patch.object(llm, "_post", return_value=ok()):
+        assert llm.verify_model(BRAIN, a_leg(BRAIN), "vendor/talker", False) == ""
+
+
+def test_a_provider_refusal_is_reported_in_its_own_words(monkeypatch):
+    """`meta/llama-guard-4-12b`, measured: a 400 whose body names the server
+    flag that is not set. That sentence is the whole value of having asked, so
+    it has to reach the terminal.
+
+    The first version of this test asserted `"400" in reason` and passed
+    against `headline_of`, which returns `HTTP 400` and nothing else —
+    `failure_headline` enriches 429 and no other status, so the actionable half
+    was being dropped. A test that passes on the defect it is named for is
+    worse than no test, so it now asserts the words.
+    """
+    both_keys(monkeypatch)
+    refusal = failing(400)
+    refusal.text = '{"message": "tool choice requires --enable-auto-tool-choice"}'
+
+    with mock.patch.object(llm, "_post", return_value=refusal):
+        reason = llm.verify_model(BRAIN, a_leg(BRAIN), "vendor/guard", True)
+
+    assert "400" in reason
+    assert "--enable-auto-tool-choice" in reason, "the actionable half"
+
+
+def test_a_model_the_account_cannot_reach_is_reported(monkeypatch):
+    """`google/gemma-2b` is in NVIDIA's listing and answers `404 Not found for
+    account`. A listing is a set of candidates, not a set of answers."""
+    both_keys(monkeypatch)
+
+    with mock.patch.object(llm, "_post", return_value=failing(404)):
+        assert "404" in llm.verify_model(BRAIN, a_leg(BRAIN), "vendor/listed", True)
+
+
+def test_verification_is_one_line_so_it_can_sit_beside_a_list(monkeypatch):
+    """It is printed under the picker's options, so a provider's wall of JSON
+    would push the list off the screen. `headline_of` is what prevents it."""
+    both_keys(monkeypatch)
+    verbose = failing(500)
+    verbose.text = "x" * 4000 + "\n" * 20
+
+    with mock.patch.object(llm, "_post", return_value=verbose):
+        reason = llm.verify_model(BRAIN, a_leg(BRAIN), "vendor/loud", True)
+
+    assert "\n" not in reason
+    assert len(reason) < 300
+
+
+def test_an_unkeyed_leg_says_so_rather_than_failing_oddly(monkeypatch):
+    """Nothing is spent: the key is resolved before any request."""
+    monkeypatch.setenv("OPENROUTER_API_KEY", "primary-key")
+    monkeypatch.delenv("NVIDIA_API_KEY", raising=False)
+    post = mock.Mock()
+
+    with mock.patch.object(llm, "_post", post):
+        reason = llm.verify_model(BRAIN, a_leg(BRAIN), "vendor/any", True)
+
+    assert "NVIDIA_API_KEY" in reason
+    assert post.call_count == 0
+
+
+def test_verification_does_not_borrow_the_fallback(monkeypatch):
+    """It asks whether *this id on this endpoint* works. Falling back would
+    answer about a different model and report it as a pass for this one."""
+    both_keys(monkeypatch)
+    post = mock.Mock(side_effect=[failing(404)] * 6)
+
+    with mock.patch.object(llm, "_post", post):
+        assert llm.verify_model(BRAIN, a_leg(BRAIN), "vendor/dead", True) != ""
+
+    assert {call.kwargs["json"]["model"] for call in post.call_args_list} == {
+        "vendor/dead"
+    }
+
+
+def test_verification_sends_a_real_schema_not_a_toy_one(monkeypatch):
+    """A made-up one-parameter tool would pass models that cannot handle the
+    schema the agent actually sends."""
+    both_keys(monkeypatch)
+    seen = {}
+
+    def post(url, headers=None, json=None, **_kwargs):
+        seen.update(json)
+        return a_tool_call()
+
+    monkeypatch.setattr(llm, "_post", post)
+    llm.verify_model(BRAIN, a_leg(BRAIN), "vendor/good", True)
+
+    names = [tool["function"]["name"] for tool in seen["tools"]]
+    assert names == ["read_file"]
+    assert seen["tools"] == READ_FILE, "ours, not a copy written for the check"
+
+
+def test_verification_is_capped_well_below_the_completion_timeout(monkeypatch):
+    """`brain.timeout` is 120s, which is right for a completion somebody is
+    waiting on the result of and wrong for a check standing between a keystroke
+    and a config write."""
+    both_keys(monkeypatch)
+    seen = {}
+
+    def post(url, headers=None, json=None, timeout=None, **_kwargs):
+        seen["timeout"] = timeout
+        return a_tool_call()
+
+    monkeypatch.setattr(llm, "_post", post)
+    llm.verify_model(BRAIN, a_leg(BRAIN), "vendor/good", True)
+
+    assert seen["timeout"] == llm.VERIFY_TIMEOUT < BRAIN.timeout
+
+
+# ---------------------------------------------------------------------------
+# A transport failure leaves a trace, and costs one timeout rather than three
+#
+# Measured cost of not doing this: a hand-off died on "The read operation timed
+# out" and `failures.jsonl` had no record of it, because `record_failure` only
+# ever ran inside `if not response.is_success` and a transport failure never
+# gets a response to be unsuccessful. Afterwards there was no way to tell
+# whether the fallback had answered or stalled.
+# ---------------------------------------------------------------------------
+
+
+def test_a_transport_failure_is_recorded(monkeypatch, tmp_path):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+    monkeypatch.setattr(llm.time, "sleep", lambda _s: None)
+    log = tmp_path / "failures.jsonl"
+    monkeypatch.setattr("majordomo.paths.failures_path", lambda: log)
+
+    with mock.patch.object(llm, "_post", side_effect=httpx.ConnectError("refused")):
+        with pytest.raises(llm.LLMError):
+            llm.complete(MSG, NO_FALLBACK, "vendor/unreachable")
+
+    records = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    assert records, "a failure that leaves no trace cannot be diagnosed afterwards"
+    assert records[0]["status"] is None, "it never got as far as a status"
+    assert "ConnectError" in records[0]["body"]
+    assert records[0]["base_url"] == "https://openrouter.ai/api/v1"
+
+
+def test_a_read_timeout_costs_one_attempt_and_still_falls_back(monkeypatch):
+    """The connection was accepted and the server then stalled for the whole of
+    `brain.timeout`. Asking the same stalled endpoint twice more spends two more
+    timeouts — 120 seconds each, six minutes for one blip — to learn nothing.
+    The other leg is a different provider and is the thing worth trying."""
+    both_keys(monkeypatch)
+    monkeypatch.setattr(llm.time, "sleep", lambda _s: None)
+    calls = []
+
+    def post(url, headers=None, json=None, **_kwargs):
+        calls.append(json["model"])
+        if json["model"] == "vendor/stalled":
+            raise httpx.ReadTimeout("The read operation timed out")
+        return ok()
+
+    monkeypatch.setattr(llm, "_post", post)
+    assert llm.complete(MSG, BRAIN, "vendor/stalled") == "ok"
+
+    assert calls.count("vendor/stalled") == 1, "one timeout, not three"
+    assert calls[-1] == "nvidia/nemotron-3-ultra-550b-a55b"
+
+
+def test_a_connect_timeout_keeps_its_retry(monkeypatch):
+    """Nothing was accepted, the failure is cheap, and a dropped SYN is the
+    case a second attempt genuinely fixes."""
+    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+    monkeypatch.setattr(llm.time, "sleep", lambda _s: None)
+    post = mock.Mock(side_effect=[httpx.ConnectTimeout("no SYN"), ok()])
+
+    with mock.patch.object(llm, "_post", post):
+        assert llm.complete(MSG, NO_FALLBACK, "vendor/flaky") == "ok"
+
+    assert post.call_count == 2
+
+
+def test_a_log_that_cannot_be_written_does_not_fail_the_call(monkeypatch, tmp_path):
+    """`record_failure` never raises, for the reason its docstring gives: a log
+    is housekeeping, and housekeeping must not be why a call fails."""
+    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+    monkeypatch.setattr(llm.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        "majordomo.paths.failures_path", lambda: tmp_path / "nope" / "x" / "f.jsonl"
+    )
+
+    def explode(*_a, **_k):
+        raise OSError("read-only")
+
+    monkeypatch.setattr("majordomo.jsonlog.append", explode, raising=False)
+
+    post = mock.Mock(side_effect=[httpx.ConnectTimeout("x"), ok()])
+    with mock.patch.object(llm, "_post", post):
+        assert llm.complete(MSG, NO_FALLBACK, "vendor/flaky") == "ok"
+
+
+# ---------------------------------------------------------------------------
+# One readable line out of a provider's failure
+#
+# The first version printed the raw body. Running the picker against NVIDIA
+# showed what that costs: three rejected picks printed 540 characters of JSON,
+# most of it a function UUID and an account id, to say three times that a model
+# was not found.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "body, wanted",
+    [
+        (
+            '{"status":404,"title":"Not Found","detail":"Function \'abc\': '
+            'Not found for account \'XYZ\'"}',
+            "Not found for account",
+        ),
+        (
+            '{"object":"error","message":"tool choice requires '
+            '--enable-auto-tool-choice","type":"BadRequestError"}',
+            "--enable-auto-tool-choice",
+        ),
+        ('{"error":{"message":"upstream is away","code":503}}', "upstream is away"),
+        ("404 page not found", "404 page not found"),
+    ],
+    ids=["nvidia routing 404", "nvidia model 400", "openrouter envelope", "plain prose"],
+)
+def test_the_provider_sentence_is_the_half_a_human_can_act_on(body, wanted):
+    """Every shape measured against the two real providers. `detail`, `message`,
+    a nested `error.message`, and a body that is not JSON at all — which is why
+    the fallback is the flattened text rather than an apology."""
+    reason = llm._provider_sentence(f"HTTP 404 the provider said: {body}")
+
+    assert wanted in reason
+    assert "{" not in reason, "the JSON is the part nobody can act on"
+
+
+def test_the_provider_sentence_fits_under_a_terminal_width():
+    """`keys.choose` truncates its labels at the terminal width, and this prints
+    directly beneath them."""
+    reason = llm._provider_sentence(
+        'HTTP 500 the provider said: {"message": "' + "x" * 4000 + '"}'
+    )
+
+    assert len(reason) <= 120
+    assert reason.endswith(chr(0x2026)), "visibly cut, not quietly"
+
+
+def test_a_body_with_nothing_readable_keeps_what_there_is():
+    """A provider that sends only machine fields. Saying `HTTP 400` is thin and
+    inventing a sentence would be worse."""
+    reason = llm._provider_sentence('HTTP 400 the provider said: {"code": 7, "ok": false}')
+
+    assert "400" in reason
+
+
+def test_an_empty_error_key_does_not_become_the_sentence():
+    """`_error_envelope` records the same trap one function over: providers send
+    `error: {}` beside real content, and an empty dict is falsy."""
+    assert "{" not in llm._provider_sentence(
+        'HTTP 400 the provider said: {"error": {}, "detail": "the real one"}'
+    )
+    assert "the real one" in llm._provider_sentence(
+        'HTTP 400 the provider said: {"error": {}, "detail": "the real one"}'
+    )
+
+
+def test_a_model_too_slow_to_verify_is_told_it_was_too_slow(monkeypatch):
+    """Latency is the one thing a single request cannot really measure, and the
+    one thing the cap can still rule out.
+
+    Measured: `minimaxai/minimax-m3.1-flash` answers this request in 103-114
+    seconds across eight tries, so it fails here at 30 — which is the model the
+    shipped default was chosen over. "The read operation timed out" describes a
+    socket; "too slow" describes the decision, and the agent pays this once a
+    step.
+    """
+    both_keys(monkeypatch)
+    monkeypatch.setattr(llm.time, "sleep", lambda _s: None)
+
+    with mock.patch.object(
+        llm, "_post", side_effect=httpx.ReadTimeout("The read operation timed out")
+    ):
+        reason = llm.verify_model(BRAIN, a_leg(BRAIN), "vendor/slow", True)
+
+    assert "30s" in reason
+    assert "too slow" in reason
+    assert "read operation" not in reason, "the decision, not the socket"
+
+
+# ---------------------------------------------------------------------------
+# A sentence that will be read again later
+#
+# These strings become `exc.headline`, then `agent.run`'s `stopped_because`,
+# then permanent conversation content that every later turn resends. The model
+# has no clock: `Session.messages` sends role and content only and drops
+# `Turn.at`. So a distance is stale at the next turn and false twelve turns on.
+# ---------------------------------------------------------------------------
+
+
+def test_a_stored_limit_does_not_claim_to_be_perpetually_about_to_clear():
+    """Measured on a real conversation: a *quota* report six hours old was
+    restated as current, and the model declined a hand-off over it. The
+    per-minute sentence was the worse case of the same shape — "in about 25s"
+    is not stale when replayed, it is false."""
+    said = llm._per_minute_sentence(25)
+
+    assert "clears at" in said
+    assert "in about" not in said
+    # A clock time, with seconds, because `%H:%M` cannot express a one-minute
+    # window and that is the whole range this limit lives in.
+    clock = said.split("clears at ")[1].rstrip(".")
+    hours, minutes, seconds = clock.split(":")
+    assert all(part.isdigit() for part in (hours, minutes, seconds)), clock
+    assert len(minutes) == len(seconds) == 2, clock
+
+
+def test_both_per_minute_sites_say_the_same_thing(monkeypatch):
+    """There were two raise sites holding byte-identical strings, which is how
+    a wording change reaches one of them. The cap can arrive wearing a 429 or
+    wearing a 200, and the sentence must not depend on which."""
+    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+    monkeypatch.setattr(llm.time, "sleep", lambda _s: None)
+    said = []
+
+    import json as _json
+
+    carried = _json.dumps(
+        {
+            "error": {
+                "message": PER_MINUTE,
+                "code": 429,
+                "metadata": {"limit_source": "openrouter_free_tier_per_minute"},
+            }
+        }
+    )
+    for answer in (per_minute(), response_of(200, carried)):
+        monkeypatch.setattr(llm, "_post", mock.Mock(return_value=answer))
+        with pytest.raises(llm.RateLimited) as caught:
+            llm.complete(MSG, NO_FALLBACK, "m")
+        said.append(str(caught.value))
+
+    # Both name a clock time; the times themselves may differ by a second.
+    assert all("clears at" in one for one in said)
+    assert len({one.split("clears at")[0] for one in said}) == 1
+
+
+def test_a_429_headline_names_an_instant_too(monkeypatch):
+    """The headline travels the same road: `failure_headline` -> `LLMError` ->
+    `stopped_because` -> the transcript."""
+    headline = llm.failure_headline(per_minute(), "vendor/busy")
+
+    assert "clears at" in headline
+    assert "in about" not in headline
+    assert "\n" not in headline, "a headline is one line"
+
+
+def test_a_long_429_distance_is_dated_and_a_short_one_is_not():
+    """The first version of the absolute-time change rendered *any* distance a
+    provider sent as a bare clock time, including a daily cap's twenty hours.
+    "clears at 05:30" is the user's own stale sentence with the one part that
+    made it checkable removed — and `failure_headline` is the one site that
+    cannot know the distance in advance, which is why it is the one site that
+    asks.
+    """
+    soon = llm.failure_headline(per_minute(), "vendor/busy")
+    far = llm.failure_headline(limited(ACCOUNT_CAP, reset_in=20 * 3600), "m")
+
+    # After "clears at", because "rate limited on vendor/busy" is also an " on "
+    # and the first version of this test matched that instead.
+    assert soon.split("clears at ")[1].count(":") == 2, soon
+    assert " on " not in soon.split("clears at ")[1], (
+        "a one-minute window needs seconds, not a date"
+    )
+    assert " on " in far.split("clears at ")[1], (
+        "twenty hours away, so which day is the whole question"
+    )
+
+
+def test_the_stamp_arithmetic_lives_in_one_place():
+    """Three call sites spelled out `now(utc) + timedelta` and `.astimezone()`,
+    in two formats. The formats are a real decision — a per-minute window
+    cannot be said in `%H:%M` and a daily cap cannot be read without a date —
+    so they stay at the call sites and only the arithmetic moved."""
+    import inspect
+
+    source = inspect.getsource(llm)
+    assert source.count("timedelta(seconds=seconds)") == 1, (
+        "the arithmetic is duplicated again"
+    )
+    assert "_clock_time(seconds" in source
+
+
+def test_a_limit_that_says_it_has_already_cleared_still_says_that():
+    """Zero seconds is not an instant worth printing — the provider is saying
+    the window has rolled, and a clock time would read as a wait."""
+    headline = llm.failure_headline(per_minute(reset_in=0), "vendor/busy")
+
+    assert "already cleared" in headline

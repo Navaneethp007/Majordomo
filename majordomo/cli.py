@@ -453,11 +453,45 @@ def _forget_conversation(chat_mod, session_id: str) -> None:
     can, a mistyped prefix should not be silent. `stdin_is_interactive` is
     already the predicate for exactly this distinction.
     """
-    path = _resolve_session(chat_mod, session_id)
+    _delete_conversation(chat_mod, _resolve_session(chat_mod, session_id))
 
+
+def _delete_conversation(chat_mod, path) -> None:
+    """Describe it, ask, delete it, and say which of the two things happened.
+
+    Split out of ``_forget_conversation`` because the picker reaches the same
+    place by a different route: resolving a prefix is the only part that is
+    about prefixes, and this half is the part that must not be written twice —
+    its ``existed`` branch exists because both call sites once discarded the
+    bool and said "Deleted" either way.
+
+    **The confirmation is `stdin_is_interactive` for both callers, and that is
+    enough.** This began with a ``must_ask=True`` for the picker path, on the
+    REPL ``/forget``'s reasoning that *"picking is a choice; deleting is an
+    authorisation"*. That reasoning is right and the parameter was not: the
+    picker path is itself behind ``stdin_is_interactive``, so there is no state
+    in which the flag changes the answer. A test written for it passed with it
+    removed, which is how it was found — the same "dead complexity guarding a
+    case that cannot arrive" ``context_window``'s docstring declines.
+    """
     if stdin_is_interactive():
         safe_print("  " + chat_mod.describe_session(path))
-        if input(f"Delete {path.name} for good? [y/N] ").strip().lower() not in ("y", "yes"):
+        # The house pattern, and the only one that fits a destructive prompt:
+        # `_ask_to_allow` and the `mj remember` update prompt both catch these
+        # three and resolve to the safe answer. This one did not, and `main`
+        # has no handler, so Ctrl+C — the most natural way to say "no" here —
+        # reached the terminal as a traceback. Nothing was deleted, so the
+        # cost was only the traceback; the asymmetry was with
+        # `pick_conversation` one branch above, which catches the same key and
+        # answers. `_asked_at_the_terminal` deliberately lets it propagate,
+        # and that is the opposite case: there, an interrupt is not an answer
+        # to a question, whereas here declining *is* the answer.
+        try:
+            answer = input(f"Delete {path.name} for good? [y/N] ").strip().lower()
+        except (EOFError, KeyboardInterrupt, UnicodeEncodeError):
+            safe_print("")
+            answer = "n"
+        if answer not in ("y", "yes"):
             safe_print("(kept)")
             return
 
@@ -492,7 +526,31 @@ def cmd_chat(args) -> None:
         return
 
     if args.forget:
-        _forget_conversation(chat_mod, args.forget)
+        if args.forget is not True:
+            _forget_conversation(chat_mod, args.forget)
+        elif stdin_is_interactive():
+            # Asking which, then asking whether. The picker's prompt says
+            # *delete* because its other caller is `--resume` and the two lists
+            # are otherwise identical.
+            chosen = chat_mod.pick_conversation(
+                safe_print, prompt="Which conversation to delete?"
+            )
+            if chosen is None:
+                safe_print("(nothing deleted)")
+                return
+            _delete_conversation(chat_mod, chosen)
+        else:
+            # **The one place these two flags must not be symmetric.** Bare
+            # `--resume` takes the newest silently, and the comment below says
+            # why: a script wants the newest and must not block on a picker.
+            # Doing that here would delete a conversation nobody named, so the
+            # bare form simply has no non-interactive meaning.
+            print(
+                "error: --forget needs an id, or a terminal to choose in",
+                file=sys.stderr,
+            )
+            print("  (mj chat --list shows them)", file=sys.stderr)
+            sys.exit(1)
         return
 
     transcript = None
@@ -1064,9 +1122,17 @@ def cmd_config(args) -> None:
         # simply absent from that listing, and `_expiry_note` returning "" for an
         # absent id would read as "no withdrawal date published" — which is a
         # claim, not a silence. The column is left off that row instead.
-        dated = expiries if field != "fallback_model" or fallback_is_primary else {}
-        safe_print(f"    {role:<9} {model}{_expiry_note(dated, resolved)}")
-        safe_print(f"    {'':<9}   {purpose}")
+        # Both fallback fields, because both are sent to `fallback_leg` and
+        # `expiries` came from the primary's registry. Showing one provider's
+        # withdrawal date beside another provider's model is the kind of
+        # confidently-wrong column this suppression exists to prevent.
+        dated = (
+            expiries
+            if field not in config_mod.FALLBACK_FIELDS or fallback_is_primary
+            else {}
+        )
+        safe_print(f"    {role:<14} {model}{_expiry_note(dated, resolved)}")
+        safe_print(f"    {'':<14}   {purpose}")
     # Shown because the default is "off" and that is surprising for a reasoning
     # model — someone comparing majordomo's output to the same model in a
     # browser would otherwise have no way to know why they differ.
@@ -1076,18 +1142,18 @@ def cmd_config(args) -> None:
 
     detected = tools_mod.shell_name()
     shell = brain.agent_shell or detected
-    safe_print(f"    {'shell':<9} {shell}")
+    safe_print(f"    {'shell':<14} {shell}")
     safe_print(
-        f"    {'':<9}   "
+        f"    {'':<14}   "
         + (
             f"what run_command runs, detected"
             if not brain.agent_shell
             else f"set in your config; the machine's own shell is {detected}"
         )
     )
-    safe_print(f"    {'thinking':<9} {'on' if brain.agent_reasoning else 'off'}")
+    safe_print(f"    {'thinking':<14} {'on' if brain.agent_reasoning else 'off'}")
     safe_print(
-        f"    {'':<9}   "
+        f"    {'':<14}   "
         + (
             "the agent's model reasons before answering"
             if brain.agent_reasoning
@@ -1097,9 +1163,9 @@ def cmd_config(args) -> None:
     )
     # Beside the other two agent facts, because this is where someone whose
     # install keeps being killed will look for the number to change.
-    safe_print(f"    {'commands':<9} stopped after {brain.agent_command_timeout}s")
+    safe_print(f"    {'commands':<14} stopped after {brain.agent_command_timeout}s")
     safe_print(
-        f"    {'':<9}   "
+        f"    {'':<14}   "
         "raise brain.agent_command_timeout if installs need longer"
     )
     _print_folding(config)
@@ -1332,6 +1398,61 @@ def _candidates(listing: dict, needs, current: str, all_models: bool) -> list[st
     return ([current] if current else []) + [model for *_rest, model in usable]
 
 
+#: How many picks one `--pick` will take before giving up.
+#:
+#: A loop guard first: without one, a chooser that keeps answering the same way
+#: would walk the whole listing a request at a time.
+#:
+#: **Was three, which running it showed to be too few.** The argument for three
+#: was that each rejected pick costs a real model call. It does, and on NVIDIA's
+#: listing that call comes back in 0.2 seconds because the common rejection is
+#: an instant 404 — so the spending it was guarding against is not where the
+#: cost is. Meanwhile the first three ids alphabetically are `01-ai/yi-large`,
+#: `adept/fuyu-8b` and `ai21labs/jamba-1.5-large-instruct`, all three of which
+#: answer `Not found for account`. A user pressing the down arrow once got
+#: "Nothing written" having never reached a model that works.
+#:
+#: Eight is still bounded and still cheap, and is enough to get through the dead
+#: entries a bare listing scatters through itself.
+_PICK_ATTEMPTS = 8
+
+
+def _bare_candidates(listing: dict, current: str) -> list[str]:
+    """Every id a provider named, current first. The unfiltered sibling.
+
+    ``_candidates`` cannot serve here: its filters read ``entry.get("tools")``
+    and ``entry.get("context")``, and a provider that publishes neither would
+    have every one of its models excluded from the roles that need them — a
+    filter answering "nothing matches" where the truth is "nobody said".
+
+    Alphabetical, because none of ``_candidates``' orderings exist: there is no
+    price to sort by, no context length, and no expiry. The current value still
+    leads for the reason ``_candidates`` gives — ``keys.choose`` starts on index
+    0 and Enter is the easiest key in the world to press.
+    """
+    rest = sorted(model for model in listing if model != current)
+    return ([current] if current else []) + rest
+
+
+def _answers_as_needed(model: str, leg, brain, needs) -> str:
+    """``""`` when one real request got what the role needs. Else why not.
+
+    The gap this closes is one ``_endpoint_serves`` already names and declines
+    to fix: *"`inkling:free` reports `status: 0` and still answers 403, only
+    available on agentic harnesses — `status` means the endpoint serves, not
+    that you may use it. Only calling it reveals that."* So this calls it.
+
+    Needed most where there is no registry to filter on, and worth it where
+    there is: measured against the shipped NVIDIA leg, a listing of 85 models
+    contains one that answers ``404 Not found for account``, several that are
+    not on the chat route at all, and one that answers ``400 "auto" tool choice
+    requires --enable-auto-tool-choice``. None of that is visible from a name.
+    """
+    from majordomo import llm
+
+    return llm.verify_model(brain, leg, model, want_tools=needs.tools)
+
+
 def _pick_model(target: Path, role: str, config, all_models: bool = False) -> None:
     """``mj config --pick <role>``: choose a model from what the role can use.
 
@@ -1352,14 +1473,24 @@ def _pick_model(target: Path, role: str, config, all_models: bool = False) -> No
     brain = config.brain
 
     # Which registry to ask: the leg this role's requests actually go to. For
-    # `fallback` on a second provider that is a different catalogue, which is
-    # the whole reason `config.Leg` exists.
+    # the fallback roles on a second provider that is a different catalogue,
+    # which is the whole reason `config.Leg` exists.
     leg = (
         config_mod.fallback_leg(brain)
-        if field == "fallback_model"
+        if field in config_mod.FALLBACK_FIELDS
         else config_mod.primary_leg(brain)
     )
     listing = limits_mod.catalogue(leg.base_url)
+    # A provider that publishes capabilities, or one that publishes only names.
+    #
+    # Two paths rather than one degraded path, because the difference is not
+    # cosmetic: a bare entry has no `tools` and no `context`, and `_candidates`
+    # reads both with `.get`, so running a bare listing through it would exclude
+    # *every* model from the agent and fallback roles — the filter would answer
+    # "nothing matches" when what it means is "nobody said".
+    rich = bool(listing)
+    if not rich:
+        listing = {name: {} for name in limits_mod.model_ids(leg.base_url, leg.api_key_env)}
     if not listing:
         # The sentence `limits.describe` already uses, for the same situation.
         safe_print(f"No model registry for this provider ({leg.provider}).")
@@ -1367,7 +1498,11 @@ def _pick_model(target: Path, role: str, config, all_models: bool = False) -> No
         return
 
     current = getattr(brain, field, "") or ""
-    options = _candidates(listing, needs, current, all_models)
+    options = (
+        _candidates(listing, needs, current, all_models)
+        if rich
+        else _bare_candidates(listing, current)
+    )
     if options and not stdin_is_interactive():
         # The `--resume` precedent: a picker needs somebody to answer it. Worth
         # refusing rather than degrading, because `keys.choose`'s no-raw-reads
@@ -1383,40 +1518,88 @@ def _pick_model(target: Path, role: str, config, all_models: bool = False) -> No
         safe_print(f"No models match what {role} needs.")
         return
 
-    labels = []
-    for model in options:
-        entry = listing.get(model, {})
-        context = entry.get("context") or 0
-        marks = " ".join(
-            part
-            for part in (
-                f"{context // 1000}k" if context else "",
-                _price_label(entry),
-                _short_expiry(entry),
-                "(current)" if model == current else "",
+    if not rich:
+        # Said once, before the list, because every mark the rich path shows is
+        # about to be missing and a silent absence reads as "free, no expiry,
+        # no tool calling" rather than as "unknown".
+        # Three sentences, each of which was wrong by omission in the first
+        # version of this message.
+        safe_print(f"{leg.provider} publishes names only, not capabilities.")
+        # Said because `--all`'s help promises "free only by default", and that
+        # promise is void here: the guard is
+        # `listing.get(chosen, {}).get("prompt")` and a bare entry is `{}`, so
+        # nothing can fire whatever a model costs. Better to say the default
+        # does not apply than to let the help text speak for code that cannot
+        # keep it.
+        safe_print("  nothing published a price, so none of them are filtered.")
+        # "whichever you pick" was false for the first row, which is the one
+        # Enter lands on: the current value is deliberately not verified, and
+        # the sentence was printed above the list that exempts it.
+        safe_print("  any model you change to is tried once before it is written.")
+
+    # Rejected picks come out of the list rather than being offered again, and
+    # the attempts are bounded: a pick that costs a real request must not be
+    # something a wrong answer can spend indefinitely.
+    for _attempt in range(_PICK_ATTEMPTS):
+        if not options:
+            safe_print(f"Nothing left that {role} can use.")
+            return
+
+        labels = []
+        for model in options:
+            entry = listing.get(model, {})
+            context = entry.get("context") or 0
+            marks = " ".join(
+                part
+                for part in (
+                    f"{context // 1000}k" if context else "",
+                    _price_label(entry) if rich else "",
+                    _short_expiry(entry),
+                    "(current)" if model == current else "",
+                )
+                if part
             )
-            if part
+            labels.append(f"{model}  {marks}" if marks else model)
+
+        try:
+            index = keys.choose(f"Which model for {role} ({purpose})?", labels)
+        except KeyboardInterrupt:
+            # Re-raised by `choose` on purpose so a caller can tell "I changed
+            # my mind" from "I picked nothing". `cmd_setup` does the same.
+            safe_print("")
+            return
+        if index is None or not 0 <= index < len(options):
+            # `None` is "I picked nothing", and `cmd_setup` reads it the same
+            # way. The range check is here because the retry loop made a stale
+            # index *representable*: `keys.choose` is handed this round's labels
+            # and answers with an index into them, so it cannot arrive through
+            # the picker — but before the retry, one call meant one list and the
+            # question could not be asked twice. An `IndexError` out of a config
+            # command is a poor way to discover that.
+            safe_print("(nothing changed)")
+            return
+
+        chosen = options[index]
+        if not all_models and listing.get(chosen, {}).get("prompt"):
+            safe_print("(that one is not free — pass --all to choose paid models)")
+            return
+        if not _endpoint_serves(chosen, leg):
+            options = [model for model in options if model != chosen]
+            continue
+        # Enter on the current value changes nothing, so there is nothing to
+        # verify — and a real request spent confirming the status quo would make
+        # the safest keystroke in the picker the one that costs something.
+        reason = (
+            "" if chosen == current else _answers_as_needed(chosen, leg, brain, needs)
         )
-        labels.append(f"{model}  {marks}")
-
-    try:
-        index = keys.choose(f"Which model for {role} ({purpose})?", labels)
-    except KeyboardInterrupt:
-        # Re-raised by `choose` on purpose so a caller can tell "I changed my
-        # mind" from "I picked nothing". `cmd_setup` handles it the same way.
-        safe_print("")
-        return
-    if index is None:
-        safe_print("(nothing changed)")
+        if reason:
+            safe_print(f"{chosen} cannot do this job: {reason}")
+            options = [model for model in options if model != chosen]
+            continue
+        _apply_setting(target, f"brain.{field}={chosen}")
         return
 
-    chosen = options[index]
-    if not all_models and listing.get(chosen, {}).get("prompt"):
-        safe_print("(that one is not free — pass --all to choose paid models)")
-        return
-    if not _endpoint_serves(chosen, leg):
-        return
-    _apply_setting(target, f"brain.{field}={chosen}")
+    safe_print(f"Nothing written. `mj config --pick {role}` to try again.")
 
 
 def _endpoint_serves(model: str, leg) -> bool:
@@ -1797,6 +1980,16 @@ def answer_once(config, question: str, *, refresh: bool = True, explain: bool = 
         # and a near-duplicate left here is how that comes back.
         safe_print(markers.OFFER_SENTENCE)
         safe_print(f"  mj do {_shell_quote(handoff.task)}")
+        if handoff.dropped:
+            # Same reason as chat's copy, and more pressing here: there is no
+            # offer to decline, so the printed command is the only thing the
+            # user will ever see of the task.
+            safe_print(
+                "  "
+                + markers.DROPPED_LINES.format(
+                    count=handoff.dropped, s="" if handoff.dropped == 1 else "s"
+                )
+            )
         caveat = describe_quoting(handoff.task)
         if caveat:
             safe_print(f"  {caveat}")
@@ -2144,8 +2337,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_chat.add_argument(
         "--forget",
+        # `nargs="?" / const=True` exactly as `--resume` above, so the bare form
+        # is the picker rather than an argparse error. It was the one asymmetry
+        # left between the two flags, and it cost the two-step the picker was
+        # added to remove: `--list`, read an id off the screen, type a second
+        # command.
+        nargs="?",
+        const=True,
         metavar="ID",
-        help="delete a saved conversation by id/prefix and exit",
+        help="delete a conversation: one by id/prefix, or choose from the list",
     )
     p_chat.set_defaults(func=cmd_chat)
 
@@ -2214,7 +2414,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_config.add_argument(
         "--all",
         action="store_true",
-        help="with --pick, include paid models (free only by default)",
+        help=(
+            "with --pick, include paid models (free only by default, "
+            "where the provider publishes prices at all)"
+        ),
     )
     p_config.set_defaults(func=cmd_config)
 

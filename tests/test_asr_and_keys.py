@@ -2492,3 +2492,21 @@ def test_the_picker_degrades_the_labels_it_was_handed():
         assert LOCK not in drawn, ansi
         assert "model ?" in drawn, ansi
         assert "pick ?" in drawn, ansi
+
+
+def test_the_picker_asks_whatever_its_caller_is_asking(isolated_home):
+    """Defaulted, so `--resume` and `/resume` are untouched; overridden by the
+    delete, because a picker that looks identical for "which one do you want
+    back" and "which one shall I destroy" is a trap."""
+    from majordomo import session as session_mod
+
+    saved(isolated_home, "20260101-000000")
+    asked = []
+
+    with mock.patch.object(keys, "choose", lambda prompt, options, stream=None: (
+        asked.append(prompt) or 0
+    )):
+        session_mod.pick_conversation(lambda _t: None)
+        session_mod.pick_conversation(lambda _t: None, prompt="Which to delete?")
+
+    assert asked == ["Which conversation?", "Which to delete?"]

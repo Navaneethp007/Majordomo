@@ -519,6 +519,27 @@ def load_turns(path: Path | str) -> list[Turn]:
     if turns and not turns[0].kind and turns[0].content.startswith(SUMMARY_MARKER):
         turns[0] = replace(turns[0], kind=markers.SUMMARY_KIND)
 
+    # The same upgrade for hand-offs, which gained their field a round later.
+    #
+    # Without it `/continue` denies every run that happened before the field
+    # existed, which is every run any real transcript holds -- including the
+    # capped run the command was built to continue.
+    #
+    # It costs exactly what the field was added to remove, and only here: a
+    # one-line paste beginning with the prefix, stored before today, is
+    # upgraded too. Bounded deliberately to turns being read off disk, so a
+    # live session has no such fallback, and narrow because it needs a crafted
+    # paste already sitting in an old transcript. Unlike the summary upgrade
+    # above this cannot be pinned to one position -- a conversation has as many
+    # hand-offs as it had runs -- so the role check is what is left carrying it.
+    for i, turn in enumerate(turns):
+        if (
+            turn.role == "user"
+            and not turn.kind
+            and turn.content.startswith(markers.ASKED_THE_AGENT)
+        ):
+            turns[i] = replace(turn, kind=markers.HANDOFF_KIND)
+
     return turns
 
 
@@ -671,7 +692,7 @@ def clear(session: Session) -> None:
     # that is a different question with a different answer.
 
 
-def pick_conversation(write, stream=None) -> Path | None:
+def pick_conversation(write, stream=None, prompt="Which conversation?") -> Path | None:
     """Let the user choose a saved conversation. Returns a path, or None.
 
     ── WHY HERE AND NOT IN ``cli`` ──────────────────────────────────────────
@@ -694,6 +715,11 @@ def pick_conversation(write, stream=None) -> Path | None:
             real reason this lived in ``cli``.
         stream: where the picker draws. Defaults to stdout; a test aims it at a
             fake screen.
+        prompt: the question. Defaulted so ``--resume`` and ``/resume`` are
+            untouched, and overridden by the delete, because a picker that looks
+            identical for "which one do you want back" and "which one shall I
+            destroy" is a trap — the one keystroke that tells them apart is the
+            one somebody presses without reading.
     """
     from majordomo import keys
 
@@ -704,7 +730,7 @@ def pick_conversation(write, stream=None) -> Path | None:
 
     try:
         index = keys.choose(
-            "Which conversation?",
+            prompt,
             [describe_session(path) for path in saved],
             stream=stream,
         )

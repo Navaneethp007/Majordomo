@@ -4865,3 +4865,560 @@ def test_the_redirect_exemption_cannot_cover_a_guard_that_wants_the_user(tmp_pat
 
     assert "list_files, read_file or grep" in agent.SYSTEM
     assert "still has to ask the user is not in that group" in agent.SYSTEM
+
+
+# ---------------------------------------------------------------------------
+# An edit whose text came out of a numbered read
+# ---------------------------------------------------------------------------
+
+
+def test_an_edit_copied_from_a_numbered_read_says_so(project):
+    """`read_file` numbers its output and its own comment says it does so
+    because *"edit_file matches on exact text"*. Nothing then told the model
+    the numbers are the reader's rather than the file's, and the failure was
+    the whole of "that text does not appear" — true, a dead end, and an
+    invitation to read the file again. One measured run read a 298-line file
+    eleven times in narrowing slices around two failed edits.
+    """
+    numbered = tools.read_file(project, path="app.py")
+    copied = "\n".join(numbered.splitlines()[:2])
+
+    result = tools.edit_file(project, path="app.py", old=copied, new="x")
+
+    assert "line numbers" in result, result
+    assert "read_file" in result
+    # Named, never applied: the file is untouched.
+    assert (project / "app.py").read_text(encoding="utf-8") == (
+        '"""An app."""\nVALUE = 1\n'
+    )
+
+
+def test_text_that_is_simply_absent_still_gets_the_plain_message(project):
+    """The sharpest test here. A diagnosis that fires on everything is worse
+    than none, because it sends the model after a cause that is not there."""
+    result = tools.edit_file(project, path="app.py", old="NOT THERE", new="x")
+
+    assert "does not appear" in result
+    assert "line numbers" not in result
+
+
+def test_a_gutter_that_was_not_the_problem_is_not_blamed(project):
+    """Stripping has to *fix* it before it is offered as the explanation.
+
+    Here the numbers come off and the text still does not appear, so this is
+    an ordinary miss wearing something that looks like a gutter.
+    """
+    result = tools.edit_file(
+        project, path="app.py", old="   12  NOT THERE EITHER", new="x"
+    )
+
+    assert "does not appear" in result
+    assert "line numbers" not in result
+
+
+def test_a_stripped_form_matching_twice_is_not_diagnosed_either(project):
+    """Exactly once, or nothing. Two matches is the `count > 1` case and
+    telling the model about line numbers would hide the real ambiguity."""
+    (project / "twice.py").write_text("x = 1\nx = 1\n", encoding="utf-8")
+
+    result = tools.edit_file(project, path="twice.py", old="    7  x = 1", new="y = 2")
+
+    assert "line numbers" not in result
+    assert (project / "twice.py").read_text(encoding="utf-8") == "x = 1\nx = 1\n"
+
+
+def test_an_edit_that_matches_is_unaffected(project):
+    """The gutter check runs only after a miss, so a correct edit never meets
+    it."""
+    result = tools.edit_file(project, path="app.py", old="VALUE = 1", new="VALUE = 2")
+
+    assert result == "Edited app.py"
+    assert "VALUE = 2" in (project / "app.py").read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# A run that is running out
+# ---------------------------------------------------------------------------
+
+
+def test_the_last_steps_say_how_many_are_left():
+    """`steps_allowed` has never reached the model: the screen gets
+    `[used N of M steps]` and the model gets nothing, so a run cannot pace
+    itself or wrap up. Three measured runs on one conversation ended at the
+    cap with no summary — 72 agent turns for one helper function, each run
+    re-reading what the last had already found."""
+    step = agent.Step("read_file", {"path": "a.py"}, "BODY")
+
+    agent._note_if_running_out(step, 22, 24)
+
+    assert "2 of 24 steps left" in step.result
+    # It asks for a hand-over rather than a stop, because that is the part
+    # that was missing.
+    assert "what is still to do" in step.result
+
+
+def test_a_run_with_room_left_is_not_nagged():
+    step = agent.Step("read_file", {"path": "a.py"}, "BODY")
+
+    agent._note_if_running_out(step, 4, 24)
+
+    assert step.result == "BODY"
+
+
+def test_one_turn_carries_one_wrap_up_note(project):
+    """A property of the run, not of a step. `_note_if_repeated` is per-step
+    because repetition is a property of a step; three copies of this in one
+    turn would be the padding `REPEATED_CALL`'s docstring argues against.
+
+    The first version of this asserted `len(noted) == 3` on a 3-step cap and
+    **passed on the defect below** — a note was also generated on the final
+    turn, where no model call remains to read it. One note per turn *that has
+    a next turn* is the property the feature depends on, so that is what is
+    asserted now; the count followed from a miscounted expectation.
+    """
+    two_at_once = tool_reply(
+        call("read_file", path="app.py"), call("read_file", path="notes.md")
+    )
+    with mock.patch(
+        "majordomo.llm.complete_with_tools", replies(*[two_at_once] * 3)
+    ):
+        outcome = agent.run(
+            "look", CFG, root=project, max_turns=3, write=lambda *_: None
+        )
+
+    noted = [s for s in outcome.steps if "steps left" in s.result]
+    assert len(noted) == 2, [s.result[-60:] for s in outcome.steps]
+    # The last of each batch, so the note sits closest to the model's next turn.
+    assert all("notes.md" in s.arguments.get("path", "") for s in noted)
+
+
+def test_the_cap_and_its_sentence_are_unchanged(project):
+    """The note changes what a run is told, not what a run is. Everything
+    `agent_report` and `agent_trail` read stays as it was."""
+    with mock.patch(
+        "majordomo.llm.complete_with_tools",
+        replies(*[tool_reply(call("read_file", path="app.py"))] * 10),
+    ):
+        outcome = agent.run(
+            "look", CFG, root=project, max_turns=4, write=lambda *_: None
+        )
+
+    assert outcome.steps_allowed == 4
+    assert outcome.turns_used == 4
+    assert "4-step limit" in outcome.stopped_because
+
+
+def test_the_final_turn_gets_no_note_because_nothing_can_read_it(project):
+    """The sharp one. At zero steps left the note was appended on the loop's
+    last iteration and the loop then exited — so no model call ever saw it.
+
+    And it did not go to waste. It mutates `step.result`, which is exactly what
+    `agent.last_result` returns for a capped run, so it reached the screen, the
+    conversation **as the agent's own words**, and the next run's briefing.
+    Measured before the fix: a stored report ending *"(0 of 4 steps left ...
+    stop now and say what you changed)"* after the run had already ended —
+    the degenerate case this note exists to describe, addressed to nobody.
+    """
+    with mock.patch(
+        "majordomo.llm.complete_with_tools",
+        replies(*[tool_reply(call("read_file", path="app.py"))] * 10),
+    ):
+        outcome = agent.run(
+            "look", CFG, root=project, max_turns=4, write=lambda *_: None
+        )
+
+    assert "steps left" not in agent.last_result(outcome), (
+        "the note reached the stored report"
+    )
+    assert outcome.steps[-1].result.endswith("VALUE = 1"), outcome.steps[-1].result[-80:]
+    # The three that are read still fire.
+    assert sum("steps left" in s.result for s in outcome.steps) == 3
+
+
+def test_the_stored_report_does_not_tell_the_reader_to_carry_on(project):
+    """The same defect from the other end: what `chat` stores and resends.
+
+    `agent_report` hands one string to three readers — the screen, the next
+    chat turn as the agent's words, and the next run through `agent_briefing`.
+    Advice to stop and hand over is wrong for all three once the run is over.
+    """
+    with mock.patch(
+        "majordomo.llm.complete_with_tools",
+        replies(*[tool_reply(call("read_file", path="app.py"))] * 10),
+    ):
+        outcome = agent.run(
+            "look", CFG, root=project, max_turns=4, write=lambda *_: None
+        )
+
+    from majordomo import chat as chat_mod
+
+    report = chat_mod.agent_report(outcome)
+    stored = report.text + chat_mod.agent_trail(outcome, report)
+
+    assert "steps left" not in stored
+    # And the parts that should be there still are.
+    assert "4-step limit" in stored
+    assert markers.DIGEST_MARKER in stored
+
+
+def test_the_gutter_message_says_what_it_saw_not_why(project):
+    """The guard proves stripping something gutter-shaped makes it match. It
+    does not prove the numbers came from `read_file`, and this message was the
+    one place in the tool that asserted a cause instead of describing what it
+    observed — against its own docstring's rule that a guess about why an
+    edit failed is its own dead end."""
+    (project / "data.md").write_text("42  widgets\n", encoding="utf-8")
+
+    result = tools.edit_file(project, path="data.md", old="43  widgets", new="x")
+
+    assert "look like read_file's line numbers" in result, result
+    assert "come from read_file" not in result
+    # The instruction is right either way, which is why only the claim moved.
+    assert "exactly as the file has it" in result
+
+
+# ---------------------------------------------------------------------------
+# The gate never asks about a write that cannot happen
+# ---------------------------------------------------------------------------
+
+
+def _spy(project, call_, **kw):
+    """Run one call, recording whether the gate asked. Approving while
+    recording is load-bearing: `list.append` returns None, so `or True` makes
+    the test fail loudly if the prompt happened rather than pass by accident."""
+    asked = []
+    with mock.patch(
+        "majordomo.llm.complete_with_tools", replies(tool_reply(call_), final("ok"))
+    ):
+        outcome = agent.run(
+            "do it",
+            CFG,
+            root=project,
+            confirm=lambda n, a: asked.append(n) or True,
+            write=lambda *_: None,
+            **kw,
+        )
+    return asked, outcome
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"path": "app.py", "old": "NOT THERE", "new": "x"},          # no match
+        {"path": "app.py", "old": "twice", "new": "x"},              # two matches
+        {"path": "nope.py", "old": "a", "new": "b"},                 # no such file
+        {"path": "app.py", "old": ["a"], "new": "b"},                # wrong type
+        {"path": "app.py", "old": "", "new": "b"},                   # empty
+    ],
+    ids=["absent", "ambiguous", "missing-file", "not-a-string", "empty"],
+)
+def test_an_edit_that_cannot_apply_never_asks_permission(project, arguments):
+    """Measured on a real run: eight identical `edit_file` calls, eight
+    `allow this? [y/N] y`, eight refusals from the tool, the file unchanged,
+    twenty of twenty-four steps gone.
+
+    `Tool.unusable`'s docstring was written from the same shape for `git` and
+    says why: *"A prompt that cannot lead anywhere is worse than no prompt: it
+    spends the one thing the gate depends on, which is being worth reading."*
+    The three argv tools got that fix; the three file-writing tools did not,
+    and every one of these checks is a pure read.
+    """
+    (project / "app.py").write_text("twice\ntwice\n", encoding="utf-8")
+
+    asked, outcome = _spy(project, call("edit_file", **arguments))
+
+    assert asked == [], "nobody was interrupted"
+    assert outcome.steps[0].result.startswith("ERROR"), "and the model was told why"
+    assert outcome.steps[0].gated is False, "so the trail reads as a refusal"
+    assert outcome.changed_anything is False
+
+
+def test_an_edit_that_can_apply_still_asks_and_still_edits(project):
+    """The half that would be easy to break. A validator that refused
+    everything would pass every test above."""
+    asked, outcome = _spy(
+        project, call("edit_file", path="app.py", old="VALUE = 1", new="VALUE = 2")
+    )
+
+    assert asked == ["edit_file"]
+    assert "VALUE = 2" in (project / "app.py").read_text(encoding="utf-8")
+    assert outcome.changed_anything is True
+
+
+@pytest.mark.parametrize(
+    "name,arguments",
+    [
+        ("write_file", {"path": "app.py", "content": ""}),
+        ("write_file", {"path": "app.py", "content": ["a"]}),
+        ("delete_file", {"path": "sub"}),
+        ("delete_file", {"path": "nope.py"}),
+    ],
+    ids=["blank-over-real", "not-a-string", "a-directory", "missing"],
+)
+def test_the_other_two_file_tools_do_not_ask_either(project, name, arguments):
+    """Same class, same fix. `write_file`'s refusal to blank a real file and
+    `delete_file`'s refusal of a directory are both pure reads."""
+    asked, outcome = _spy(project, call(name, **arguments))
+
+    assert asked == []
+    assert outcome.steps[0].result.startswith("ERROR")
+
+
+def test_the_near_miss_shows_the_file_and_not_a_cause(project):
+    """What the model sent is nowhere in the system — `describe_call` keeps
+    sixty characters of it, the digest keeps the error headline, the arguments
+    are never stored. Eight failures left nothing anyone could diagnose.
+
+    So the refusal shows what *is* there. An observation, never a cause: the
+    last round's review caught the gutter message asserting one, and a near
+    miss is a guess by construction.
+    """
+    (project / "ind.py").write_text(
+        "def f():\n    value = 1\n    return value\n", encoding="utf-8"
+    )
+
+    # The real failing shape: right text, wrong leading whitespace. The first
+    # version of this test sent `old="value = 1"`, which is a *substring* of
+    # the indented line and so edits cleanly — it never reached the near miss.
+    result = tools.edit_file(
+        project, path="ind.py", old="value = 1\nreturn value", new="x"
+    )
+
+    assert "nearest" in result, result
+    assert "value = 1" in result and "return value" in result, result
+    assert "leading spaces count" in result
+    # Never a diagnosis, and never more numbered text: read_file's numbering is
+    # how an unusable `old` gets built, so answering with more of it would
+    # teach the trap. The gutter has its own branch and its own message.
+    assert "read_file" not in result
+    assert "indentation" not in result
+
+
+def test_the_near_miss_is_bounded(project):
+    """It becomes a tool result and then part of the next request."""
+    (project / "big.py").write_text(
+        "\n".join(f"line {n} of a long file" for n in range(200)), encoding="utf-8"
+    )
+
+    result = tools.edit_file(
+        project, path="big.py", old="line 100 of a long fil", new="x"
+    )
+
+    assert result.count("\n") <= tools._NEAR_MISS_LINES + 2, result
+
+
+def test_nothing_in_the_file_is_close_enough_to_show(project):
+    """A near miss that fires on everything is the same defect as a diagnosis
+    that does — it sends the model after something that is not there."""
+    (project / "app.py").write_text("alpha beta gamma\n", encoding="utf-8")
+
+    result = tools.edit_file(
+        project, path="app.py", old="qqqq zzzz wwww vvvv", new="x"
+    )
+
+    assert result == "ERROR: that text does not appear in app.py"
+
+
+# ---------------------------------------------------------------------------
+# A call that has already failed is refused, not re-asked
+# ---------------------------------------------------------------------------
+
+
+def test_the_third_identical_failure_is_refused_without_asking(project):
+    """`_note_if_repeated` fired from the second attempt of the measured run
+    and was ignored seven times. An advisory note cannot stop a loop: it runs
+    *after* the call and only appends a sentence."""
+    same = call("edit_file", path="app.py", old="NOT THERE", new="x")
+    asked = []
+    with mock.patch(
+        "majordomo.llm.complete_with_tools",
+        replies(*[tool_reply(same)] * 6, final("gave up")),
+    ):
+        outcome = agent.run(
+            "edit it",
+            CFG,
+            root=project,
+            confirm=lambda n, a: asked.append(n) or True,
+            write=lambda *_: None,
+        )
+
+    assert asked == [], "a refusal never reaches the gate"
+    refused = [s for s in outcome.steps if agent.ALREADY_FAILED[:30] in s.result]
+    assert len(refused) == 4, [s.result[:40] for s in outcome.steps]
+    # The first two get the real error, which is more use than this one.
+    assert "does not appear" in outcome.steps[0].result
+    assert "does not appear" in outcome.steps[1].result
+
+
+def test_one_retry_is_still_legitimate(project):
+    """A model that read something new in between sends different arguments and
+    is never touched by this. One that sends the same thing twice may simply
+    not have looked yet."""
+    same = call("edit_file", path="app.py", old="NOT THERE", new="x")
+
+    _asked, outcome = _spy(project, same)
+
+    assert agent.ALREADY_FAILED[:30] not in outcome.steps[0].result
+
+
+def test_different_arguments_are_a_different_call(project):
+    """The byte-identical comparison `_note_if_repeated` defines, reused rather
+    than written twice — two rules about what "the same call" means is how
+    they come to disagree."""
+    with mock.patch(
+        "majordomo.llm.complete_with_tools",
+        replies(
+            tool_reply(call("edit_file", path="app.py", old="A", new="x")),
+            tool_reply(call("edit_file", path="app.py", old="B", new="x")),
+            tool_reply(call("edit_file", path="app.py", old="C", new="x")),
+            final("ok"),
+        ),
+    ):
+        outcome = agent.run(
+            "edit", CFG, root=project, confirm=lambda *_: True, write=lambda *_: None
+        )
+
+    assert not any(agent.ALREADY_FAILED[:30] in s.result for s in outcome.steps)
+
+
+def test_a_failing_command_can_be_retried_as_often_as_it_likes(project):
+    """The sharpest test here, because over-reach would block real work. A
+    failing build reports `exit code 3`, not an ERROR, so this counts only
+    calls the tool layer itself has already refused."""
+    failing = f'"{sys.executable}" -c "import sys; sys.exit(3)"'
+    same = call("run_command", command=failing)
+    with mock.patch(
+        "majordomo.llm.complete_with_tools",
+        replies(*[tool_reply(same)] * 5, final("done")),
+    ):
+        outcome = agent.run(
+            "build it",
+            CFG,
+            root=project,
+            confirm=lambda *_: True,
+            write=lambda *_: None,
+        )
+
+    assert not any(agent.ALREADY_FAILED[:30] in s.result for s in outcome.steps)
+    assert all("exit code 3" in s.result for s in outcome.steps)
+
+
+# ---------------------------------------------------------------------------
+# One malformed argument cannot eat the record
+# ---------------------------------------------------------------------------
+
+
+def test_a_list_of_line_numbers_is_never_rendered_or_announced(project):
+    """Measured: a model sent all 298 line numbers as `from_line` *and*
+    `to_line`, `_window_label` interpolated both raw, and ~3,000 characters
+    went to the screen and then into the digest.
+
+    `_line_window` had refused the call since it was written — it just did so
+    after all of that. Registering it as the reject moves the refusal in front
+    of `describe_call`.
+    """
+    written = []
+    numbers = list(range(1, 299))
+    with mock.patch(
+        "majordomo.llm.complete_with_tools",
+        replies(
+            tool_reply(call("read_file", path="app.py", from_line=numbers, to_line=numbers)),
+            final("ok"),
+        ),
+    ):
+        outcome = agent.run(
+            "read it",
+            CFG,
+            root=project,
+            confirm=lambda *_: True,
+            write=lambda line: written.append(line),
+        )
+
+    assert "must be a line number" in outcome.steps[0].result
+
+    # **Not announced at all**, which is what the reject adds over the length
+    # cap on `_window_label`. Two earlier versions of this assertion passed
+    # with the reject removed: one asserted no line was over 400 characters,
+    # which the cap alone already guarantees, and one tested `startswith` with
+    # an em dash where the announcement uses a middle dot. `_run_one` returns
+    # before it describes the call, so the robust claim is that nothing names
+    # the file at all.
+    assert written == [], written
+
+
+def test_an_ordinary_window_is_rendered_exactly_as_before():
+    """The cap must not touch the common case, which these three are."""
+    assert tools._window_label({"from_line": 20, "to_line": 40}) == " (lines 20-40)"
+    assert tools._window_label({"from_line": 210}) == " (from line 210)"
+    assert tools._window_label({}) == ""
+
+
+def test_one_enormous_subject_does_not_delete_the_rest_of_the_trail(project):
+    """**The sharpest test in this part.** `MAX_DIGEST_CHARS` cuts the joined
+    body from the tail and the verb lines are emitted in a fixed order, so a
+    3,000-character subject on the `read:` line did not merely make the trail
+    long — it silently removed the `edited:` line, under a "(trail
+    shortened)" that does not say a category went missing. That trail is what
+    the next run inherits."""
+    outcome = agent.Outcome()
+    outcome.steps = [
+        agent.Step(
+            "read_file",
+            {"path": "p.tsx", "from_line": list(range(1, 299))},
+            "ERROR: `from_line` must be a line number, not list",
+        ),
+        agent.Step("edit_file", {"path": "p.tsx"}, "Edited p.tsx", gated=True),
+    ]
+
+    trail = agent.digest(outcome)
+
+    assert "edited: p.tsx" in trail, trail
+    assert len(trail) < agent.MAX_DIGEST_CHARS
+
+
+def test_a_long_command_subject_is_shortened_and_says_so():
+    """`run_command`'s whole command line went through uncapped for the same
+    reason reads did. The wrapper catches every branch, so no later one can be
+    added that forgets."""
+    outcome = agent.Outcome()
+    outcome.steps = [
+        agent.Step("run_command", {"command": "echo " + "x" * 500}, "exit code 0")
+    ]
+
+    trail = agent.digest(outcome)
+
+    assert "(shortened)" in trail
+    assert len(trail) < 400
+
+
+def test_the_refusal_does_not_count_itself_as_a_failure(project):
+    """Two decisions collided, and the number in the sentence is what suffered.
+
+    The refusal is `ERROR`-prefixed on purpose, so `digest` files it under
+    `failed:`. `_already_failed` counts earlier `ERROR` results. So by the
+    eighth identical call it read "already failed 7 times", when the call had
+    failed twice and five of the seven were this sentence carrying a different
+    error.
+
+    This sentence is written to be believed by a model that has stopped reading
+    advisory notes — which is the entire reason it exists rather than another
+    note — so a count that inflates with every refusal is the part doing the
+    work going wrong.
+    """
+    same = call("edit_file", path="app.py", old="NOT THERE", new="x")
+    with mock.patch(
+        "majordomo.llm.complete_with_tools",
+        replies(*[tool_reply(same)] * 8, final("gave up")),
+    ):
+        outcome = agent.run(
+            "edit it",
+            CFG,
+            root=project,
+            confirm=lambda *_a: True,
+            write=lambda *_: None,
+        )
+
+    refusals = [s.result for s in outcome.steps if agent._REFUSAL_HEAD in s.result]
+    assert len(refusals) >= 4, [s.result[:40] for s in outcome.steps]
+    # Two real failures happened, and no number of refusals adds to them.
+    assert all("failed 2 times" in r for r in refusals), refusals

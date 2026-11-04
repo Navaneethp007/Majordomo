@@ -219,3 +219,69 @@ def test_compact_writes_both_the_marker_and_the_field():
     assert "SUMMARY_MARKER" in source
     assert "[Earlier in this conversation" not in source     # no literal copy
     assert "SUMMARY_KIND" in source
+
+
+@pytest.mark.parametrize("marker", markers.MARKERS, ids=lambda m: m.token[:24])
+def test_a_token_the_prompt_shows_the_model_says_so_in_its_row(marker):
+    """A fourth obligation, found by review rather than by a defect.
+
+    `_PAST_FAILURES` quotes `HANDOFF_FAILED` into the chat system prompt, and
+    its row still said the token was "written once by chat._did_not_run,
+    parsed never" — right about the parsing, wrong about where it comes from.
+    A model shown a literal can emit it, so a `WRITE_ONLY` token in the prompt
+    is the one case where that classification needs an argument rather than
+    just a statement.
+
+    Iterating rather than naming the token, because the next one to be quoted
+    into a prompt is the one nobody will think to add a test for — and the
+    first version of this caught a second one straight away: `DOCUMENT_CLOSE`
+    is in the prompt too, and is fine, because it is defanged.
+    """
+    if marker.token not in prompts.build_chat_system_prompt(""):
+        return
+    # A defanged marker needs nothing here: being emitted is handled where
+    # stored text comes back, which is the point of the classification. This
+    # catches DOCUMENT_CLOSE, which the prompt also shows the model, and whose
+    # row must stay empty because `test_an_exemption_is_explained_at_length`
+    # forbids a defanged marker from carrying a reason as well.
+    if marker.defanged:
+        return
+    assert "shown to the model" in marker.exempt_because, (
+        f"{marker.token!r} is in the chat system prompt, so the model can emit "
+        "it, and its row does not account for that"
+    )
+
+
+def test_a_token_markers_itself_defines_and_parses_has_a_row():
+    r"""``ASKED_THE_AGENT`` had none for a round, and nothing could catch it.
+
+    Two reasons, both measured, and together they are why this test is written
+    out by hand next to a scan that exists to avoid exactly that.
+
+    ``test_every_token_is_in_the_registry`` does not read ``markers.py`` -- the
+    module that defines them -- and its bracket shape is
+    ``\[(?:Earlier|END)[^"]*\]``, which this token would not match even if it
+    did. Widening that alternative to any bracketed literal was tried and
+    abandoned: the brackets are this package's notation for a *screen notice*
+    too, so the widened scan reported 25 of them, from ``[kept]`` to
+    ``[listening...]``. A scan that cries wolf 25 times is not an invariant.
+
+    So the shape to remember is the category change, not the literal: a
+    constant promoted from a one-place literal to something a second place
+    *parses* has become a marker, whatever it was when it was written.
+    """
+    rows = {m.token: m for m in markers.MARKERS}
+    assert markers.ASKED_THE_AGENT in rows
+
+    row = rows[markers.ASKED_THE_AGENT]
+    #: Read back out of a stored turn, which is the source that carries an
+    #: obligation at all.
+    assert row.source == markers.FROM_STORED
+    #: Not defanged, so the table's own rule applies: say why.
+    assert not row.defanged
+    assert row.exempt_because
+    #: And the reason has to be the real one -- that recognition does not rest
+    #: on the literal, because `Turn.kind` carries it.
+    assert markers.HANDOFF_KIND in row.exempt_because or "kind" in (
+        row.exempt_because
+    )

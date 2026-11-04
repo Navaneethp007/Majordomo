@@ -820,3 +820,289 @@ def test_the_report_is_plain_ascii_on_one_line():
         _threshold, why = limits.describe(CFG, role)
         assert why.isascii()
         assert "\n" not in why
+
+
+# ---------------------------------------------------------------------------
+# A listing from a provider that publishes nothing else
+#
+# `catalogue` can only ever be OpenRouter: it reads pricing, context lengths,
+# `supported_parameters` and withdrawal dates, and nobody else publishes those.
+# `model_ids` is the part of a registry the OpenAI-compatible spec actually
+# fixes, so it can be asked of anybody — which is the whole reason the picker
+# could not work for a second provider before.
+# ---------------------------------------------------------------------------
+
+
+class BareRegistry:
+    """Any OpenAI-compatible `/models`. Records the url and the header.
+
+    Separate from `Registry` above because the shape it answers is different
+    (a flat listing, not `/models/{id}/endpoints`) and because the header is
+    part of what is being asserted — NVIDIA's listing is 401 without one.
+    """
+
+    def __init__(self, ids=None, status=200, raises=None, payload=None):
+        self.ids = ids if ids is not None else []
+        self.status = status
+        self.raises = raises
+        self.payload = payload
+        self.asked: list[tuple[str, str | None]] = []
+
+    def get(self, url, headers=None, timeout=None):
+        self.asked.append((url, (headers or {}).get("Authorization")))
+        if self.raises is not None:
+            raise self.raises
+        body = (
+            self.payload
+            if self.payload is not None
+            else {"data": [{"id": name, "owned_by": "x"} for name in self.ids]}
+        )
+        return _Response(self.status, body)
+
+
+def test_a_bare_registry_gives_up_its_ids(tmp_path):
+    """Measured against NVIDIA: 85 models, each `{id, object, created,
+    owned_by}`. No context length, no price, no `supported_parameters` — so ids
+    are the whole of what there is to return, and returning them is still
+    enough for somebody to choose from."""
+    registry = BareRegistry(ids=["nvidia/one", "nvidia/two"])
+
+    found = limits.model_ids(
+        "https://integrate.api.nvidia.com/v1",
+        client=registry,
+        path=tmp_path / "models.json",
+    )
+
+    assert found == ["nvidia/one", "nvidia/two"]
+    assert registry.asked[0][0] == "https://integrate.api.nvidia.com/v1/models"
+
+
+def test_a_local_server_is_asked_about_its_own_models(tmp_path):
+    """The one place this module deliberately parts company with
+    `_asks_openrouter`. That gate exists so a private model list is not handed
+    to a third party; asking localhost about localhost's models sends nothing
+    anywhere it was not already going, and is the only way `--pick` can work
+    for an Ollama setup at all."""
+    registry = BareRegistry(ids=["qwen2.5:14b"])
+
+    found = limits.model_ids(
+        "http://localhost:11434/v1", client=registry, path=tmp_path / "models.json"
+    )
+
+    assert found == ["qwen2.5:14b"]
+    assert registry.asked[0][0] == "http://localhost:11434/v1/models"
+
+
+@pytest.mark.parametrize(
+    "registry",
+    [
+        BareRegistry(status=500, ids=["a/b"]),
+        BareRegistry(raises=RuntimeError("no network")),
+        BareRegistry(payload={"nothing": "useful"}),
+        BareRegistry(payload={"data": "not a list"}),
+    ],
+    ids=["non-200", "raised", "no data key", "data is not a list"],
+)
+def test_a_listing_that_cannot_be_read_is_empty_rather_than_fatal(registry, tmp_path):
+    """`except Exception` rather than `httpx.HTTPError`, for the reason
+    `_fetch_catalogue` states: `conftest.no_real_network` raises `RuntimeError`
+    and a narrower clause would let it escape into the suite."""
+    assert (
+        limits.model_ids(
+            "https://example.test/v1", client=registry, path=tmp_path / "m.json"
+        )
+        == []
+    )
+
+
+def test_an_entry_with_no_id_is_skipped_rather_than_guessed(tmp_path):
+    registry = BareRegistry(
+        payload={"data": [{"owned_by": "x"}, {"id": "real/one"}, "not a dict"]}
+    )
+
+    assert limits.model_ids(
+        "https://example.test/v1", client=registry, path=tmp_path / "m.json"
+    ) == ["real/one"]
+
+
+def test_the_key_is_sent_when_a_variable_is_named_and_set(monkeypatch, tmp_path):
+    """NVIDIA's listing is 401 without one, so this is not optional there — and
+    `resolve_api_key`'s rule is reused rather than restated."""
+    monkeypatch.setenv("NVIDIA_API_KEY", "a-key")
+    registry = BareRegistry(ids=["a/b"])
+
+    limits.model_ids(
+        "https://integrate.api.nvidia.com/v1",
+        "NVIDIA_API_KEY",
+        client=registry,
+        path=tmp_path / "m.json",
+    )
+
+    assert registry.asked[0][1] == "Bearer a-key"
+
+
+def test_a_keyless_provider_is_asked_without_a_header(tmp_path):
+    registry = BareRegistry(ids=["qwen2.5:14b"])
+
+    limits.model_ids(
+        "http://localhost:11434/v1", "", client=registry, path=tmp_path / "m.json"
+    )
+
+    assert registry.asked[0][1] is None
+
+
+def test_a_named_but_unset_variable_sends_no_header(tmp_path):
+    """Named-but-unset is an error for a *completion* and merely nothing to
+    send for a listing. The listing is worth attempting either way: a provider
+    that answers it keylessly exists, and the cost of being wrong is one
+    request that returns nothing."""
+    registry = BareRegistry(ids=["a/b"])
+
+    limits.model_ids(
+        "https://example.test/v1",
+        "NOT_SET_ANYWHERE",
+        client=registry,
+        path=tmp_path / "m.json",
+    )
+
+    assert registry.asked[0][1] is None
+
+
+def test_an_unparseable_base_url_lists_nothing_and_asks_nobody(tmp_path):
+    registry = BareRegistry(ids=["a/b"])
+
+    for base_url in ("", "not a url at all", "://broken"):
+        assert (
+            limits.model_ids(base_url, client=registry, path=tmp_path / "m.json") == []
+        )
+    assert registry.asked == []
+
+
+def test_two_providers_do_not_overwrite_each_others_listings(tmp_path):
+    """The reason `listings` is keyed by host while `windows` and `catalogue`
+    are not. Those two hold answers from one registry by construction; this is
+    the only section that can hold two — and `config` records the live pair
+    where one id means different things on two hosts.
+
+    One flat map under one stamp would have the second provider replace the
+    first, and whichever was asked last would win.
+    """
+    cache = tmp_path / "models.json"
+
+    limits.model_ids(
+        "https://integrate.api.nvidia.com/v1",
+        client=BareRegistry(ids=["nvidia/only-here"]),
+        path=cache,
+    )
+    limits.model_ids(
+        "http://localhost:11434/v1",
+        client=BareRegistry(ids=["qwen2.5:14b"]),
+        path=cache,
+    )
+
+    silent = BareRegistry(raises=RuntimeError("must not be asked"))
+    assert limits.model_ids(
+        "https://integrate.api.nvidia.com/v1", client=silent, path=cache
+    ) == ["nvidia/only-here"]
+    assert limits.model_ids(
+        "http://localhost:11434/v1", client=silent, path=cache
+    ) == ["qwen2.5:14b"]
+    assert silent.asked == []
+
+
+def test_a_listing_does_not_drop_the_windows_or_the_catalogue(tmp_path):
+    """The sibling of `test_writing_the_dates_does_not_drop_the_windows`:
+    three sections share one document, and each writer merges rather than
+    replaces."""
+    cache = tmp_path / "models.json"
+    limits._write_cache({"a/b:free": 512_000}, path=cache)
+    limits.catalogue(
+        "https://openrouter.ai/api/v1",
+        client=Listing({"a/b:free": "2099-01-01"}),
+        path=cache,
+    )
+
+    limits.model_ids(
+        "https://integrate.api.nvidia.com/v1",
+        client=BareRegistry(ids=["nvidia/one"]),
+        path=cache,
+    )
+
+    document = json.loads(cache.read_text(encoding="utf-8"))
+    assert document["windows"] == {"a/b:free": 512_000}
+    assert document["catalogue"]["a/b:free"]["expires"] == "2099-01-01"
+    assert document["listings"]["integrate.api.nvidia.com"]["ids"] == ["nvidia/one"]
+
+
+def test_a_cached_listing_is_read_back_without_a_request(tmp_path):
+    cache = tmp_path / "models.json"
+    limits.model_ids(
+        "https://example.test/v1", client=BareRegistry(ids=["a/b"]), path=cache
+    )
+
+    silent = BareRegistry(raises=RuntimeError("must not be asked"))
+    assert limits.model_ids(
+        "https://example.test/v1", client=silent, path=cache
+    ) == ["a/b"]
+    assert silent.asked == []
+
+
+def test_a_listing_past_its_age_is_asked_again(tmp_path):
+    cache = tmp_path / "models.json"
+    stale = datetime.now(timezone.utc) - timedelta(
+        hours=limits.CACHE_MAX_AGE_HOURS + 1
+    )
+    limits.model_ids(
+        "https://example.test/v1",
+        client=BareRegistry(ids=["old/one"]),
+        path=cache,
+        now=stale,
+    )
+
+    assert limits.model_ids(
+        "https://example.test/v1", client=BareRegistry(ids=["new/one"]), path=cache
+    ) == ["new/one"]
+
+
+def test_a_stale_listing_beats_no_listing(tmp_path):
+    """`catalogue`'s rule, for the same reason: a listing changes on the scale
+    of months, so a week-old set of ids is nearer the truth than an empty one —
+    and an empty one makes `--pick` report no registry at all."""
+    cache = tmp_path / "models.json"
+    stale = datetime.now(timezone.utc) - timedelta(
+        hours=limits.CACHE_MAX_AGE_HOURS + 1
+    )
+    limits.model_ids(
+        "https://example.test/v1",
+        client=BareRegistry(ids=["old/one"]),
+        path=cache,
+        now=stale,
+    )
+
+    assert limits.model_ids(
+        "https://example.test/v1",
+        client=BareRegistry(raises=RuntimeError("down")),
+        path=cache,
+    ) == ["old/one"]
+
+
+def test_describe_names_the_setting_that_would_state_the_number():
+    """A threshold with no registry behind it is an assumption printed in the
+    same column as measurements. `FALLBACK_AGENT_THRESHOLD` is 48,000 whatever
+    the model's real window is, so the one thing worth adding is how to replace
+    the guess with a fact."""
+    config = _with(base_url="http://localhost:11434/v1", agent_model="qwen2.5:14b")
+
+    _resolved, why = limits.describe(config, "agent")
+
+    assert "no model registry" in why
+    assert "brain.agent_compact_threshold_tokens" in why
+    assert "could not" not in why, "nothing failed; nothing was asked"
+
+
+def test_describe_names_the_chat_setting_for_the_chat_role():
+    config = _with(base_url="http://localhost:11434/v1", chat_model="qwen2.5:14b")
+
+    _resolved, why = limits.describe(config, "chat")
+
+    assert "brain.chat_compact_threshold_tokens" in why

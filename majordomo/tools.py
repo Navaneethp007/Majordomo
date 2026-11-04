@@ -862,6 +862,15 @@ TOOLS: dict[str, Tool] = {
                 "_required": False,
             },
         ),
+        # Ungated, so this costs no prompt. What it saves is the *rendering*: a
+        # model sent a list of all 298 line numbers as `from_line` and
+        # `to_line`, `_window_label` interpolated both raw, and about 3,000
+        # characters went to the screen and then into the digest, where it
+        # pushed the run's real `edited:` line out of the trail entirely.
+        # `_line_window` already refused the call — it just did so after all
+        # of that. Literally the same function, so the gate and the handler
+        # cannot disagree.
+        reject=lambda _root, arguments: _read_reject(arguments),
     ),
     "list_files": Tool(
         name="list_files",
@@ -913,6 +922,7 @@ TOOLS: dict[str, Tool] = {
             content={"type": "string", "description": "The complete file contents"},
         ),
         needs_confirmation=True,
+        reject=lambda root, arguments: _write_reject(root, arguments),
     ),
     "delete_file": Tool(
         name="delete_file",
@@ -926,6 +936,7 @@ TOOLS: dict[str, Tool] = {
             path={"type": "string", "description": "Path within the project"},
         ),
         needs_confirmation=True,
+        reject=lambda root, arguments: _delete_reject(root, arguments),
     ),
     "edit_file": Tool(
         name="edit_file",
@@ -938,10 +949,17 @@ TOOLS: dict[str, Tool] = {
         ),
         parameters=_obj(
             path={"type": "string", "description": "Path within the project"},
-            old={"type": "string", "description": "Exact text to replace"},
+            old={
+                "type": "string",
+                "description": (
+                    "Exact text to replace, as the file has it — without the "
+                    "line numbers read_file puts down the left"
+                ),
+            },
             new={"type": "string", "description": "What to replace it with"},
         ),
         needs_confirmation=True,
+        reject=lambda root, arguments: _edit_reject(root, arguments),
     ),
     "run_command": Tool(
         name="run_command",
@@ -1231,6 +1249,29 @@ def _whole_lines_kept(body: str) -> int:
     return max(cut.count("\n") - 1, 0)
 
 
+#: How much of one rendered argument may reach a screen line or a trail
+#: subject. Nothing capped argument rendering anywhere before this —
+#: ``describe_call`` shortens two arguments by hand (``write_file``'s content
+#: to a length, ``edit_file``'s ``old`` to sixty characters) and everything
+#: else was interpolated whole. A model sent 298 line numbers as a list, twice,
+#: and ~3,000 characters landed on the screen and in the digest.
+#:
+#: Forty, because a real window is ``(lines 210-298)`` and anything that cannot
+#: fit in forty characters is not a window.
+_ARGUMENT_CHARS = 40
+
+
+def _short(value) -> str:
+    """One argument, rendered for a human, at a bounded length.
+
+    Labelled when cut, the rule ``_truncate`` states: a shortened string that
+    does not say so reads as the whole of a shorter thing. ``…`` rather than
+    the full notice because this goes inside a parenthesis on one line.
+    """
+    text = str(value)
+    return text if len(text) <= _ARGUMENT_CHARS else text[:_ARGUMENT_CHARS] + "…"
+
+
 def _window_label(arguments: dict) -> str:
     """`` (lines 20-40)`` for a read that asked for a window, else ``""``.
 
@@ -1239,18 +1280,21 @@ def _window_label(arguments: dict) -> str:
     record of the request, and correcting it here would hide the one argument
     that explains why a result looks nothing like the whole file.
     """
-    first = arguments.get("from_line")
-    last = arguments.get("to_line")
-    if first is None and last is None:
+    # Shortened after the None checks, not before: `_short` returns the string
+    # "None" for a missing argument, so reading it first put that string in
+    # `first`/`last` for every branch that does not use them.
+    if arguments.get("from_line") is None and arguments.get("to_line") is None:
         # `line_range` is an alias the model reaches for; `_ALIASES` maps it for
         # the handler, and showing it unmapped is still truer than showing
         # nothing at all.
         spread = arguments.get("line_range")
-        return f" (lines {spread})" if spread is not None else ""
-    if last is None:
-        return f" (from line {first})"
-    if first is None:
-        return f" (to line {last})"
+        return f" (lines {_short(spread)})" if spread is not None else ""
+    if arguments.get("to_line") is None:
+        return f" (from line {_short(arguments['from_line'])})"
+    if arguments.get("from_line") is None:
+        return f" (to line {_short(arguments['to_line'])})"
+    first = _short(arguments["from_line"])
+    last = _short(arguments["to_line"])
     return f" (lines {first}-{last})"
 
 
@@ -1895,6 +1939,22 @@ def _no_such(kind: str, given: str, target: Path) -> str:
     )
 
 
+def _read_reject(arguments: dict) -> str:
+    """Why this ``read_file`` call cannot run, or "".
+
+    Nothing of its own: ``_line_window`` has refused a list since the day it
+    was written, and this only moves the moment of refusal in front of
+    ``describe_call``. That ordering is the whole value — see the comment on
+    the registration. Ignores the root, like ``_git_reject`` and ``_gh_reject``.
+    """
+    window = _line_window(
+        arguments.get("from_line"),
+        arguments.get("to_line"),
+        arguments.get("line_range"),
+    )
+    return window if isinstance(window, str) else ""
+
+
 def read_file(
     root: Path,
     path: str = "",
@@ -2093,9 +2153,26 @@ def grep(
 FromModel = Any
 
 
-def write_file(
-    root: Path, path: str = "", content: FromModel = "", **_ignored
-) -> str:
+def _write_reject(root: Path, arguments: dict) -> str:
+    """Why this ``write_file`` call cannot run, or "".
+
+    Before the gate, for the reason ``Tool.unusable`` and ``_git_reject`` both
+    set out: a prompt that cannot lead anywhere spends the one thing the gate
+    depends on, and approving a write that is then refused *misrepresents what
+    the tool will do*. The three argv tools got this; the three file tools did
+    not, and a measured run asked the user to approve the same impossible
+    ``edit_file`` eight times.
+
+    Called by the handler too, so the two cannot disagree about what is
+    refusable — the only thing that makes skipping a prompt safe, and what
+    ``test_the_gate_and_the_handler_agree_on_every_refusal`` enforces.
+
+    A pure function of ``(root, arguments)``. It reads the filesystem, which
+    ``_refuse_missing_directory`` already establishes is allowed here; what is
+    not allowed is shelling out, which is why ``_refuse_foreign_repo`` stays
+    after the gate.
+    """
+    content = arguments.get("content", "")
     if not isinstance(content, str):
         # Say what was wrong rather than coercing. A list of lines is ambiguous
         # about its line endings and trailing newline, and quietly guessing
@@ -2104,6 +2181,7 @@ def write_file(
             f"ERROR: `content` must be a string, not "
             f"{type(content).__name__} — send the whole file as one string"
         )
+    path = arguments.get("path", "")
     try:
         target = resolve(root, path)
     except Refused as exc:
@@ -2125,6 +2203,16 @@ def write_file(
                 f"not empty. To remove the file use delete_file. To genuinely "
                 f"blank it, say so to the user and let them decide."
             )
+    return ""
+
+
+def write_file(
+    root: Path, path: str = "", content: FromModel = "", **_ignored
+) -> str:
+    refusal = _write_reject(root, {"path": path, "content": content})
+    if refusal:
+        return refusal
+    target = resolve(root, path)
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         existed = target.is_file()
@@ -2132,6 +2220,28 @@ def write_file(
     except OSError as exc:
         return f"ERROR: could not write {path}: {exc}"
     return f"{'Replaced' if existed else 'Created'} {path} ({len(content)} chars)"
+
+
+def _delete_reject(root: Path, arguments: dict) -> str:
+    """Why this ``delete_file`` call cannot run, or "". See ``_write_reject``
+    for why this is before the gate and shared with the handler."""
+    path = arguments.get("path", "")
+    try:
+        target = resolve(root, path)
+    except Refused as exc:
+        return f"ERROR: {exc}"
+    if target.is_dir():
+        return (
+            f"ERROR: {path} is a directory, and this tool deletes one file at a "
+            f"time. Delete the files you mean individually, or ask the user to "
+            f"remove the directory."
+        )
+    if not target.is_file():
+        # Named rather than silently succeeding. "Already gone" and "wrong path"
+        # need different answers, and reporting success for both is how a typo
+        # becomes a task that reports itself finished.
+        return _no_such("file", path, target)
+    return ""
 
 
 def delete_file(root: Path, path: str = "", **_ignored) -> str:
@@ -2150,21 +2260,10 @@ def delete_file(root: Path, path: str = "", **_ignored) -> str:
     everything underneath it. ``run_command`` remains available for the rare
     case that really is a tree, and it is confirmed for exactly this reason.
     """
-    try:
-        target = resolve(root, path)
-    except Refused as exc:
-        return f"ERROR: {exc}"
-    if target.is_dir():
-        return (
-            f"ERROR: {path} is a directory, and this tool deletes one file at a "
-            f"time. Delete the files you mean individually, or ask the user to "
-            f"remove the directory."
-        )
-    if not target.is_file():
-        # Named rather than silently succeeding. "Already gone" and "wrong path"
-        # need different answers, and reporting success for both is how a typo
-        # becomes a task that reports itself finished.
-        return _no_such("file", path, target)
+    refusal = _delete_reject(root, {"path": path})
+    if refusal:
+        return refusal
+    target = resolve(root, path)
     try:
         target.unlink()
     except OSError as exc:
@@ -2172,15 +2271,107 @@ def delete_file(root: Path, path: str = "", **_ignored) -> str:
     return f"Deleted {path}"
 
 
-def edit_file(
-    root: Path, path: str = "", old: FromModel = "", new: FromModel = "", **_ignored
-) -> str:
-    for label, value in (("old", old), ("new", new)):
+#: `read_file` emits ``f"{n:>5}  {line}"``, so a line copied out of a result
+#: carries spaces, digits and two more spaces before anything real. Matched
+#: per line rather than with MULTILINE, because the two are the same here and
+#: one of them says what it means.
+_GUTTER = re.compile(r"^\s*\d+  ")
+
+
+def _without_gutter(old: str) -> str:
+    """``old`` with `read_file`'s line numbers removed, or "" if it had none.
+
+    The trap this exists for: `read_file` numbers its output and says in its
+    own comment that it does so because *"edit_file matches on exact text"* —
+    and then nothing anywhere told the model the numbers are the reader's
+    rather than the file's. A model that sends back what it read got
+    ``that text does not appear``, which is true, is a dead end, and invites a
+    re-read. One measured run read a 298-line file eleven times in narrowing
+    slices around two failed edits.
+
+    Returning "" for text that had no gutter is what keeps the caller honest:
+    the diagnosis is only offered when stripping actually changes something
+    *and* the stripped form then matches exactly once. A guess about why an
+    edit failed is its own dead end.
+    """
+    lines = old.split("\n")
+    stripped = [_GUTTER.sub("", line, count=1) for line in lines]
+    if stripped == lines:
+        return ""
+    return "\n".join(stripped)
+
+
+#: How close a line in the file has to be to the one the model sent before the
+#: refusal shows it. Shares ``_NEAR_MISS_RATIO``'s job and not its number: that
+#: one compares two absolute paths, where 0.8 drops an unrelated drive, and this
+#: compares two lines of source, where the common case is the same line with
+#: different leading whitespace and the difference to catch is small. A guess,
+#: said plainly, like its sibling.
+_EDIT_NEAR_RATIO = 0.6
+
+#: How many lines of the file the near miss may show. Bounded because this
+#: string becomes a tool result and then part of the next request — the
+#: budget ``MAX_RESULT_CHARS`` defends, one refusal at a time.
+_NEAR_MISS_LINES = 3
+
+
+def _nearest_line(text: str, wanted: str) -> str:
+    """The line of ``text`` most like ``wanted``, as ``"  <n>: <line>"``, or "".
+
+    What the model sent is nowhere in the system: ``describe_call`` keeps the
+    first sixty characters of the first line, the digest keeps the error's
+    headline, and the arguments are never stored. A measured run failed the
+    same edit eight times and left nothing anyone could diagnose — not the
+    model, not the user, not me reading the log afterwards.
+
+    So the refusal shows what *is* there instead. An observation, never a
+    cause: the nearest line, with its number, and an invitation to compare. The
+    last round's review found this function's sibling asserting a cause it had
+    not established, and the rule it produced applies here with more force,
+    because a near miss is a guess by construction.
+
+    **Shown without the line-number gutter**, which is the one formatting
+    decision here that matters: ``read_file`` numbers its output, that is how
+    an unusable ``old`` gets built in the first place, and a refusal that
+    answered with more numbered text would be teaching the trap it is trying
+    to undo.
+    """
+    target = wanted.strip()
+    if not target:
+        return ""
+    best, score = 0, 0.0
+    for index, line in enumerate(text.split("\n")):
+        ratio = difflib.SequenceMatcher(None, line.strip(), target).ratio()
+        if ratio > score:
+            best, score = index, ratio
+    if score < _EDIT_NEAR_RATIO:
+        return ""
+    lines = text.split("\n")
+    start = max(best - _NEAR_MISS_LINES // 2, 0)
+    window = lines[start : start + _NEAR_MISS_LINES]
+    return "\n".join(
+        f"  {start + offset + 1}: {line}" for offset, line in enumerate(window)
+    )
+
+
+def _edit_reject(root: Path, arguments: dict) -> str:
+    """Why this ``edit_file`` call cannot run, or "".
+
+    The one that prompted all of this. Measured on a real run: eight identical
+    ``edit_file`` calls, eight ``allow this? [y/N] y``, eight refusals, the file
+    unchanged, and twenty of twenty-four steps gone. Every check below is a pure
+    read, so every one of those prompts was avoidable — see ``_write_reject``
+    for the rule, and ``Tool.unusable`` for the sentence it comes from.
+    """
+    for label in ("old", "new"):
+        value = arguments.get(label, "")
         if not isinstance(value, str):
             return (
                 f"ERROR: `{label}` must be a string, not "
                 f"{type(value).__name__} — send the exact text, newlines included"
             )
+    path = arguments.get("path", "")
+    old = arguments.get("old", "")
     try:
         target = resolve(root, path)
     except Refused as exc:
@@ -2197,6 +2388,30 @@ def edit_file(
 
     count = text.count(old)
     if count == 0:
+        bare = _without_gutter(old)
+        if bare and text.count(bare) == 1:
+            # Named, not applied. `count > 1` below already refuses to guess
+            # which of several places was meant, for the reason stated there,
+            # and a write that did not match what was asked is the worst thing
+            # this tool can do. So the model is told what to send instead.
+            #
+            # An observation, not a cause. The guard only proves that
+            # stripping something gutter-shaped makes this match: a file
+            # holding `42  widgets` and an `old` of `43  widgets` passes it,
+            # and nothing there came from read_file.
+            return (
+                f"ERROR: that text does not appear in {path} — but it does "
+                f"once the numbers are taken off the left of it. Those look "
+                f"like read_file's line numbers, which are not in the file. "
+                f"Send `old` exactly as the file has it."
+            )
+        near = _nearest_line(text, old.split("\n")[0])
+        if near:
+            return (
+                f"ERROR: that text does not appear in {path}. The nearest "
+                f"thing in the file is:\n{near}\n"
+                f"Compare it with what you sent — leading spaces count."
+            )
         return f"ERROR: that text does not appear in {path}"
     if count > 1:
         # Replacing the first of several is how an edit silently lands on the
@@ -2205,7 +2420,28 @@ def edit_file(
             f"ERROR: that text appears {count} times in {path} — include more "
             f"surrounding lines so it is unique"
         )
+    return ""
 
+
+def edit_file(
+    root: Path, path: str = "", old: FromModel = "", new: FromModel = "", **_ignored
+) -> str:
+    refusal = _edit_reject(root, {"path": path, "old": old, "new": new})
+    if refusal:
+        return refusal
+
+    target = resolve(root, path)
+    # The read is reported as a read. Inside the write's `try` an OSError on
+    # the read said "could not write", and a UnicodeDecodeError -- not an
+    # OSError -- escaped to `agent._run_one`'s defensive catch instead of
+    # returning its own message. Both need the file to change between
+    # `_edit_reject` above and this line, which is microseconds; the window
+    # that matters is the human one, and that one is closed by the handler
+    # re-validating at all.
+    try:
+        text = target.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return f"ERROR: could not read {path}: {exc}"
     try:
         target.write_text(text.replace(old, new, 1), encoding="utf-8")
     except OSError as exc:

@@ -414,7 +414,16 @@ def describe(config: Config, role: str) -> tuple[int, str]:
         # for a configuration that is working exactly as intended, which is the
         # same distinction `_key_state` draws between "NOT SET" and
         # "none needed".
-        return resolved, "default - no model registry for this provider"
+        # And say which setting states the real number. The threshold above is
+        # an assumption being reported in the same column as measurements, so
+        # the one thing worth adding is the way to replace it with a fact —
+        # `FALLBACK_AGENT_THRESHOLD` is 48,000 whatever the model's window
+        # actually is, and a model with a smaller one fails on a long task.
+        setting = "chat" if role == "chat" else "agent"
+        return resolved, (
+            "default - no model registry for this provider; "
+            f"brain.{setting}_compact_threshold_tokens states it"
+        )
     window = context_window(model, config.brain.base_url)
     if window is None:
         return resolved, "fallback - could not read the model's context window"
@@ -591,6 +600,130 @@ def expiry_dates(
         for model, entry in listing.items()
         if entry.get("expires")
     }
+
+
+#: Bare model listings, one section per host. See ``model_ids``.
+#:
+#: **Keyed by hostname**, unlike ``windows`` and ``catalogue`` above, and that is
+#: the whole reason it is a separate section rather than a third use of either.
+#: Those two hold answers from one registry by construction, so a bare model id
+#: is a sufficient key for them. This one can hold answers from every provider a
+#: config names, and the same id means different things on two of them:
+#: ``config`` records the live pair — ``nvidia/nemotron-3-ultra-550b-a55b:free``
+#: is OpenRouter's name for what NVIDIA calls ``nvidia/nemotron-3-ultra-550b-a55b``,
+#: and ``nemotron-3-super-120b-a12b`` is alive on NVIDIA while OpenRouter 404s
+#: it. One flat map shared by two registries would have them overwrite each
+#: other under a single stamp, and the staler of the two would win by accident.
+_LISTING_KEY = "listings"
+
+
+def _fetch_model_ids(
+    base_url: str, api_key: str | None, client=None
+) -> list[str] | None:
+    """``GET {base_url}/models``, as ids. ``None`` when it could not be asked.
+
+    Same shape as ``_fetch_catalogue``: lazy import, injectable client, and
+    ``except Exception`` because ``conftest.no_real_network`` raises
+    ``RuntimeError`` and an ``httpx.HTTPError`` clause would let that escape
+    into the suite.
+
+    ``/models`` is the one registry route the OpenAI-compatible spec actually
+    fixes, which is why this can be asked of anybody while ``_fetch_window``
+    and ``endpoint_health`` cannot — those read ``/models/{id}/endpoints``, an
+    OpenRouter invention with no equivalent elsewhere.
+    """
+    try:
+        if client is None:
+            import httpx
+
+            client = httpx
+        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        response = client.get(
+            f"{base_url.rstrip('/')}/models",
+            headers=headers,
+            timeout=REGISTRY_TIMEOUT,
+        )
+        if getattr(response, "status_code", 0) != 200:
+            return None
+        listed = (response.json() or {}).get("data") or []
+        return [
+            str(model["id"])
+            for model in listed
+            if isinstance(model, dict) and model.get("id")
+        ]
+    except Exception:
+        return None
+
+
+def model_ids(
+    base_url: str,
+    api_key_env: str = "",
+    client=None,
+    path: Path | None = None,
+    now: datetime | None = None,
+) -> list[str]:
+    """Just the ids a provider publishes. Empty when it cannot be found out.
+
+    The companion to ``catalogue`` for providers that publish a listing and
+    nothing else. NVIDIA's ``/v1/models`` gives 85 models as
+    ``{"id", "object", "created", "owned_by"}`` — no context length, no pricing,
+    no ``supported_parameters`` — so there is nothing for ``RoleNeeds`` to
+    filter on and the honest thing to return is the ids themselves.
+
+    **Why this is not gated by ``_asks_openrouter`` and does not need to be.**
+    That gate exists so a private model list is not handed to a third party:
+    *"asking openrouter.ai about ``llama3.2`` would be wrong and would hand a
+    third party a list of the models someone runs privately."* This asks the
+    configured endpoint about **its own** models — the same host every
+    completion already goes to — so no name reaches anywhere new. The gate's
+    reasoning is about *which* host is asked, and here the answer is the only
+    host that could answer.
+
+    What it deliberately does **not** do is tell you whether a listed model is
+    usable. Measured against the shipped NVIDIA leg: ``google/gemma-2b`` is
+    listed and answers ``404 Not found for account``, ``nvidia/nemotron-3-embed-1b``
+    is listed and is not on the chat route at all, and ``meta/llama-guard-4-12b``
+    answers ``400 "auto" tool choice requires --enable-auto-tool-choice``. So a
+    listing is a set of candidates, not a set of answers, and
+    ``llm.verify_model`` is what closes the difference.
+    """
+    from majordomo import config as config_mod
+
+    host = (urlparse(base_url or "").hostname or "").lower()
+    if not host:
+        # An unparseable base_url derives nothing and sends nothing, the same
+        # conservative direction `_asks_openrouter` fails in.
+        return []
+
+    target = Path(path) if path is not None else models_cache_path()
+    document = _read_document(target)
+    sections = document.get(_LISTING_KEY)
+    sections = dict(sections) if isinstance(sections, dict) else {}
+    cached = sections.get(host)
+    cached = cached if isinstance(cached, dict) else {}
+
+    stamp = _parse_at(str(cached.get("at") or ""))
+    moment = now or datetime.now(timezone.utc)
+    fresh = stamp is not None and (moment - stamp) <= timedelta(
+        hours=CACHE_MAX_AGE_HOURS
+    )
+    known = [str(name) for name in cached.get("ids") or []]
+    if fresh and known:
+        return known
+
+    fetched = _fetch_model_ids(
+        base_url, config_mod.resolve_api_key(api_key_env), client=client
+    )
+    if fetched is None:
+        # The stale copy beats nothing, for the reason `catalogue` gives: a
+        # listing changes on the scale of months, and a week-old set of ids is
+        # nearer the truth than an empty one.
+        return known
+
+    sections[host] = {"at": moment.isoformat(), "ids": fetched}
+    document[_LISTING_KEY] = sections
+    _write_document(document, target)
+    return fetched
 
 
 def endpoint_health(model: str, base_url: str, client=None) -> bool | None:

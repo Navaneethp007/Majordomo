@@ -124,8 +124,8 @@ exactly wrong for one on your own machine.
 Anthropic's own API is not OpenAI-shaped, so reach Claude models through OpenRouter
 (`anthropic/claude-sonnet-4.5`) rather than pointing `base_url` at it.
 
-There are **six model roles**, because they want genuinely different things and one model
-is rarely best at all of them:
+There are **seven model roles**, because they want genuinely different things and one
+model is rarely best at all of them:
 
 | Role | Job | Pick it for |
 |---|---|---|
@@ -135,6 +135,7 @@ is rarely best at all of them:
 | `chat_model` | `mj ask`, `mj chat` | consistency — you are waiting on it, so a long tail hurts more than a slow median |
 | `agent_model` | `mj do`, `/agent` | tool calling and code. Empty reuses `chat_model` |
 | `fallback_model` | tried once when a role's model fails | being on a *different* provider — see below |
+| `agent_fallback_model` | the same, for the agent only | tool calling, and low latency — the agent pays it once per step. Empty reuses `fallback_model` |
 
 `fuser_model` is the one worth testing properly. It receives a list of things needing you
 and a list of things that don't, and must say "nothing needs you" when the first list is
@@ -172,6 +173,52 @@ happened. `mj setup` offers to save one; `mj config` shows whether it is there.
 `404` — which is why a config that already names a `fallback_model` keeps sending it where
 it was always sent, and adding `fallback_base_url` is how you opt in to the second
 provider.
+
+**The agent gets its own fallback**, because one id cannot serve five roles. The agent's
+fallback has to call tools against a 6,209-character schema, up to `agent_max_steps` times
+in a task; `worker`, `fuser`, `reducer` and `chat` only have to write prose. Measured on
+NVIDIA's endpoint over eight agent-shaped calls each, median round trip:
+
+```text
+nvidia/nemotron-3.5-super-vl-120b-a12b    1.0s   shipped as agent_fallback_model
+nvidia/nemotron-3-ultra-550b-a55b         1.9s   shipped as fallback_model
+mistralai/mistral-large-4-1t-a52b        12.1s
+minimaxai/minimax-m3.1-flash            103.0s   unusable, despite the name
+```
+
+`agent_fallback_model` is only a model id — it goes to the same `fallback_leg` as
+everything else, so there is no fourth endpoint line to set. Leave it empty to use
+`fallback_model`, and note that blanking `fallback_model` to switch the fallback off
+switches it off for the agent too.
+
+One interaction worth knowing, because it is the same one the `:free` suffix causes.
+If your config pins `fallback_model` and names **no** fallback endpoint, your fallback
+leg stays on your primary provider — and the shipped `agent_fallback_model` is an id
+for NVIDIA's endpoint, which your primary has never heard of. So that default is
+dropped for such a config rather than kept, and the agent falls back to the
+`fallback_model` you actually named. Naming `agent_fallback_model` yourself always
+wins.
+
+#### `mj config --pick` works against whichever provider the field uses
+
+`--pick <role>` asks the registry for the leg that role's requests actually go to, which
+for the two fallback roles is your second provider. What it can show depends on what that
+provider publishes:
+
+- **OpenRouter** publishes context length, pricing, withdrawal dates and
+  `supported_parameters`, so the list is filtered to models the role can actually use and
+  each line carries its window, price and expiry.
+- **Everyone else** — NVIDIA, Groq, Ollama — publishes `/v1/models` with ids and nothing
+  more. There is nothing to filter on, so every id is offered and the picker says so.
+
+Either way **the model you choose is tried once, for real, before it is written.** A
+listing is a set of candidates, not a set of answers: on NVIDIA's own 85 ids,
+`google/gemma-2b` answers `404 Not found for account`, `nvidia/nemotron-3-embed-1b` is not
+on the chat route at all, and `meta/llama-guard-4-12b` answers `400 "auto" tool choice
+requires --enable-auto-tool-choice`. For a role that needs tools, a model that replies in
+prose is a failure too — which is the case no status code catches.
+
+A rejected pick is named, dropped from the list, and the list comes back.
 
 **The shipped defaults will go stale.** They are OpenRouter *free* model ids, and free ids
 appear and vanish. When one does, the failure says which role was pointing at it and which
@@ -368,8 +415,9 @@ Inside the session:
 | `/read PATH` | hand it a document — text, PDF or Word — to talk about |
 | `/remember` | propose what from this conversation is worth keeping |
 | `/agent TASK` | put the agent to work without leaving the conversation — it inherits what you have been discussing |
+| `/continue` | run the last hand-off again, from wherever the agent stopped. Reads the task back out of the durable transcript -- so it survives a compaction -- and needs nothing from the chat model |
 | `/directory [PATH]` | where the agent works; with no path it just tells you. The question is asked once per conversation and this is how you change the answer |
-| `/forget` | delete a saved conversation for good (`mj chat --forget ID` from outside) |
+| `/forget` | delete a saved conversation for good — picks from the list, then asks (`mj chat --forget` from outside, with or without an id) |
 | `/build NAME` | scaffold a repo from this conversation |
 | `/voice` | dictate your next message — **Ctrl+N** does this any time, into the line you are typing |
 | `/help` | the list |
@@ -404,7 +452,7 @@ that will not move:
 mj brief                  fetch, fuse, print and speak what needs you
 mj ask <question>         one question, answered with your context loaded
 mj do <task>              the agent works in the current directory
-mj chat                   the session, with --resume and --list
+mj chat                   the session, with --resume, --list and --forget
 mj config                 what is configured, and which model does what
 mj setup                  first-run setup, again
 ```
@@ -436,7 +484,7 @@ What it may do without asking is the interesting part, because it is not simply 
 | runs freely | read, list, grep · `git status`, `log`, `diff --stat`, branch listings · `gh pr view`, `pr list`, `issue view`, and `gh api` for GET of a *named path* |
 | shown and confirmed | write, edit, delete, any shell command · `git commit`, `add`, `checkout`, `push` · **and git commands that print file contents** — `show`, bare `diff`, anything with `-p` · answer `a` and that *program* needs no further approval this task |
 | asked about again | any command past `brain.agent_command_timeout` (120s) — it is still running while you decide, so `y` waits another two minutes and `n` stops it and keeps what it printed |
-| stopped on a budget | any task past `brain.agent_max_steps` (24 model calls); the run reports how many it used |
+| stopped on a budget | any task past `brain.agent_max_steps` (24 model calls); the run reports how many it used, and is told in its last few steps how many are left so it can hand over rather than stop mid-sentence. Not on the final step — a note nothing can act on would only end up stored as the agent's own words |
 | refused outright | credential files, however they are reached · force-pushing · `gh auth`, `gh secret` · a command opening with `cd` to a directory that is not there · **a command that only lists** — `ls`, `dir`, `tree` on their own, which `list_files` does for free |
 
 Two of those rows are worth the explanation — and one thing about the first row is worth
@@ -445,6 +493,20 @@ reach for.** Measured on a real run, an agent asked to create a folder spent sev
 approvals on `ls -la`, `dir` and `mkdir` before writing anything, when `list_files` is free
 and `write_file` creates parent directories itself. Both facts now live in the tools' own
 descriptions, which is the only place the model will ever see them.
+
+**A write that cannot happen is refused before you are asked about it.** Every precondition `write_file`, `edit_file` and `delete_file` check is a pure read of the disk, so all of them now run before the gate — the rule `run_command`, `git` and `gh` have had for a while, and which `Tool.unusable` states: *"a prompt that cannot lead anywhere is worse than no prompt: it spends the one thing the gate depends on, which is being worth reading."* Measured on a real run before this: eight identical `edit_file` calls, eight `allow this? [y/N] y`, eight refusals from the tool afterwards, the file unchanged, and twenty of twenty-four steps gone. A third identical failing call is now refused outright rather than run again.
+
+**`read_file` numbers the lines, and `edit_file` does not want the numbers.** The
+numbers are there so the agent can say *where* something is; `edit_file` matches on exact
+text, so text copied straight out of a read never matches. The failure used to be the whole
+of "that text does not appear" — true, a dead end, and an invitation to read the file
+again. Measured on a real run: a 298-line file read eleven times in narrowing slices around
+two failed edits, three times into the step cap, for one helper function. The error now says
+when taking the numbers off would have made it match, and says nothing when it would not —
+a diagnosis that fires on every miss is worse than none. When nothing explains it, the
+refusal shows the nearest thing that *is* in the file, with its line number, because
+what the model sent is recorded nowhere and eight failures left nothing anyone
+could diagnose.
 
 **There is a tool that deletes, and `write_file` will not pretend to be one.** Asked to
 delete a file, an agent with no delete tool improvised: three failed `edit_file` calls and

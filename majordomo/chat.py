@@ -80,6 +80,7 @@ HELP = """\
   /remember [FACT] keep a fact now, or propose some from this conversation
   /build NAME scaffold a repo from this conversation and open Claude Code
   /agent TASK put the agent to work — it asks where, then before each change
+  /continue   run the last hand-off again, from where the agent stopped
   /voice      dictate your next message — Ctrl+N does this any time
   /help       this
   /exit       leave (also Ctrl+D)"""
@@ -600,6 +601,14 @@ PASTE_LABEL = "pasted text"
 #: `_recent_to_keep`), so a 4,000-char budget would typically fit the summary
 #: and one clipped turn — failing to carry the plan, which is the entire point.
 AGENT_BRIEFING_CHARS = 6000
+
+#: What ``_offer_plan`` stores in place of a task.
+#:
+#: A constant because ``last_handoff`` has to recognise it: the stored turn
+#: reads "[I asked the agent to: the plan above]", which is right for a reader
+#: and useless as a task to re-run. Two copies of this string would make
+#: ``/continue`` hand an agent the words "the plan above".
+PLAN_LABEL = "the plan above"
 
 #: What joins the rendered turns, and therefore what each one costs beyond its
 #: own length. Charged everywhere a length is charged — the first version
@@ -1211,6 +1220,56 @@ def project_directory(
     return None
 
 
+def last_handoff(session: Session) -> str:
+    """The task of the most recent hand-off in this conversation, or "".
+
+    ── WHY THIS IS NOT A MODEL'S JOB ────────────────────────────────────────
+    A run that stops at the step cap is continued by handing off again, and
+    five rounds of prompt rules did not get the chat model to do it. Measured
+    on one conversation of the user's: six assistant turns of briefing prose
+    addressed to an agent that was never called, one of them claiming a run was
+    already in progress, across three days. The hand-off protocol, the no-claim
+    rule, the one-line rule and a worked example are all in the prompt now and
+    the behaviour outlived every one of them.
+
+    The transcript already holds the answer. ``run_agent`` wrote it there, as
+    ``markers.ASKED_THE_AGENT``, on every run that has happened. Reading it
+    back costs nothing and cannot be talked out of.
+
+    **Deliberately the same task, not a derived one.** The next run inherits
+    what the last one did through ``agent_briefing`` and ``agent.digest``;
+    asking a model to compose "what is left" is precisely the step that has
+    failed every time. Newest-first, because the point is to continue the last
+    thing rather than the first.
+
+    ``_offer_plan`` is the one caller that stores a ``label`` instead of the
+    task — "the plan above" — and re-running a label is not re-running the
+    work, so that one is reported as nothing to continue. One label exists, so
+    this is an exact comparison and not a guess about what looks like a task.
+
+    **Reads ``log``, not ``turns``,** for ``Session.transcript``'s stated
+    reason: compaction shrinks the working context on purpose, and this is a
+    third moment where a session decides what it still knows. Measured: a
+    session whose hand-off had been folded away answered "nothing has been
+    handed to the agent" about a conversation that handed something to the
+    agent — and the case this command is *for*, a run that stopped at the step
+    cap in a long run-heavy conversation, is exactly the kind that compacts.
+
+    ``Turn.kind`` is what identifies the turn; the prefix only strips the task
+    back out of one already identified. See ``markers.HANDOFF_KIND`` for the
+    paste that got through while this matched on content.
+    """
+    for turn in reversed(session.log or session.turns):
+        content = (turn.content or "").strip()
+        if turn.kind != markers.HANDOFF_KIND or not content.startswith(
+            markers.ASKED_THE_AGENT
+        ):
+            continue
+        task = content[len(markers.ASKED_THE_AGENT) :].rstrip("]").strip()
+        return "" if task == PLAN_LABEL else task
+    return ""
+
+
 def run_agent(
     session: Session,
     config: Config,
@@ -1320,7 +1379,13 @@ def run_agent(
     # next turn, and you would have to re-explain what just happened to the
     # thing that was watching it happen.
     asked = Turn(
-        role="user", content=f"[I asked the agent to: {label or task}]", at=_now()
+        role="user",
+        content=f"{markers.ASKED_THE_AGENT}{label or task}]",
+        at=_now(),
+        # The field `last_handoff` reads. Set here because this is the only
+        # thing that ever writes one, which is the whole of what makes the
+        # field worth more than the sentence.
+        kind=markers.HANDOFF_KIND,
     )
     answered = Turn(role="assistant", content=stored, at=_now())
     # Both lists: `turns` is the working context, `log` is what gets saved.
@@ -1573,6 +1638,13 @@ def _offer_agent(session, config, reply, asked_for, terminal: Terminal = HEADLES
     task = handoff.task
     shown.append(markers.OFFER_SENTENCE)
     shown.append(f"  {task}")
+    if handoff.dropped:
+        shown.append(
+            "  "
+            + markers.DROPPED_LINES.format(
+                count=handoff.dropped, s="" if handoff.dropped == 1 else "s"
+            )
+        )
 
     # Built raw, rendered only on the way to the screen. `kept` used to be
     # rendered *into* `body`, which then went to `_restate_last_answer` — so the
@@ -1973,6 +2045,18 @@ def _handle_command(line: str, session: Session, config: Config, terminal: Termi
         run_agent(session, config, argument, terminal)
         return False
 
+    if command == "/continue":
+        task = last_handoff(session)
+        if not task:
+            terminal.write(
+                "[nothing has been handed to the agent in this conversation "
+                "- /agent <what you want done>]"
+            )
+            return False
+        terminal.write(f"[running it again: {task}]")
+        run_agent(session, config, task, terminal)
+        return False
+
     if command == "/build":
         from majordomo import scaffold
 
@@ -2156,7 +2240,7 @@ def _offer_plan(session, config, plan: str, terminal: Terminal = HEADLESS) -> No
     # A forty-line plan as the stored turn would land in the transcript, in
     # `/build`'s brief and in the memory proposer's input. The plan itself is
     # one turn above it either way.
-    run_agent(session, config, plan, terminal, label="the plan above")
+    run_agent(session, config, plan, terminal, label=PLAN_LABEL)
 
 
 def _proposed_memory(reply: str) -> tuple[str, str | None]:

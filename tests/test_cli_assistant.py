@@ -529,28 +529,74 @@ CATALOGUE = {
 }
 
 
-def _picking(monkeypatch, tmp_path, index, role="agent", extra=(), catalogue=None):
-    """Run `mj config --pick ROLE` with the registry stubbed and a chosen index."""
+def _picking(
+    monkeypatch,
+    tmp_path,
+    index,
+    role="agent",
+    extra=(),
+    catalogue=None,
+    ids=None,
+    verdict="",
+    brain=None,
+    health=True,
+):
+    """Run `mj config --pick ROLE` with the registry stubbed and a chosen index.
+
+    ``index`` may be a list, for the rounds a rejected pick now causes: each
+    call to ``choose`` takes the next one, and the last repeats.
+
+    ``ids`` is the *bare* listing, for a provider that publishes names and no
+    capabilities — pass ``catalogue={}`` with it, since that is the condition
+    the picker branches on. ``verdict`` is what the verification request would
+    have said; empty means the model did the job.
+    """
     import yaml
-    from majordomo import keys, limits as limits_mod
+    from majordomo import keys, limits as limits_mod, llm as llm_mod
 
     target = tmp_path / "config.yml"
     target.write_text(
-        yaml.safe_dump({"brain": {"agent_model": "vendor/current:free"}}),
+        yaml.safe_dump({"brain": brain or {"agent_model": "vendor/current:free"}}),
         encoding="utf-8",
     )
+    asked = []
     monkeypatch.setattr(
-        limits_mod, "catalogue", lambda *_a, **_k: dict(catalogue or CATALOGUE)
+        limits_mod,
+        "catalogue",
+        lambda base_url="", *_a, **_k: (
+            asked.append(("catalogue", base_url)) or dict(
+                CATALOGUE if catalogue is None else catalogue
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        limits_mod,
+        "model_ids",
+        lambda base_url="", *_a, **_k: (
+            asked.append(("model_ids", base_url)) or list(ids or [])
+        ),
     )
     # Health is a separate request for the one chosen model; green unless a
     # test says otherwise.
-    monkeypatch.setattr(limits_mod, "endpoint_health", lambda *_a, **_k: True)
+    monkeypatch.setattr(limits_mod, "endpoint_health", lambda *_a, **_k: health)
+    # And the verification is a real model call, so it is a seam for the same
+    # reason health is: green unless a test is about it being otherwise.
+    verified = []
+    monkeypatch.setattr(
+        llm_mod,
+        "verify_model",
+        lambda _brain, _leg, model, want_tools: (
+            verified.append((model, want_tools)) or verdict
+        ),
+    )
     offered = {}
+    rounds = list(index) if isinstance(index, list) else [index]
 
     def choose(prompt, options, stream=None):
         offered["prompt"] = prompt
         offered["options"] = options
-        return index
+        offered.setdefault("rounds", []).append(list(options))
+        return rounds[min(len(offered["rounds"]) - 1, len(rounds) - 1)]
 
     monkeypatch.setattr(keys, "choose", choose)
     # The guard that makes `--pick` safe for scripts is the guard that keeps a
@@ -559,6 +605,8 @@ def _picking(monkeypatch, tmp_path, index, role="agent", extra=(), catalogue=Non
     monkeypatch.setattr(cli, "stdin_is_interactive", lambda: True)
     run("--config", str(target), "config", "--pick", role, *extra)
     offered["after"] = yaml.safe_load(target.read_text(encoding="utf-8"))["brain"]
+    offered["asked"] = asked
+    offered["verified"] = verified
     return offered
 
 
@@ -1580,3 +1628,347 @@ def test_mj_do_stays_quiet_about_steps_when_the_run_finished(tmp_path, capsys):
     captured = capsys.readouterr()
     assert "steps used" not in captured.err
     assert "Done." in captured.out
+
+
+# ---------------------------------------------------------------------------
+# A provider that publishes names and nothing else
+#
+# `--pick fallback` printed "No model registry for this provider (nvidia)" out
+# of the box, because the shipped fallback leg is NVIDIA and only OpenRouter has
+# a rich registry here. The one field most likely to need changing was the one
+# the picker could not help with.
+# ---------------------------------------------------------------------------
+
+
+BARE = ["nvidia/one", "nvidia/two", "nvidia/three"]
+
+
+def test_a_provider_that_names_models_offers_all_of_them(monkeypatch, tmp_path):
+    """Unfiltered on purpose. `_candidates` reads `entry.get("tools")`, so a
+    listing with no capabilities would have every model excluded from the roles
+    that need them — a filter answering "nothing matches" where the truth is
+    "nobody said".
+
+    The current value still leads, for the reason `_candidates` gives: Enter is
+    the easiest key in the world to press, so whatever is first is what a
+    mis-keystroke selects.
+    """
+    offered = _picking(monkeypatch, tmp_path, 1, catalogue={}, ids=BARE)
+
+    assert [label.split()[0] for label in offered["options"]] == [
+        "vendor/current:free"
+    ] + sorted(BARE)
+    assert offered["after"]["agent_model"] == sorted(BARE)[0]
+
+
+def test_the_bare_list_says_the_capabilities_are_unknown(monkeypatch, tmp_path, capsys):
+    """Every mark the rich path shows is about to be missing, and a silent
+    absence reads as "free, no expiry, no tool calling" rather than as
+    "unknown"."""
+    _picking(monkeypatch, tmp_path, 0, catalogue={}, ids=BARE)
+
+    out = capsys.readouterr().out
+    assert "names only" in out
+    assert "tried once before it is written" in out
+
+
+def test_a_bare_label_carries_no_marks_it_cannot_support(monkeypatch, tmp_path):
+    """No context length, no price, no expiry. A `free` label would be the
+    visible lie `_price_label`'s docstring is about — nothing published a price,
+    and "free" beside a paid model is the error somebody notices.
+
+    Asserted on the listed models rather than on every label, because the
+    current value is carried over from the config and `vendor/current:free` has
+    the word in its *name* — which is what made the first version of this test
+    fail for a reason that had nothing to do with the code.
+    """
+    offered = _picking(monkeypatch, tmp_path, 1, catalogue={}, ids=BARE)
+
+    listed = [label for label in offered["options"] if label.startswith("nvidia/")]
+    assert len(listed) == len(BARE)
+    for label in listed:
+        assert label.strip() in BARE, f"a bare label is the id alone: {label!r}"
+
+
+def test_a_rich_registry_is_untouched_by_the_bare_path(monkeypatch, tmp_path):
+    """The rich path keeps its filtering, its ordering and its marks. Two paths
+    rather than one degraded path, which is the point."""
+    offered = _picking(monkeypatch, tmp_path, 1, ids=BARE)
+
+    assert not any(name in " ".join(offered["options"]) for name in BARE)
+    assert "vendor/no-tools:free" not in " ".join(offered["options"])
+    assert offered["asked"] == [("catalogue", "https://openrouter.ai/api/v1")]
+
+
+def test_with_no_registry_at_all_the_old_message_stands(monkeypatch, tmp_path, capsys):
+    """Ollama with its server down, or a provider that publishes nothing. The
+    sentence `limits.describe` already uses, and the `--set` that still works."""
+    _picking(monkeypatch, tmp_path, 0, catalogue={}, ids=[])
+
+    out = capsys.readouterr().out
+    assert "No model registry" in out
+    assert "--set brain.agent_model" in out
+
+
+def test_the_fallback_roles_ask_the_fallback_legs_registry(monkeypatch, tmp_path):
+    """`FALLBACK_FIELDS` rather than `field == "fallback_model"`. The second such
+    field would otherwise have been pointed at the primary's catalogue, and
+    offered models its own provider has never heard of."""
+    for role in ("fallback", "agent-fallback"):
+        offered = _picking(monkeypatch, tmp_path, 0, role=role, catalogue={}, ids=BARE)
+
+        assert offered["asked"][0][1] == "https://integrate.api.nvidia.com/v1"
+
+
+# ---------------------------------------------------------------------------
+# The chosen model is tried before it is written
+#
+# Closing a gap `_endpoint_serves` already named: "`status` means the endpoint
+# serves, not that you may use it. Only calling it reveals that."
+# ---------------------------------------------------------------------------
+
+
+def test_a_model_that_cannot_do_the_job_is_not_written(monkeypatch, tmp_path, capsys):
+    offered = _picking(
+        monkeypatch,
+        tmp_path,
+        1,
+        catalogue={},
+        ids=BARE,
+        verdict="it answered in prose instead of calling the tool",
+    )
+
+    assert offered["after"]["agent_model"] == "vendor/current:free", "unchanged"
+    out = capsys.readouterr().out
+    assert "cannot do this job" in out
+    assert "in prose" in out, "the provider's own words, not 'it did not work'"
+
+
+#: Longer than `_PICK_ATTEMPTS`, so a test about the bound is about the bound
+#: and not about the list running out first.
+MANY = [f"nvidia/model-{index:02d}" for index in range(cli._PICK_ATTEMPTS + 4)]
+
+
+def test_a_rejected_pick_is_dropped_and_the_list_comes_back(monkeypatch, tmp_path):
+    """Measured on NVIDIA's 85 ids: several answer `404 Not found for account`,
+    some are not on the chat route, one cannot call tools. Offering a rejected
+    model again would be the picker's only useless question."""
+    offered = _picking(
+        monkeypatch, tmp_path, 1, catalogue={}, ids=MANY, verdict="nope"
+    )
+
+    rounds = offered["rounds"]
+    assert len(rounds) > 1, "the list comes back"
+    assert len(rounds[1]) == len(rounds[0]) - 1
+    assert rounds[0][1] not in rounds[1], "the one that failed is gone"
+
+
+def test_a_pick_that_keeps_failing_gives_up_rather_than_walking_the_list(
+    monkeypatch, tmp_path, capsys
+):
+    """A loop guard first: a chooser that keeps answering the same way would
+    otherwise walk all 85 ids a request at a time."""
+    offered = _picking(
+        monkeypatch, tmp_path, 1, catalogue={}, ids=MANY, verdict="nope"
+    )
+
+    assert len(offered["verified"]) == cli._PICK_ATTEMPTS
+    assert "to try again" in capsys.readouterr().out
+
+
+def test_the_bound_is_loose_enough_for_a_listing_full_of_dead_models(
+    monkeypatch, tmp_path
+):
+    """Was three, and running it showed that to be too few. NVIDIA's first
+    three ids alphabetically — `01-ai/yi-large`, `adept/fuyu-8b`,
+    `ai21labs/jamba-1.5-large-instruct` — all answer `Not found for account`, so
+    pressing the down arrow once got "Nothing written" having never reached a
+    model that works.
+
+    The argument for three was that each rejected pick costs a real model call.
+    It does, and that call returns in 0.2 seconds because the common rejection
+    is an instant 404 — so the spending it guarded against was not where the
+    cost is.
+    """
+    assert cli._PICK_ATTEMPTS >= 4, "enough to get past NVIDIA's dead prefix"
+
+
+def test_a_list_that_runs_out_says_so_rather_than_asking_again(
+    monkeypatch, tmp_path, capsys
+):
+    """The only model offered is rejected, so there is nothing left to ask
+    about. Not the bound — re-offering an empty list would be the picker asking
+    a question with no answers, and the loop is written to notice.
+
+    Starts with no current value, because the current value is never verified
+    and so can never be the thing that runs out.
+    """
+    _picking(
+        monkeypatch,
+        tmp_path,
+        0,
+        catalogue={},
+        ids=["a/one"],
+        verdict="nope",
+        brain={"agent_model": ""},
+    )
+
+    out = capsys.readouterr().out
+    assert "Nothing left" in out
+
+
+def test_an_index_that_outlived_its_list_is_not_an_indexerror(
+    monkeypatch, tmp_path, capsys
+):
+    """Unreachable through `keys.choose`, which is handed this round's labels
+    and answers with an index into them. Guarded because the retry loop made it
+    *representable*: before the retry, one call meant one list — and a config
+    command raising `IndexError` is a poor way to find that out.
+
+    This is also what a pre-existing test tripped over on the way in:
+    `test_a_dead_endpoint_is_refused_before_it_is_written` scripts a fixed index
+    and used to be asked once.
+    """
+    _picking(
+        monkeypatch, tmp_path, 9, catalogue={}, ids=["a/one", "a/two"], verdict="nope"
+    )
+
+    assert "nothing changed" in capsys.readouterr().out
+
+
+def test_the_current_value_is_not_verified(monkeypatch, tmp_path):
+    """Enter changes nothing, so there is nothing to verify — and a real request
+    spent confirming the status quo would make the safest keystroke in the
+    picker the one that costs something."""
+    offered = _picking(monkeypatch, tmp_path, 0)
+
+    assert offered["options"][0].startswith("vendor/current:free")
+    assert offered["verified"] == []
+
+
+def test_a_role_that_needs_tools_asks_for_tools(monkeypatch, tmp_path):
+    """And one that does not, does not. `worker` answering in prose is correct
+    behaviour, so demanding a tool call of it would reject every candidate."""
+    picked = _picking(monkeypatch, tmp_path, 1, role="agent", catalogue={}, ids=BARE)
+    assert picked["verified"][0][1] is True
+
+    picked = _picking(monkeypatch, tmp_path, 1, role="worker", catalogue={}, ids=BARE)
+    assert picked["verified"][0][1] is False
+
+
+def test_a_dead_endpoint_costs_no_model_call(monkeypatch, tmp_path):
+    """One cheap registry read before one real request, in that order. The
+    registry can rule a model out for nothing, and `nemotron-3-super-120b` —
+    free, 262,144 context, every endpoint reporting `status: -5` — is the case
+    it rules out."""
+    offered = _picking(monkeypatch, tmp_path, 1, catalogue={}, ids=BARE)
+    assert offered["verified"], "the control: verification does happen"
+
+    offered = _picking(
+        monkeypatch, tmp_path, 1, catalogue={}, ids=BARE, health=False
+    )
+    assert offered["verified"] == [], "nothing is spent on a model nothing serves"
+    assert offered["after"]["agent_model"] == "vendor/current:free"
+
+
+# ---------------------------------------------------------------------------
+# The seventh role
+# ---------------------------------------------------------------------------
+
+
+def test_agent_fallback_is_a_role_you_can_pick(monkeypatch, tmp_path):
+    offered = _picking(
+        monkeypatch,
+        tmp_path,
+        1,
+        role="agent-fallback",
+        catalogue={},
+        ids=BARE,
+        brain={"agent_fallback_model": "nvidia/one"},
+    )
+
+    assert offered["after"]["agent_fallback_model"] == sorted(BARE)[1]
+
+
+def test_the_report_names_the_agents_own_fallback(monkeypatch, tmp_path, capsys):
+    """One id had to stand in for five roles. The report is where somebody
+    finds out it no longer does."""
+    import yaml
+
+    target = tmp_path / "config.yml"
+    target.write_text(yaml.safe_dump({"brain": {}}), encoding="utf-8")
+
+    run("--config", str(target), "config")
+
+    out = capsys.readouterr().out
+    assert "agent-fallback" in out
+    assert "when the agent's model fails" in out
+    assert "nvidia/nemotron-3.5-super-vl-120b-a12b" in out
+
+
+def test_the_role_column_still_lines_up(monkeypatch, tmp_path, capsys):
+    """`agent-fallback` is 14 characters and the gutter was 9, shared with three
+    pseudo-rows below it. Widening one of them and not the others breaks the
+    alignment in a way no string assertion would have caught."""
+    import yaml
+
+    target = tmp_path / "config.yml"
+    target.write_text(yaml.safe_dump({"brain": {}}), encoding="utf-8")
+
+    run("--config", str(target), "config")
+
+    out = capsys.readouterr().out
+    body = out.split("Models, by role:")[1].split("History folding:")[0]
+    # Every value in the column starts in the same place, roles and pseudo-rows
+    # alike.
+    starts = {
+        len(line) - len(line.lstrip())
+        for line in body.splitlines()
+        if line.strip() and not line.startswith("      ")
+    }
+    assert len(starts) == 1, starts
+    values = [
+        line.split(None, 1)[1]
+        for line in body.splitlines()
+        if line.startswith("    ") and not line.startswith("      ")
+    ]
+    assert values, "the column was found"
+
+
+def test_the_bare_message_does_not_promise_a_price_filter(
+    monkeypatch, tmp_path, capsys
+):
+    """`--all`'s help says "free only by default", and on a bare listing that
+    default is void: the guard is `listing.get(chosen, {}).get("prompt")` and a
+    bare entry is `{}`, so nothing can fire whatever a model costs. Measured @
+    `--pick` with `all_models=False` wrote a model called
+    `zz/expensive-model` with no price check.
+
+    It cannot be *fixed* here, because there is no price to read. So the
+    message says the filter does not apply rather than letting the help text
+    speak for code that cannot keep it.
+    """
+    _picking(monkeypatch, tmp_path, 1, catalogue={}, ids=BARE)
+
+    out = capsys.readouterr().out
+    assert "nothing published a price" in out
+    assert "none of them are filtered" in out
+
+
+def test_the_bare_message_does_not_promise_to_verify_the_row_enter_lands_on(
+    monkeypatch, tmp_path, capsys
+):
+    """"whichever you pick is tried once before it is written" was false for the
+    first row, which is the one Enter lands on: the current value is
+    deliberately exempt, and the sentence was printed above the list that
+    exempts it.
+
+    Skipping the request is still right — nothing is changing, and a real call
+    spent confirming the status quo would make the safest keystroke the one that
+    costs something. The sentence is what had to change.
+    """
+    _picking(monkeypatch, tmp_path, 0, catalogue={}, ids=BARE)
+
+    out = capsys.readouterr().out
+    assert "any model you change to is tried once" in out
+    assert "whichever you pick" not in out
