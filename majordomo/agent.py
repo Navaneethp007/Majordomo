@@ -1083,7 +1083,7 @@ def _note_if_repeated(step: Step, earlier: list[Step]) -> None:
 #:     'cd app && npm run build'              counted as browsing: True
 #:     'npm install'                          counted as browsing: False
 #:
-#: The README records a whole measured run whose commands all began
+#: Measured on a whole real run whose commands all began
 #: ``cd escalation-timer &&``, so on a real project the note fired on the build
 #: rather than on any browsing. ``_is_browsing`` now asks ``_one_program``,
 #: which skips a leading ``cd`` and leaves the real program — so the cost of

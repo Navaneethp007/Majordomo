@@ -4183,7 +4183,7 @@ def test_the_browsing_count_still_sees_a_leading_cd(project):
 
 
 def test_real_work_behind_a_leading_cd_is_not_browsing(project):
-    """The measured false positive. The README records a whole run whose
+    """The measured false positive, from a whole real run whose
     commands all began `cd escalation-timer &&`, so with `_first_token` the
     note fired on the build rather than on any browsing -- defeating the
     sentence `_INSPECTION_COMMANDS` exists to make true."""
