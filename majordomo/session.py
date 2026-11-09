@@ -45,7 +45,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 from majordomo.config import Config
@@ -111,6 +111,24 @@ class Session:
     #: True when compaction was needed on the last turn and did not happen. The
     #: conversation still works; it is growing without a ceiling.
     compaction_failed: bool = False
+    #: The task the last reply handed to the agent, or "". Set by ``send`` from
+    #: the ``hand_off`` tool call, read by ``chat._offer_agent``.
+    #:
+    #: ── WHY A FIELD AND NOT A RETURN VALUE ───────────────────────────────
+    #: ``send`` returns ``str`` and three callers depend on that -- the chat
+    #: loop, ``cli.cmd_ask`` and ``memory.propose``. Widening its return type
+    #: for one new fact is the nine-edits-to-answer-one-question trade
+    #: ``llm.Completion``'s own docstring declines.
+    #:
+    #: ``compaction_failed`` above is the same shape and the precedent: one
+    #: extra thing the caller needs to know about the turn that just happened,
+    #: carried on the session rather than threaded through the signature.
+    #:
+    #: Cleared at the top of every ``send``, which is the obligation a field
+    #: like this owes -- a reader cannot tell a stale value from a fresh one.
+    #: Not persisted: it describes one turn, and a hand-off that outlived its
+    #: conversation would be offered again on resume.
+    pending_handoff: str = ""
     #: Everything ever said, in order — the durable record, never compacted.
     #: `turns` is the *working context* and shrinks when compaction folds it;
     #: this does not. Writing `turns` to disk meant a compaction overwrote the
@@ -135,6 +153,19 @@ class Session:
     #: others describe the process; this describes the work, and the whole point
     #: is that resuming a conversation returns you to its project.
     directory: str = ""
+    #: The rendered context the prefix was built from, for ``refresh_date``.
+    #:
+    #: Stored rather than rebuilt. ``context.build`` rereads memory and activity
+    #: and would produce different bytes, which is the one thing this module is
+    #: arranged around not doing. Keeping the render means the prefix can be
+    #: reassembled from identical inputs with one field changed.
+    context_text: str = ""
+    #: The date the frozen prefix states, as the prefix spells it.
+    #:
+    #: Needed because the prefix is text: there is no way to ask it what date it
+    #: claims. Empty on a session built without it, which makes ``refresh_date``
+    #: a no-op — every existing caller and test keeps working.
+    system_date: str = ""
 
     def messages(self) -> list[dict]:
         """The full request body: frozen prefix, then every turn in order."""
@@ -349,6 +380,45 @@ class ChatFailed(Exception):
     """
 
 
+def refresh_date(session: Session, today: str = "") -> bool:
+    """Rebuild the frozen prefix if the date it states is no longer today.
+
+    ── WHY THIS EXISTS AND WHY IT IS NOT PER TURN ───────────────────────────
+    ``new_session`` resolves the date once and says why: re-resolving per turn
+    changes the prefix per turn, which costs the prefix cache on every single
+    request. That arithmetic is right and nothing here disturbs it.
+
+    What it does not cover is a session left open **across midnight**, which in
+    a terminal REPL is ordinary use. The stop stamp on an agent report is
+    written when the report is composed, so the two clocks drift apart in the
+    worst direction:
+
+        prefix says : Today's date is 08 November 2026.
+        report says : (the agent stopped at 00:40 on 09 Nov: …)
+
+    ``prompts._PAST_FAILURES`` then tells the model to read that stamp against
+    "today's date above" — and a report dated *after* today fails that
+    comparison in the direction that makes a six-hour-old failure look like the
+    present. The spent-daily-allowance case is exactly where "it is past
+    midnight, the quota reset" is the inference wanted.
+
+    So: rebuilt only when the date has actually changed, which costs **the same
+    one cache miss per day** ``_TODAY`` already budgets for, and the turns are
+    untouched. Returns whether it rebuilt, for the caller and the tests.
+    """
+    today = today or date.today().strftime("%d %B %Y")
+    if not session.system_date or today == session.system_date:
+        return False
+    from majordomo import prompts
+
+    # From the stored render, not a fresh `context.build` — see `context_text`.
+    session.system = prompts.build_chat_system_prompt(
+        session.context_text, today=today
+    )
+    session.system_date = today
+    return True
+
+
 def send(session: Session, text: str, config: Config, kind: str = "") -> str:
     """Add a user turn, get a reply, add it. Raises ChatFailed on a bad call.
 
@@ -359,7 +429,18 @@ def send(session: Session, text: str, config: Config, kind: str = "") -> str:
         kind: recorded on the turn, for content whose origin cannot be read back
             out of it. See ``Turn.kind``.
     """
-    from majordomo.llm import LLMError, MissingApiKey, complete_detailed
+    from majordomo import tools
+    from majordomo.llm import LLMError, MissingApiKey, as_text, complete_detailed
+
+    # Cleared first, every time. A hand-off left over from the previous turn
+    # would fire on this one -- the reader cannot tell a stale field from a
+    # fresh one, so the writer has to.
+    session.pending_handoff = ""
+
+    # Beside the clear above, and for a related reason: both are facts on the
+    # session that a reader cannot tell stale from fresh, so the writer checks
+    # them once per turn. A no-op on every turn but the first after midnight.
+    refresh_date(session)
 
     asked_at = _now()
     session.turns.append(Turn(role="user", content=text, at=asked_at, kind=kind))
@@ -373,7 +454,10 @@ def send(session: Session, text: str, config: Config, kind: str = "") -> str:
 
     try:
         completion = complete_detailed(
-            session.messages(), config.brain, config.brain.chat_model
+            session.messages(),
+            config.brain,
+            config.brain.chat_model,
+            tools=tools.chat_schemas(),
         )
     except (LLMError, MissingApiKey) as exc:
         # MissingApiKey is a bare Exception, not an LLMError. `cmd_do` and
@@ -385,7 +469,27 @@ def send(session: Session, text: str, config: Config, kind: str = "") -> str:
         session.turns.pop()
         raise ChatFailed(str(exc)) from exc
 
-    cleaned = (completion.text or "").strip() or "(empty response)"
+    for call in completion.tool_calls:
+        if call.name == tools.HANDOFF_TOOL.name:
+            # The whole task, in one field, with no first-line rule anywhere
+            # near it. `tools.HANDOFF_TOOL` records what the sentence this
+            # replaces cost. A malformed argument blob arrives as
+            # `__malformed__` and leaves this empty, which reads as "no
+            # hand-off" -- the safe direction, since the alternative is handing
+            # the agent a task nobody can see.
+            session.pending_handoff = as_text(call.arguments.get("task")).strip()
+
+    # Read **before** the substitution below, which is why this loop moved above
+    # it. `prompts._NO_TOOLS` tells the model to say nothing about a hand-off --
+    # "your reading of the problem, a caveat, or nothing at all" -- so empty
+    # text beside a `hand_off` call is the instructed behaviour, and
+    # "(empty response)" was being printed on the designed path, directly above
+    # a working hand-off. It reads as a crash. A genuinely empty reply with no
+    # hand-off behind it still needs the placeholder: an empty assistant turn is
+    # stored, replayed and resumed as a blank.
+    cleaned = (completion.text or "").strip()
+    if not cleaned and not session.pending_handoff:
+        cleaned = "(empty response)"
     if completion.truncated:
         # Said, and stored, because "what is stored is what you were shown" is
         # the rule this module is arranged around — and because the model sees
@@ -397,6 +501,7 @@ def send(session: Session, text: str, config: Config, kind: str = "") -> str:
         # and nothing mentioned it, so the next message carried on as though
         # the answer had been complete.
         cleaned += f"\n\n{CUT_OFF_NOTICE}"
+
     answer = Turn(role="assistant", content=cleaned, at=_now())
     session.turns.append(answer)
     # Appended only now, so a failed call leaves nothing half-written.
@@ -439,6 +544,118 @@ def save(session: Session) -> None:
                 fh.write(json.dumps(header, ensure_ascii=False) + "\n")
             for turn in session.log:
                 fh.write(json.dumps(turn.to_json(), ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+#: Fields a saved run carries, and the only shape ``load_run`` accepts.
+_RUN_FIELDS = ("task", "root", "messages", "notes", "turns_used")
+
+
+def run_path(session: Session) -> Path | None:
+    """Where this conversation's unfinished agent run is kept, or ``None``.
+
+    Beside the transcript and named after it, so the two are obviously one
+    conversation's worth of state and ``/forget`` has one directory to clear.
+    ``None`` for a session with no file — nothing to resume *into*, since the
+    conversation itself is not being kept either.
+    """
+    if session.path is None:
+        return None
+    return session.path.with_suffix(".run.json")
+
+
+def save_run(
+    session: Session,
+    task: str,
+    root: str,
+    messages: list[dict],
+    notes: str = "",
+    turns_used: int = 0,
+) -> None:
+    """Keep an unfinished run's conversation, so it can be picked up exactly.
+
+    ── WHAT THIS REPLACES ───────────────────────────────────────────────────
+    ``agent.run``'s message list was a local that died with the call, so a run
+    stopped at the step cap reached the next one as ``agent.digest``'s summary —
+    *"read: page.tsx, edited: page.tsx"*. Accurate, and not the same thing as
+    having read the file: measured, a continued run re-read twelve files to
+    re-learn what the first already knew. ``digest`` exists because the
+    alternative was nothing at all; this is the alternative it was standing in
+    for.
+
+    Every element is a plain dict — ``llm.Reply.raw`` is documented as "the
+    message exactly as the API sent it" — so this is JSON, not a new format.
+
+    **Only for a run that did not finish.** A resumable state that outlives its
+    task is a trap: the next ``continue`` would re-run work that is already
+    done. ``clear_run`` is called on every clean finish, and this file is
+    overwritten rather than appended to, so one conversation has at most one.
+
+    Never raises, for ``save``'s reason: a conversation is worth more than a
+    log, and a resume is worth less than either.
+    """
+    path = run_path(session)
+    if path is None:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(
+                {
+                    "task": task,
+                    "root": root,
+                    "messages": messages,
+                    "notes": notes,
+                    "turns_used": turns_used,
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+    except (OSError, TypeError, ValueError):
+        # `TypeError` as well as `OSError`: the messages come from a provider,
+        # and one that puts something unserialisable in an assistant message
+        # would otherwise take the conversation down on the way out of a run
+        # that had already succeeded at everything else.
+        pass
+
+
+def load_run(session: Session) -> dict | None:
+    """This conversation's unfinished run, or ``None``.
+
+    Validated rather than trusted. The file is ours, but it is on disk between
+    two processes: a half-written one from a killed `mj`, or one from a version
+    that stored a different shape, must read as "nothing to resume" rather than
+    as a run with no messages — which `agent.run` would send to a provider as
+    an empty conversation.
+    """
+    path = run_path(session)
+    if path is None or not path.is_file():
+        return None
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(saved, dict) or any(f not in saved for f in _RUN_FIELDS):
+        return None
+    messages = saved.get("messages")
+    if not isinstance(messages, list) or not messages:
+        return None
+    if not all(isinstance(m, dict) for m in messages):
+        return None
+    if not str(saved.get("task") or "").strip():
+        return None
+    return saved
+
+
+def clear_run(session: Session) -> None:
+    """Forget any unfinished run. Called when one finishes, and by ``/forget``."""
+    path = run_path(session)
+    if path is None:
+        return
+    try:
+        path.unlink(missing_ok=True)
     except OSError:
         pass
 
@@ -563,7 +780,13 @@ def delete_session(path: Path) -> bool:
     cannot tell them apart reports the wrong one.
 
     Simpler than its model in one respect — memories carry an INDEX.md that has
-    to be regenerated, and the chats directory is its own index. One unlink.
+    to be regenerated, and the chats directory is its own index.
+
+    No longer one unlink, though: a conversation can have an unfinished agent
+    run saved beside it, and ``/forget`` means *for good*. Leaving that behind
+    would keep a transcript's worth of the model's own words -- file contents,
+    commands, their output -- in a file named after a conversation the user
+    asked to be rid of.
 
     Raises:
         ChatFailed: the file exists but could not be removed.
@@ -574,6 +797,14 @@ def delete_session(path: Path) -> bool:
         path.unlink()
     except OSError as exc:
         raise ChatFailed(f"could not delete {path.name}: {exc}") from exc
+    try:
+        # Best-effort, and after the transcript. The transcript going is what
+        # "deleted" means; a leftover run file is tidiness, and failing the
+        # whole delete over it would report a conversation as still there when
+        # it is not.
+        path.with_suffix(".run.json").unlink(missing_ok=True)
+    except OSError:
+        pass
     return True
 
 
@@ -637,7 +868,14 @@ def new_session(
     limits.chat_threshold(config)
 
     ctx = context_mod.build(config)
-    system = prompts.build_chat_system_prompt(ctx.render())
+    # Resolved once, when the conversation begins, and then frozen with the rest
+    # of the prefix: re-resolving it per turn is what would cost the prefix
+    # cache, and `prompts._TODAY` has the arithmetic. A session left open across
+    # midnight is the one case that is not a trade but a contradiction -- see
+    # `refresh_date`, which is why the render and the date are kept below.
+    context_text = ctx.render()
+    today = date.today().strftime("%d %B %Y")
+    system = prompts.build_chat_system_prompt(context_text, today=today)
 
     turns: list[Turn] = []
     path: Path | None = transcript
@@ -660,6 +898,9 @@ def new_session(
         # from. Empty for a new conversation and for any transcript written
         # before the header existed, which is the "not asked yet" state.
         directory=load_directory(path),
+        # Kept so `refresh_date` can rebuild the prefix from identical inputs.
+        context_text=context_text,
+        system_date=today,
     )
 
     # A resumed conversation arrives at full length, because the file is the

@@ -540,8 +540,18 @@ ROLE_NEEDS: dict[str, RoleNeeds] = {
     # small window is the one disqualifying property. `MAX_THRESHOLD` is the
     # figure `limits` already calls "past this, folding less stops helping".
     "reducer": RoleNeeds(min_context=128_000),
-    # A conversation, held across twenty turns.
-    "chat": RoleNeeds(),
+    # A conversation, held across twenty turns — and, since the hand-off became
+    # a tool call, one tool. `tools.HANDOFF_TOOL` has the measurements: a signal
+    # written into prose could not be made reliable in six attempts, and the
+    # fix moved it onto the channel the API guarantees.
+    #
+    # So this role's requirement changed, and the honest place to say so is
+    # here, where `--pick chat` reads it. A chat model that cannot call a tool
+    # still *works* — `chat._offer_agent` keeps the marker path for a provider
+    # with no tool support, which the zero-key Ollama setup needs — but it works
+    # in the degraded way, and offering it first in a picker would be
+    # recommending that.
+    "chat": RoleNeeds(tools=True),
     # `mj do` and `/agent`. Tool calling is not optional — a model without it
     # cannot do anything at all here, which is the failure worth preventing at
     # the point of choosing rather than discovering mid-task.

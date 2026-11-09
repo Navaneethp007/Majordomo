@@ -800,6 +800,14 @@ class Completion:
 
     text: str
     finish_reason: str = ""
+    #: Tool calls the reply made, when the caller sent any tools. Empty for the
+    #: nine callers that send none, so their behaviour is unchanged.
+    #:
+    #: Here rather than in a second dataclass beside `Reply`: a chat turn is a
+    #: `Completion` because it needs the continuation stitching and the chat
+    #: fallback leg, and only the *signal* is new. Two shapes for one reply is
+    #: the duplication this class's own docstring is about.
+    tool_calls: tuple = ()
 
     @property
     def truncated(self) -> bool:
@@ -900,6 +908,30 @@ def complete_with_tools(
     raw = _finished_reply(raw, messages, brain, model, payload_extra, fallback)
 
     message = raw.get("message") or {}
+    calls, broken = _parse_tool_calls(message)
+
+    return Reply(
+        text=as_text(message.get("content")),
+        tool_calls=calls,
+        raw=_sendable(message, broken),
+        finish_reason=str(raw.get("finish_reason") or ""),
+    )
+
+
+def _parse_tool_calls(message: dict) -> tuple[list[ToolCall], set[int]]:
+    """The tool calls in one assistant message, and which arguments were broken.
+
+    Shared by the two paths that can receive them -- ``complete_with_tools`` for
+    the agent and ``complete_detailed`` for a chat turn with the hand-off tool.
+    One parser, because a second would eventually disagree about what a
+    malformed argument blob becomes, and ``__malformed__`` is a token
+    ``agent._run_one`` matches on.
+
+    Returns the indexes of the calls whose arguments did not parse as well,
+    because ``_sendable`` needs them to repair the message before it is echoed
+    back. A caller that never echoes the message -- chat stores text turns --
+    can ignore that half.
+    """
     calls: list[ToolCall] = []
     broken: set[int] = set()
     for index, call in enumerate(message.get("tool_calls") or []):
@@ -913,7 +945,27 @@ def complete_with_tools(
             arguments = {"__malformed__": function.get("arguments")}
             broken.add(index)
         if not isinstance(arguments, dict):
-            arguments = {"__malformed__": arguments}
+            # A *second* sentinel, and the distinction is a measured one. This
+            # branch is reached by valid JSON that is simply the wrong shape --
+            # overwhelmingly a bare list, because `git` and `github` each take
+            # one array parameter and a model reasonably reads "the arguments
+            # are a list" as meaning the list *is* the arguments:
+            #
+            #     ["search", "repos", "Navaneethp007"]
+            #
+            # Folded into `__malformed__`, that was answered with "the
+            # arguments were not valid JSON" -- a claim about the payload that
+            # is false, so the model could not act on it. Measured: it gave up
+            # on the `github` tool and spent the next forty steps calling `gh`
+            # through `run_command`, one approval each, skipping the tool's own
+            # refusals. `tools.github`'s comment had already written the rule
+            # this broke: "one message for both sends the model round in
+            # circles trying to fix the wrong thing".
+            #
+            # Still in `broken`: the echoed message carries the same unsendable
+            # arguments string either way, so `_sendable` must repair it
+            # whatever the fault was.
+            arguments = {"__not_object__": arguments}
             broken.add(index)
         calls.append(
             ToolCall(
@@ -922,13 +974,20 @@ def complete_with_tools(
                 arguments=arguments,
             )
         )
+    return calls, broken
 
-    return Reply(
-        text=as_text(message.get("content")),
-        tool_calls=calls,
-        raw=_sendable(message, broken),
-        finish_reason=str(raw.get("finish_reason") or ""),
-    )
+
+def _tool_calls_in(choice: dict) -> tuple:
+    """The tool calls one ``/chat/completions`` choice made, as a tuple.
+
+    A tuple because ``Completion`` is frozen and a list on a frozen dataclass is
+    a mutable default waiting to be shared. The ``broken`` half is dropped: a
+    chat turn never echoes the assistant message back, so there is nothing to
+    repair, and a malformed ``hand_off`` argument surfaces as a hand-off with no
+    task -- which the caller already has to handle.
+    """
+    calls, _broken = _parse_tool_calls(choice.get("message") or {})
+    return tuple(calls)
 
 
 def _sendable(message: dict, broken: set[int]) -> dict:
@@ -1247,7 +1306,10 @@ def _carry_on(conversation: list[dict], text: str) -> list[dict]:
 
 
 def complete_detailed(
-    messages: list[dict], brain: BrainConfig, model: str
+    messages: list[dict],
+    brain: BrainConfig,
+    model: str,
+    tools: list[dict] | None = None,
 ) -> Completion:
     """``complete``, plus whether the answer is all of one — and it stitches.
 
@@ -1276,9 +1338,39 @@ def complete_detailed(
     conversation = list(messages)
     pieces: list[str] = []
     finish = ""
+    calls: tuple = ()
+    extra = {"tools": tools} if tools else {}
 
     for _attempt in range(MAX_CONTINUATIONS + 1):
-        choice = _request(conversation, brain, model, {})
+        try:
+            choice = _request(conversation, brain, model, extra)
+        except LLMError as exc:
+            # A server that rejects the `tools` payload outright used to end the
+            # turn: both legs spent, nothing answered. Measured against the
+            # exact sentence `verify_model`'s own docstring records -- 400
+            # "auto" tool choice requires --enable-auto-tool-choice -- which is
+            # a self-hosted vLLM without that flag, the local setup the README
+            # points at.
+            #
+            # Narrow on purpose. Only 400, which is the provider saying the
+            # request was malformed *as sent*, and only when there were tools to
+            # drop: `not extra` means this already is the retry, so no quota is
+            # ever paid twice for the same leg. Anything else -- 401, 429, a
+            # transport failure -- is not about the tools and is re-raised.
+            #
+            # `_NO_TOOLS` teaches the marker for exactly this request: the model
+            # sees no tools, so the condition it is given matches, and
+            # `classify_reply` picks the hand-off back up.
+            if not extra or exc.status != 400:
+                raise
+            extra = {}
+            choice = _request(conversation, brain, model, extra)
+        # Kept from whichever attempt made them. A reply cut at `max_tokens`
+        # carries no tool calls -- the provider emits them whole or not at all
+        # -- so in practice this is the last attempt, and taking the last
+        # non-empty rather than the last is what makes that an observation
+        # instead of an assumption.
+        calls = _tool_calls_in(choice) or calls
         # `as_text` holds the null rule this comment used to carry, plus the
         # one nobody had written down: see there.
         text = as_text((choice.get("message") or {}).get("content"))
@@ -1292,7 +1384,9 @@ def complete_detailed(
     # `finish` is the *last* one deliberately: if the final piece came back
     # complete the whole thing is complete, and if it is still "length" then
     # continuations ran out and the caller should still say so.
-    return Completion(text="".join(pieces), finish_reason=finish)
+    return Completion(
+        text="".join(pieces), finish_reason=finish, tool_calls=calls
+    )
 
 
 def _roles_using(brain: BrainConfig, model: str) -> list[tuple[str, str, str]]:

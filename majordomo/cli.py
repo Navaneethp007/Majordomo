@@ -808,7 +808,19 @@ def _ask_to_allow(name: str, arguments: dict, offer_always: bool = False) -> str
     options = "[y/N/a]" if offer_always else "[y/N]"
     try:
         return input(f"  allow this? {options} ").strip().lower()
-    except (EOFError, KeyboardInterrupt):
+    except KeyboardInterrupt:
+        # Ctrl+C here is "stop the run", not "refuse this one call". Returning
+        # "n" made them the same keystroke, so the only way to stop an agent
+        # going in circles was to answer every remaining prompt -- fourteen of
+        # twenty-four steps, measured. `tools.StopRun` records the whole of why.
+        #
+        # Raised *before* `Gate` records a decline, so a stopped run does not
+        # leave the gate refusing that call for whatever comes next.
+        safe_print("")
+        raise tools.StopRun from None
+    except EOFError:
+        # Not the same thing: stdin closing is "nobody answered", which is what
+        # no has always meant here.
         safe_print("")
         return "n"
 
@@ -938,6 +950,12 @@ def cmd_do(args) -> None:
     if not args.yes and stdin_is_interactive():
         keep_waiting = _asked_at_the_terminal
 
+    # A question needs somebody to answer it. `--yes` is not the reason to
+    # withhold one -- it means "do not ask permission", and asking which of two
+    # files was meant is not permission -- but a pipe is: there is nobody there,
+    # and `tools.asker` says so rather than hanging on a prompt no one sees.
+    ask_the_user = ask if stdin_is_interactive() else None
+
     if args.yes:
         print(
             "warning: --yes approves every write and command without asking "
@@ -955,6 +973,7 @@ def cmd_do(args) -> None:
             confirm=confirm,
             write=safe_print,
             keep_waiting=keep_waiting,
+            ask=ask_the_user,
         )
     except MissingApiKey as exc:
         # agent.run swallows LLMError so a half-finished task keeps its trail,
@@ -1940,8 +1959,22 @@ def answer_once(config, question: str, *, refresh: bool = True, explain: bool = 
     if explain:
         print(f"context: {ctx.summary()}", file=sys.stderr)
 
+    # The hand-off tool, here too. `mj ask` does not *run* anything -- it
+    # prints the `mj do` line -- but the task it prints comes from the same
+    # signal, and leaving this one on the marker would mean two ways of
+    # proposing work, diverging. `classify_reply` below is still the fallback
+    # for a provider with no tool support, which is why both paths stay.
+    from majordomo import tools as tools_mod
+    from majordomo.llm import complete_detailed
+
     try:
-        reply = complete(messages, config.brain, config.brain.chat_model)
+        completion = complete_detailed(
+            messages,
+            config.brain,
+            config.brain.chat_model,
+            tools=tools_mod.chat_schemas(),
+        )
+        reply = completion.text
     except MissingApiKey as exc:
         print(f"error: {exc}", file=sys.stderr)
         sys.exit(1)
@@ -1951,7 +1984,25 @@ def answer_once(config, question: str, *, refresh: bool = True, explain: bool = 
 
     from majordomo import render as render_mod
 
-    answer = (reply or "").strip() or "(empty response)"
+    # The same rule `session.send` applies, for the same reason and in the same
+    # order: the model is told to say nothing about a hand-off, so empty text
+    # beside a `hand_off` call is correct. Substituting here fed
+    # "(empty response)" into `handoff.kept` below and printed it as the model's
+    # own prose. Asked of `completion.tool_calls` rather than of the parse
+    # further down, because that parse needs `answer` to already exist.
+    # The *task*, not merely the call — which is the same question
+    # `session.send` asks of `pending_handoff`, and asking a cheaper one here
+    # was the third time these two copies disagreed. A `hand_off` with an empty
+    # or malformed task extracts to nothing, so there is no offer, nothing
+    # stored and no reason given: `mj ask` printed a blank line and exited 0.
+    handed_off = any(
+        call.name == tools_mod.HANDOFF_TOOL.name
+        and tools_mod.as_text(call.arguments.get("task")).strip()
+        for call in completion.tool_calls
+    )
+    answer = (reply or "").strip()
+    if not answer and not handed_off:
+        answer = "(empty response)"
 
     # One-shot, so there is nobody to ask — print the command instead of an
     # offer. Anything `/agent` would say here is wrong: there is no chat to stay
@@ -1964,6 +2015,13 @@ def answer_once(config, question: str, *, refresh: bool = True, explain: bool = 
     # stayed wrong, because nothing made them one algorithm. Only the "then
     # what" differs now, and it differs for a reason.
     handoff = prompts.classify_reply(answer, question)
+    for callsite in completion.tool_calls:
+        if callsite.name == tools_mod.HANDOFF_TOOL.name:
+            task = tools_mod.as_text(callsite.arguments.get("task")).strip()
+            if task:
+                handoff = prompts.AgentHandoff(
+                    task=task, leaked=False, kept=answer
+                )
 
     if handoff is not None:
         if handoff.kept:

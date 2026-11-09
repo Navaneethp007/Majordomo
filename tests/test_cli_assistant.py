@@ -13,7 +13,7 @@ from unittest import mock
 import pytest
 
 from majordomo import activity, cli, memory
-from majordomo.llm import LLMError, MissingApiKey
+from majordomo.llm import Completion, LLMError, MissingApiKey
 
 
 def run(*argv):
@@ -250,7 +250,7 @@ def test_ask_sends_context_and_prints_the_reply(capsys):
     run("remember", "Builds for Windows first")
     seed()
 
-    with mock.patch("majordomo.llm.complete", return_value="You built things.") as called:
+    with mock.patch("majordomo.llm.complete_detailed", return_value=Completion(text="You built things.")) as called:
         run("ask", "what", "have", "I", "been", "doing?", "--no-refresh")
 
     messages = called.call_args[0][0]
@@ -263,7 +263,7 @@ def test_ask_sends_context_and_prints_the_reply(capsys):
 
 
 def test_ask_uses_the_chat_model_not_the_fuser():
-    with mock.patch("majordomo.llm.complete", return_value="ok") as called:
+    with mock.patch("majordomo.llm.complete_detailed", return_value=Completion(text="ok")) as called:
         run("ask", "anything", "--no-refresh")
 
     from majordomo import config as config_module
@@ -275,14 +275,14 @@ def test_ask_uses_the_chat_model_not_the_fuser():
 
 def test_ask_works_with_no_context_at_all(capsys):
     """General chat is a byproduct of the same path and must not need context."""
-    with mock.patch("majordomo.llm.complete", return_value="A light roast is milder."):
+    with mock.patch("majordomo.llm.complete_detailed", return_value=Completion(text="A light roast is milder.")):
         run("ask", "difference", "between", "light", "and", "dark", "roast?", "--no-refresh")
 
     assert "milder" in capsys.readouterr().out
 
 
 def test_ask_exits_one_on_a_missing_key(capsys):
-    with mock.patch("majordomo.llm.complete", side_effect=MissingApiKey("set OPENROUTER_API_KEY")):
+    with mock.patch("majordomo.llm.complete_detailed", side_effect=MissingApiKey("set OPENROUTER_API_KEY")):
         with pytest.raises(SystemExit) as exit_info:
             run("ask", "anything", "--no-refresh")
 
@@ -291,7 +291,7 @@ def test_ask_exits_one_on_a_missing_key(capsys):
 
 
 def test_ask_exits_one_on_a_model_failure(capsys):
-    with mock.patch("majordomo.llm.complete", side_effect=LLMError("503")):
+    with mock.patch("majordomo.llm.complete_detailed", side_effect=LLMError("503")):
         with pytest.raises(SystemExit) as exit_info:
             run("ask", "anything", "--no-refresh")
 
@@ -302,7 +302,7 @@ def test_ask_exits_one_on_a_model_failure(capsys):
 def test_ask_refreshes_a_stale_cache_by_default():
     with mock.patch.object(activity, "is_stale", return_value=True), mock.patch.object(
         activity, "refresh", return_value=activity.RefreshResult()
-    ) as refreshed, mock.patch("majordomo.llm.complete", return_value="ok"):
+    ) as refreshed, mock.patch("majordomo.llm.complete_detailed", return_value=Completion(text="ok")):
         run("ask", "anything")
 
     assert refreshed.called
@@ -310,7 +310,7 @@ def test_ask_refreshes_a_stale_cache_by_default():
 
 def test_no_refresh_leaves_the_cache_alone():
     with mock.patch.object(activity, "refresh") as refreshed, mock.patch(
-        "majordomo.llm.complete", return_value="ok"
+        "majordomo.llm.complete_detailed", return_value=Completion(text="ok")
     ):
         run("ask", "anything", "--no-refresh")
 
@@ -319,7 +319,7 @@ def test_no_refresh_leaves_the_cache_alone():
 
 def test_explain_reports_what_was_loaded(capsys):
     run("remember", "Builds for Windows first")
-    with mock.patch("majordomo.llm.complete", return_value="ok"):
+    with mock.patch("majordomo.llm.complete_detailed", return_value=Completion(text="ok")):
         run("ask", "windows", "--no-refresh", "--explain")
 
     assert "memories indexed" in capsys.readouterr().err
@@ -1179,7 +1179,7 @@ def test_do_says_so_when_the_agent_says_nothing(capsys, tmp_path):
 def test_ask_prints_the_command_instead_of_offering(capsys):
     """One-shot, so there is nobody to ask — and a raw marker line is not
     something the user was ever meant to see."""
-    with mock.patch("majordomo.llm.complete", return_value="NEEDS_AGENT: review the repo"):
+    with mock.patch("majordomo.llm.complete_detailed", return_value=Completion(text="NEEDS_AGENT: review the repo")):
         run("ask", "review", "this", "repo", "--no-refresh")
 
     out = capsys.readouterr().out
@@ -1188,7 +1188,7 @@ def test_ask_prints_the_command_instead_of_offering(capsys):
 
 
 def test_ask_replaces_leaked_tool_markup(capsys):
-    with mock.patch("majordomo.llm.complete", return_value="<tool_call>ls -la</tool_call>"):
+    with mock.patch("majordomo.llm.complete_detailed", return_value=Completion(text="<tool_call>ls -la</tool_call>")):
         run("ask", "what", "is", "in", "that", "folder", "--no-refresh")
 
     out = capsys.readouterr().out
@@ -1197,7 +1197,7 @@ def test_ask_replaces_leaked_tool_markup(capsys):
 
 
 def test_ask_leaves_an_ordinary_answer_alone(capsys):
-    with mock.patch("majordomo.llm.complete", return_value="Coffee is a matter of taste."):
+    with mock.patch("majordomo.llm.complete_detailed", return_value=Completion(text="Coffee is a matter of taste.")):
         run("ask", "coffee?", "--no-refresh")
 
     out = capsys.readouterr().out
@@ -1217,7 +1217,8 @@ def test_the_printed_command_can_actually_be_pasted(task, expected, capsys):
     """Interpolated into double quotes, any task containing one broke:
     `mj do "find the "TODO" markers"` is three arguments, not one."""
     with mock.patch(
-        "majordomo.llm.complete", return_value=f"NEEDS_AGENT: {task}"
+        "majordomo.llm.complete_detailed",
+        return_value=Completion(text=f"NEEDS_AGENT: {task}"),
     ):
         run("ask", "do", "it", "--no-refresh")
 
@@ -1227,7 +1228,7 @@ def test_the_printed_command_can_actually_be_pasted(task, expected, capsys):
 def test_ask_does_not_advertise_a_chat_it_is_not_in(capsys):
     """NO_TOOLS_HERE used to say "without leaving this chat" — but `mj ask` is
     one-shot, and two different instructions in one output is worse than none."""
-    with mock.patch("majordomo.llm.complete", return_value="<tool_call>ls</tool_call>"):
+    with mock.patch("majordomo.llm.complete_detailed", return_value=Completion(text="<tool_call>ls</tool_call>")):
         run("ask", "what", "is", "in", "there", "--no-refresh")
 
     out = capsys.readouterr().out
@@ -1237,7 +1238,7 @@ def test_ask_does_not_advertise_a_chat_it_is_not_in(capsys):
 
 def test_ask_keeps_the_prose_that_came_with_a_leaked_block(capsys):
     reply = "Here is what I can tell you.\n\n<tool_call>ls</tool_call>"
-    with mock.patch("majordomo.llm.complete", return_value=reply):
+    with mock.patch("majordomo.llm.complete_detailed", return_value=Completion(text=reply)):
         run("ask", "look", "--no-refresh")
 
     out = capsys.readouterr().out
@@ -1298,12 +1299,13 @@ def test_do_prefers_a_real_answer_over_a_salvaged_result(capsys, tmp_path):
 
 def test_the_quoting_caveat_appears_only_when_it_applies(capsys):
     """A caveat on every command would be ignored by the time it mattered."""
-    with mock.patch("majordomo.llm.complete", return_value="NEEDS_AGENT: plain task"):
+    with mock.patch("majordomo.llm.complete_detailed", return_value=Completion(text="NEEDS_AGENT: plain task")):
         run("ask", "do", "it", "--no-refresh")
     assert "cmd.exe" not in capsys.readouterr().out
 
     with mock.patch(
-        "majordomo.llm.complete", return_value='NEEDS_AGENT: find the "TODO" markers'
+        "majordomo.llm.complete_detailed",
+        return_value=Completion(text='NEEDS_AGENT: find the "TODO" markers'),
     ):
         run("ask", "do", "it", "--no-refresh")
     assert "cmd.exe" in capsys.readouterr().out
@@ -1353,7 +1355,7 @@ def test_ask_keeps_prose_written_before_the_marker(capsys):
     """Fixed in chat.py a round earlier; cli.py never used strip_needs_agent,
     so the two paths disagreed in the same way a second time."""
     reply = "Here is some context.\n\nNEEDS_AGENT: list the api folder"
-    with mock.patch("majordomo.llm.complete", return_value=reply):
+    with mock.patch("majordomo.llm.complete_detailed", return_value=Completion(text=reply)):
         run("ask", "look", "--no-refresh")
 
     out = capsys.readouterr().out
@@ -1972,3 +1974,115 @@ def test_the_bare_message_does_not_promise_to_verify_the_row_enter_lands_on(
     out = capsys.readouterr().out
     assert "any model you change to is tried once" in out
     assert "whichever you pick" not in out
+
+
+def test_ctrl_c_at_the_gate_is_not_a_decline(monkeypatch):
+    """The production half of this, and the test that was missing.
+
+    `_ask_to_allow` caught `KeyboardInterrupt` and returned "n", so Ctrl+C at
+    `allow this? [y/N]` was byte-for-byte identical to typing no: one call
+    refused, the key remembered in `Gate._declined`, and the loop straight on to
+    the next tool call. Fourteen of twenty-four steps went that way in one
+    measured run.
+
+    Asserted through `Gate` rather than by raising `StopRun` from a test's own
+    `confirm` -- which is how the first version of this test managed to pass
+    with the change reverted, since it never reached this module at all.
+    """
+    from majordomo import tools
+
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True, raising=False)
+
+    def interrupted(_prompt):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("builtins.input", interrupted)
+    gate = cli.Gate()
+
+    with pytest.raises(tools.StopRun):
+        gate("write_file", {"path": "x.txt", "content": "hi"})
+
+
+def test_a_stopped_run_does_not_poison_the_gate(monkeypatch):
+    """The raise happens inside `_ask_to_allow`, before `Gate` records anything,
+    so the call it refused is not remembered as declined. Otherwise stopping one
+    run would silently refuse that call for the rest of the session."""
+    from majordomo import tools
+
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True, raising=False)
+    answers = iter(["y"])
+
+    def once_interrupted(_prompt):
+        if not hasattr(once_interrupted, "done"):
+            once_interrupted.done = True
+            raise KeyboardInterrupt
+        return next(answers)
+
+    monkeypatch.setattr("builtins.input", once_interrupted)
+    gate = cli.Gate()
+    arguments = {"path": "x.txt", "content": "hi"}
+
+    with pytest.raises(tools.StopRun):
+        gate("write_file", arguments)
+
+    # The identical call, asked again: it must reach a prompt rather than be
+    # auto-declined out of `_declined`.
+    assert gate("write_file", arguments) is True
+
+
+def test_stdin_closing_at_the_gate_is_still_a_no(monkeypatch):
+    """`EOFError` is not the same thing as a person deciding to stop. Nobody
+    answered, which is what no has always meant here -- and treating it as a
+    stop would end a run because a pipe ran dry."""
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True, raising=False)
+
+    def closed(_prompt):
+        raise EOFError
+
+    monkeypatch.setattr("builtins.input", closed)
+
+    assert cli.confirm_action("write_file", {"path": "x.txt", "content": "hi"}) is False
+
+
+def test_ask_does_not_print_an_empty_response_over_a_handoff(capsys):
+    """`session.send`'s defect, in the sibling that had its own copy. The model
+    is told to say nothing about a hand-off, so empty text beside a `hand_off`
+    call is correct -- and the substitution fed "(empty response)" into
+    `handoff.kept`, which printed it as the model's own prose above the
+    `mj do` line."""
+    from majordomo.llm import ToolCall
+
+    seed()
+    completion = Completion(
+        text="",
+        tool_calls=(ToolCall(id="h1", name="hand_off", arguments={"task": "read api/"}),),
+    )
+
+    with mock.patch("majordomo.llm.complete_detailed", return_value=completion):
+        run("ask", "look", "in", "api", "--no-refresh")
+
+    out = capsys.readouterr().out
+    assert "(empty response)" not in out
+    assert "read api/" in out, "the task still reaches the mj do line"
+
+
+def test_ask_still_says_something_when_a_handoff_carries_no_task(capsys):
+    """**The two guards asked different questions, and that is the third time
+    these copies have disagreed.** `session.send` tests `pending_handoff` -- the
+    extracted *task*; this one tested only whether a `hand_off` call was
+    present. They diverge on exactly the case `send`'s comment anticipates: an
+    empty or malformed task, where nothing is stored, nothing is offered and no
+    reason is given, so `mj ask` printed a blank line and exited 0."""
+    from majordomo.llm import ToolCall
+
+    seed()
+    for arguments in ({"task": "   "}, {"__malformed__": "[]"}):
+        completion = Completion(
+            text="",
+            tool_calls=(ToolCall(id="h1", name="hand_off", arguments=arguments),),
+        )
+
+        with mock.patch("majordomo.llm.complete_detailed", return_value=completion):
+            run("ask", "look", "in", "api", "--no-refresh")
+
+        assert "(empty response)" in capsys.readouterr().out, arguments

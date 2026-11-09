@@ -65,16 +65,17 @@ Inside the session:
 | `/read PATH` | hand it a document — text, PDF or Word — to talk about |
 | `/remember` | propose what from this conversation is worth keeping |
 | `/agent TASK` | put the agent to work without leaving the conversation |
-| `/continue` | run the last hand-off again, from wherever the agent stopped |
+| `/continue` | pick the last agent run up from where it stopped, with everything it had read still in context. Typing `continue` on its own does the same thing once a run has stopped |
 | `/directory [PATH]` | where the agent works; with no path it just tells you |
 | `/forget` | delete a saved conversation for good |
 | `/build NAME` | scaffold a repo from this conversation |
 | `/voice` | dictate your next message — **Ctrl+N** does this any time |
 | `/help` | the list |
 
-Chat itself has no tools. `/read` is the one thing that reaches the disk, and what it
-reads is fenced as material to discuss rather than instructions to follow; credential
-files are refused.
+Chat cannot touch your files. It has exactly one tool, which *proposes* a task for the
+agent — you are always asked before anything runs. `/read` is the one thing that reaches
+the disk, and what it reads is fenced as material to discuss rather than instructions to
+follow; credential files are refused.
 
 ## Commands
 
@@ -107,19 +108,35 @@ mj sessions               list live / idle / blocked coding sessions
 
 ## What the agent may do
 
-Nine tools: read, list, grep, write, edit, delete, run a command, **git**, and **GitHub**
-via the `gh` CLI. So `mj do "commit this"` and `mj do "open a PR for this branch"` work.
+Eleven tools: read, list, grep, write, edit, delete, run a command, **git**, **GitHub** via
+the `gh` CLI, one for **asking you a question** when it is stuck on something only you
+can settle, and one that reports **what machine it is on**. So `mj do "commit this"` and
+`mj do "open a PR for this branch"` work.
 
 | | |
 |---|---|
-| runs freely | read, list, grep · `git status`, `log`, `diff --stat` · `gh pr view`, `pr list`, `issue view` |
+| runs freely | read, list, grep, ask you a question, system info · `git status`, `log`, `diff --stat` · `gh repo view`, `repo list`, `pr view`, `pr list`, `issue view` |
 | shown and confirmed | write, edit, delete, any shell command · `git commit`, `add`, `checkout`, `push` · git commands that print file contents. Answer `a` and that *program* needs no further approval this task |
 | asked about again | any command past `brain.agent_command_timeout` (120s) — it is still running while you decide |
-| stopped on a budget | any task past `brain.agent_max_steps` (24 model calls) |
-| refused outright | credential files · force-pushing · `gh auth`, `gh secret` · a command that only lists, which `list_files` does for free · a write that could not apply, before you are asked about it |
+| stopped on a budget | any task past `brain.agent_max_steps` (24 model calls) — or sooner, if four steps in a row change nothing and learn nothing |
+| refused outright | credential files · force-pushing · `gh auth`, `gh secret` · a command that only lists, which `list_files` does for free · a command that runs `git` or `gh`, which their own tools do without a shell and without asking for reads · a write that could not apply, before you are asked about it |
 
-Paths stay confined to the directory you launched from. `--yes` approves every local write
-without asking, and still refuses to post to GitHub when stdin is not a terminal.
+Those last two refusals are **redirects, not boundaries**. `git.exe` counts as `git`, but
+`cmd /c dir`, `./git status` and `powershell gh ...` reach the same places and are not
+caught; what the refusal buys is
+that the obvious spelling stops costing you an approval, and that the agent is pointed at
+the tool rather than left guessing at a shell.
+
+**Ctrl+C means two different things, at two prompts.** At `allow this? [y/N]` it stops the
+whole run — the report and everything the run did are still shown, and you are back in the
+conversation. At `still running after 120s - keep waiting?` it stops only that command,
+keeps what it printed, and the run carries on.
+
+The file tools stay confined to the directory you launched from. A shell command runs
+*in* that directory but is not otherwise confined: `run_command` sets the working
+directory and does not inspect the paths inside the command, so a command naming an
+absolute path elsewhere will reach it. `--yes` approves every local write without asking,
+and still refuses to post to GitHub when stdin is not a terminal.
 
 ## Configuration
 
@@ -157,7 +174,7 @@ There are seven model roles, because they want different things:
 | `worker_model` | compress one source's raw payload |
 | `fuser_model` | write the four spoken sentences |
 | `reducer_model` | handle a payload too big for the worker |
-| `chat_model` | `mj ask`, `mj chat` |
+| `chat_model` | `mj ask`, `mj chat`. Wants tool calling, for the hand-off — a model without it still works, by a plainer route |
 | `agent_model` | `mj do`, `/agent`. Empty reuses `chat_model` |
 | `fallback_model` | tried once when a role's model fails |
 | `agent_fallback_model` | the same, for the agent only |

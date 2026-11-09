@@ -23,6 +23,7 @@ you want. Aborting on a "no" teaches nothing and loses the work so far.
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+from datetime import date
 from pathlib import Path
 
 from majordomo import limits, tools
@@ -38,6 +39,127 @@ from majordomo.markers import (  # noqa: F401
 
 #: How many model calls one task may take before we stop and report.
 MAX_TURNS = 24
+
+#: Why a run ended when the user pressed Ctrl+C at a prompt, or while the model
+#: was thinking.
+#:
+#: Phrased as a plain fact and **not** as advice, unlike the step-cap reason
+#: beside it. The cap has to guess why it was reached — "too large, or going in
+#: circles" — because nobody told it. This one was told, and a stop reason that
+#: explains a decision back to the person who made it is noise.
+#:
+#: It still goes through `stopped_because`, so `chat.run_agent` stores the
+#: report and the trail exactly as it does for every other ending. That is the
+#: whole point: the run stops *and* everything it did is kept. See
+#: `tools.StopRun` for the measured failure of the other arrangement.
+STOPPED_BY_HAND = "you stopped it"
+
+#: The tool result standing in for a call that never ran, when a run is stopped
+#: part-way through a batch.
+STOPPED_UNRUN = "The user stopped the run before this call was made."
+
+#: How many useless steps in a row before the run is called off.
+#:
+#: A guess, labelled one the way ``_BROWSING_LIMIT`` and ``_WRAP_UP_AT`` label
+#: themselves. **Four**, because a batch of three tool calls can legitimately
+#: all fail at once and a model that then reads the errors and recovers is
+#: working normally.
+#:
+#: Measured against the run this exists for: fourteen consecutive
+#: ``declined already — not asking again`` steps, which would now end at four.
+#: And against the round before it: two identical failures plus the refusal of
+#: the third is three, so an ``edit_file`` loop that used to run to eight ends
+#: at four even when the model ignores every message it is given.
+_STUCK_AT = 4
+
+#: Why a run ended because nothing it did was getting anywhere.
+#:
+#: Names the last thing attempted, because "it is going in circles" without
+#: saying around what is the step cap's weakness: that message has to guess,
+#: and this one knows.
+STUCK = (
+    "stopped after {count} steps in a row that changed nothing and learned "
+    "nothing — the last was {subject}"
+)
+
+
+def _is_unproductive(step: Step, earlier: list[Step]) -> bool:
+    """Did this step neither change anything nor learn anything?
+
+    Three ways, and each one is a definition this module already owns rather
+    than a new one:
+
+    - **Declined.** ``approved is False``, built at the gate. A decline costs
+      the model nothing and tells it nothing it did not already know, and the
+      measured run spent fourteen steps on them.
+    - **An ``ERROR`` result.** Scoped exactly as ``_already_failed`` scopes it,
+      so ``run_command``'s ``exit code 3`` is **productive**: a failing build or
+      test is information, and killing a run for finding it out would stop real
+      work. That distinction is the sharpest thing in this function.
+    - **A byte-identical repeat.** The triple ``_note_if_repeated`` defines --
+      same tool, same arguments, same result -- so there is one rule in this
+      module about what "the same call" means rather than two.
+
+    Asked **before** the notes are appended to ``step.result``, because
+    ``_note_if_repeated`` mutates it: a step compared after that mutation never
+    matches the earlier one it is a repeat of.
+    """
+    if not step.approved:
+        return True
+    if step.result.startswith("ERROR"):
+        return True
+    return any(
+        step.name == before.name
+        and step.arguments == before.arguments
+        and step.result == before.result
+        and step.result.strip()
+        for before in earlier
+    )
+
+
+def _finish(outcome: Outcome, messages: list[dict], notes: str) -> Outcome:
+    """Attach the conversation to the outcome and return it. Every exit uses it.
+
+    A function rather than two lines before each ``return``, because there are
+    six ways out of ``run`` and the one that forgets is the one that produces a
+    run nobody can continue -- a failure that surfaces on the *next* command, as
+    a resume that silently starts over.
+
+    Copied, not referenced: ``compact`` rewrites ``messages`` in place with a
+    slice assignment, and an ``Outcome`` already handed to a caller must not
+    change underneath it.
+    """
+    outcome.messages = list(messages)
+    outcome.notes = notes
+    return outcome
+
+
+def _close_unrun(messages: list[dict], unrun) -> None:
+    """Give every un-run call in a stopped batch a tool result. Mutates ``messages``.
+
+    ── WHY A STOPPED RUN STILL HAS TO ANSWER ITSELF ─────────────────────────
+    One reply can carry several tool calls, and the provider requires a ``tool``
+    message for **every** ``tool_call`` in the assistant message echoed back to
+    it. Stopping half way through a batch of three leaves an assistant message
+    with three calls and one result — a message list that is already invalid,
+    and that cannot be sent again.
+
+    That costs nothing today, because the list dies with the call. It is fatal
+    the moment a stopped run is saved and resumed, which is exactly what a stop
+    is for. Written now rather than later because the damage would appear in the
+    resume and the cause would be here.
+
+    The content says the user stopped rather than naming an error, because that
+    is what happened and the next run reads these results as fact.
+    """
+    for call in unrun:
+        messages.append(
+            {
+                "role": "tool",
+                "tool_call_id": call.id,
+                "content": STOPPED_UNRUN,
+            }
+        )
 
 #: Fence around the conversation a task came out of, when there was one.
 #:
@@ -174,10 +296,18 @@ SYSTEM = (
     "ask permission even for `git status`. Pass their arguments as a list: "
     "[\"log\", \"--oneline\", \"-5\"].\n\n"
     "Do not guess an identifier you were not given. If you need a repository's "
-    "owner, or an issue number, find it with the github tool — "
-    "[\"search\", \"repos\", \"<name>\"] — or stop and ask. A plausible guess "
-    "that turns out to be somebody else's repository wastes the turn and "
-    "reports on the wrong thing.\n\n"
+    "owner, or an issue number, find it with the github tool — or stop and ask. "
+    "A plausible guess that turns out to be somebody else's repository wastes "
+    "the turn and reports on the wrong thing.\n\n"
+    "To find out what a person has, **list their repositories** — "
+    "[\"repo\", \"list\", \"<user>\"] — which is a free read. "
+    "[\"search\", \"repos\", \"<name>\"] is for a different question: finding "
+    "the owner of a repository whose name you already know. It matches text "
+    "rather than ownership and **cannot see private repositories**, so a thin "
+    "result from it tells you nothing about what exists. Do not answer it by "
+    "searching more widely: a search for a project's name finds other people's "
+    "projects with that name, and reporting on those is worse than reporting "
+    "nothing.\n\n"
     "Three things can happen when you call a tool, and they need different "
     "responses:\n"
     "- It runs. Reading is free — files, listings, searches, git status, git "
@@ -193,6 +323,12 @@ SYSTEM = (
     "and why it needs them. One exception, and it is narrow: when the result says a *free* tool returns the same thing - list_files, read_file or grep - that is a redirect rather than a wall, so use that tool and carry on. A refusal that points at a tool which still has to ask the user is not in that group: it is telling you what the user would have to approve, not offering you a way round them.\n\n"
     "A tool result beginning with ERROR is information, not a dead end. Read it "
     "and adjust.\n\n"
+    "If you are blocked on something only the user can settle — which of two "
+    "files they meant, where a project should go, which approach to take — use "
+    "ask_user and act on the answer. Do not guess, and do not work around it: "
+    "one run spent fifteen steps inventing parameters and shell spellings to "
+    "avoid asking a question it could have asked in one. This is not for "
+    "permission to act; writes and commands are already shown and confirmed.\n\n"
     f"If the message contains a block between {BACKGROUND_OPEN} and "
     f"{BACKGROUND_CLOSE}, that is the conversation the task came out of. Use it "
     "to understand what is being asked — names, decisions, which file was meant. "
@@ -221,6 +357,23 @@ class Step:
     #: unknown-tool and ``__malformed__`` steps, which have no ``Tool`` behind
     #: them.
     gated: bool = False
+    #: Prepended to the result when it is sent to the model, and nowhere else.
+    #:
+    #: Every other note in this module — ``_note_if_repeated``,
+    #: ``_note_if_browsing``, ``_note_if_stuck``, ``_note_if_running_out`` —
+    #: *appends* to ``step.result``, which is safe. This one has to lead (it
+    #: explains arguments the model is about to see echoed differently from how
+    #: it sent them), and prepending moves the prefix: five places here test
+    #: ``result.startswith("ERROR")`` — ``_is_unproductive``, ``_already_failed``,
+    #: ``_churning``, ``last_result`` and ``digest`` — so a repaired call that
+    #: then failed read as a success in all five. ``digest`` was the serious
+    #: one: it filed the step under ``ran:``, a claim that the command ran,
+    #: written for a run where nothing did — and the digest reaches the next run
+    #: through ``agent_briefing`` as fact.
+    #:
+    #: So the note lives beside the result rather than inside it, and only the
+    #: one consumer the note is *for* reads it.
+    note: str = ""
 
 
 @dataclass
@@ -276,6 +429,40 @@ class Outcome:
     #: Over the threshold with nothing foldable. Not a failure, and reported
     #: differently — see ``NothingToFold``.
     nothing_to_fold: bool = False
+    #: The run *answered* and the answer was severed at the reply length limit.
+    #:
+    #: A ``stopped_because`` that is not a stopped run, which is why it needs a
+    #: field of its own. Every other reason means the loop was interrupted with
+    #: work outstanding, and ``chat.run_agent`` saves those to be resumed. This
+    #: one means the work is done and the *report* is short, so the two
+    #: instructions printed next to each other contradicted themselves:
+    #:
+    #:     (the agent stopped: the answer was cut off ... - ask for the rest)
+    #:       press `continue` to pick it up from where it stopped
+    #:
+    #: and `continue` there resumed the tool conversation rather than asking for
+    #: the rest of the answer. Read here rather than matched out of
+    #: ``stopped_because``: that string is prose for a person, and branching on
+    #: it is the defect shape this project has fixed three times.
+    answer_cut_off: bool = False
+    #: The conversation this run had with the model, for a caller that means to
+    #: save it. Empty until the run ends.
+    #:
+    #: ── WHY IT IS HERE AND WAS NOT BEFORE ────────────────────────────────
+    #: It was a local of ``run`` and died with the call, so a stopped run
+    #: reached the next one as ``digest``'s summary. That summary is accurate
+    #: and is not the same thing as having read the files: measured, a continued
+    #: run re-read twelve of them to re-learn what the first already knew.
+    #:
+    #: Set once, on the way out, by ``_finish`` — not appended to as the run
+    #: goes. An ``Outcome`` is handed to ``agent_report``, ``digest`` and
+    #: ``last_result``, and none of them should ever be able to see a half-run.
+    #:
+    #: ``steps`` remains the thing to read for *what happened*. This is the raw
+    #: transport, for resuming and nothing else.
+    messages: list[dict] = field(default_factory=list)
+    #: The folded notes that go with ``messages``, for the same caller.
+    notes: str = ""
 
     @property
     def changed_anything(self) -> bool:
@@ -358,6 +545,15 @@ _VERBS = {
     "run_command": "ran",
     "git": "ran",
     "github": "ran",
+    # Its own verb, and not folded into "ran". A question the user answered is
+    # the one thing in a trail that the *user* contributed, and a next run that
+    # cannot see it would ask the same question again -- which is the whole
+    # failure `ask_user` exists to stop, reintroduced one layer along.
+    "ask_user": "asked",
+    # "read", with the three other reads: it answers a question about the
+    # machine and changes nothing, and a run that checks the disk twice should
+    # read as browsing rather than as having done something.
+    "system_info": "read",
 }
 
 
@@ -399,6 +595,17 @@ def _subject_text(step: Step) -> str:
         return f"{arguments.get('pattern')!r} in {where}"
     if step.name == "list_files":
         return str(arguments.get("directory") or ".")
+    if step.name == "ask_user":
+        # The question *and* the answer, which is the only subject in here that
+        # needs both: "asked: where should this go" tells the next run nothing,
+        # and the answer alone does not say what it answered.
+        question = tools.as_text(arguments.get("question")).strip()
+        return f"{question} -> {step.result.strip()}" if question else step.result
+    if step.name == "system_info":
+        # No arguments, so the fallback below rendered it as "?" -- a read of
+        # nothing. Named instead, because "read: ?" in a trail is the kind of
+        # line that makes the next run look it up again.
+        return "this machine"
     subject = str(arguments.get("path") or "?")
     if step.name == "read_file":
         subject += tools._window_label(arguments)
@@ -471,9 +678,25 @@ def digest(outcome) -> str:
         if subject not in seen:
             seen.append(subject)
 
+    # Instrumentation, not a rule, and placed in the `asked` slot rather than
+    # appended so the trail keeps one ordering. `ask_user` shipped with a
+    # channel to the user, a paragraph in SYSTEM pointing at it and a note
+    # appended the moment a run starts going nowhere -- and across three
+    # measured runs and 43 steps the model never once used it, not even when
+    # the obvious question ("is that the right handle?") would have ended the
+    # task in one step.
+    #
+    # Three runs is not a sample, and the last rounds showed prompt rules do not
+    # move this, so the answer is to *count* rather than to patch again: a run
+    # that failed without asking says so, in the one place both the user and the
+    # next run read. Read off the steps rather than from `asker`'s own counter,
+    # which stays a closure the model cannot reach.
+    if outcome.stopped_because and not groups.get("asked"):
+        groups["asked"] = ["nothing — it did not use ask_user"]
+
     lines = [
         _digest_line(verb, groups[verb])
-        for verb in ("read", "wrote", "edited", "deleted", "ran", "tried")
+        for verb in ("read", "wrote", "edited", "deleted", "ran", "asked", "tried")
         if groups.get(verb)
     ]
     if failures:
@@ -663,6 +886,9 @@ def run(
     max_turns: int | None = None,
     keep_waiting=None,
     background: str = "",
+    ask=None,
+    resume_from: list[dict] | None = None,
+    resume_notes: str = "",
 ) -> Outcome:
     """Work on ``task`` until the model is done, the cap is hit, or it fails.
 
@@ -681,6 +907,19 @@ def run(
             capped by ``chat.agent_briefing``. Empty for ``mj do``, which has no
             conversation — and then the seed is byte-identical to what it was
             before this existed.
+        ask: called as ``ask(prompt)`` when the model uses ``ask_user``, and the
+            answer becomes that step's result. ``None`` -- the default, and what
+            every headless caller gets -- makes the tool say there is nobody to
+            ask. ``keep_waiting``'s convention exactly, and the shape is
+            ``chat.Terminal.ask``'s, so a terminal can be handed straight in.
+        resume_from: a stopped run's message list, from ``session.load_run``.
+            The conversation is inherited whole, so the model still has every
+            tool result it read -- which is the difference between continuing
+            and starting again with a summary. ``None`` builds a fresh seed, as
+            every run did before this existed.
+        resume_notes: the folded notes that went with ``resume_from``. Carried
+            because ``compact`` accumulates into them, and a resume that
+            restarted them at "" would summarise a summary.
 
     ``background`` is last in the signature rather than next to ``task``, which
     is where it belongs by meaning. Callers pass ``root`` and ``task``
@@ -742,10 +981,20 @@ def run(
         "run_command": tools.command_runner(
             config.brain.agent_command_timeout, keep_waiting
         ),
+        # Same arrangement, same reason, and it also owns this run's question
+        # count -- which is why it is built here and not once at import.
+        "ask_user": tools.asker(ask),
     }
     seed_head = (
         f"Project directory: {project}\n"
-        f"run_command runs: {shell} - use its syntax, and no other shell's\n\n"
+        f"run_command runs: {shell} - use its syntax, and no other shell's\n"
+        # Cheap here in a way it is not in the chat prefix: a run's seed is
+        # rebuilt every run and never cached across them, so there is nothing
+        # for a changing line to invalidate. `prompts._TODAY` has the arithmetic
+        # for the side where it is not cheap. Worth stating because a model with
+        # no date reads a file's mtime, a changelog or a copyright year as
+        # current, and this is the module that reads files.
+        f"Today's date: {date.today().strftime('%d %B %Y')}\n\n"
     )
     if project_files:
         # Before the fence and the task, so the task stays last where recency
@@ -782,6 +1031,55 @@ def run(
     #: them into the seed, and this is the only expression that assembles the
     #: two — so `TASK_SUMMARY_MARKER` is written in one place and read in none.
     notes = ""
+
+    if resume_from:
+        # Everything above still ran, and that is deliberate: `project`,
+        # `handlers`, `shell` and the step budget are this run's, not the
+        # stopped one's, so a resume picks up the current config and the
+        # directory it is given now. Only the conversation is inherited.
+        messages = [dict(message) for message in resume_from]
+        notes = resume_notes
+        # `seed_message` is held by identity -- `compact` mutates it in place
+        # at the bottom of the fold -- and a JSON round-trip through
+        # `session.save_run` breaks that. Re-found here, by position, which is
+        # the one place in this module where an index is the honest answer:
+        # `run` built that list two lines above and put the seed second.
+        # `_groups` still classifies by role, so nothing downstream depends on
+        # this.
+        if len(messages) > 1 and messages[1].get("role") == "user":
+            seed_message = messages[1]
+            # Rebuilt, not inherited. The comment above says the directory is
+            # this run's and only the conversation comes from the stopped one --
+            # correct about the intent, and the conversation *contains the
+            # claim*: the seed's first line is `Project directory: ...`, so a
+            # run resumed somewhere else was told it was still where it stopped.
+            # `resolve` still confines every tool to the real root, so nothing
+            # escaped; the model simply built paths for a directory it was not
+            # in and collected refusals it could not explain. Reachable through
+            # two things shipped in the same round as the resume: `/directory`,
+            # and the disagreement re-ask firing on the saved task.
+            #
+            # Assembled exactly as the fold below assembles it, and that is the
+            # only reason this is safe: `seed_head` is already this run's task,
+            # directory, shell and map, and `notes` is what the stopped run had
+            # folded. One expression, two call sites, `TASK_SUMMARY_MARKER`
+            # still written in one place.
+            seed_message["content"] = (
+                f"{seed_head}\n\n{TASK_SUMMARY_MARKER}\n{notes}"
+                if notes
+                else seed_head
+            )
+
+    #: Useless steps in a row, for `_STUCK_AT`. Outside the loop because a
+    #: model that sends one doomed call per turn is the same loop as one that
+    #: sends four in a batch, and a per-turn counter would never see it.
+    stuck = 0
+
+    #: Whether the ask nudge has already been spent, for `_note_if_stuck`.
+    #:
+    #: Beside `stuck` and *not* reset with it: `stuck` is about this patch, this
+    #: is about the run. Without it a run that got stuck twice was nudged twice.
+    nudged = False
 
     # `None` rather than `MAX_TURNS` as the default, so a caller that passes
     # nothing gets the configured value and a test that passes a number is
@@ -848,6 +1146,13 @@ def run(
 
         try:
             reply = complete_with_tools(messages, config.brain, model, schemas)
+        except KeyboardInterrupt:
+            # Ctrl+C while the model is thinking. Nothing is half-done -- no
+            # tool call has been made and `messages` is exactly as the last
+            # completed step left it -- so this is the cheapest possible place
+            # to stop, and the trail is already complete.
+            outcome.stopped_because = STOPPED_BY_HAND
+            return _finish(outcome, messages, notes)
         except LLMError as exc:
             outcome.stopped_because = f"the model call failed: {exc.headline}"
             # `exc.headline` is a field the raising site set, not
@@ -857,7 +1162,7 @@ def run(
             # message is composed in some new way.
             detail = str(exc)
             outcome.stopped_detail = detail if detail != exc.headline else ""
-            return outcome
+            return _finish(outcome, messages, notes)
 
         if not reply.tool_calls:
             outcome.answer = reply.text.strip()
@@ -894,7 +1199,8 @@ def run(
                     "the answer was cut off at the reply length limit"
                     " - ask for the rest"
                 )
-            return outcome
+                outcome.answer_cut_off = True
+            return _finish(outcome, messages, notes)
 
         # Any prose alongside tool calls is the model narrating its plan. Worth
         # showing — it is the only window into why it is doing what it does.
@@ -904,11 +1210,40 @@ def run(
         messages.append(reply.raw)
 
         for index, call in enumerate(reply.tool_calls):
-            step = _run_one(
-                call, project, confirm, write, handlers, earlier=outcome.steps
-            )
+            try:
+                step = _run_one(
+                    call, project, confirm, write, handlers, earlier=outcome.steps
+                )
+            except tools.StopRun:
+                # Ctrl+C at the gate. The run ends here and everything it did is
+                # still reported -- the half of this that `tools.StopRun`
+                # explains, because letting the interrupt through once cost a
+                # run its outcome, its report and both turns.
+                _close_unrun(messages, reply.tool_calls[index:])
+                outcome.stopped_because = STOPPED_BY_HAND
+                return _finish(outcome, messages, notes)
+
+            # Counted here, before the notes below mutate `step.result`.
+            # Consecutive rather than cumulative: a run that fails twice,
+            # recovers and goes on to finish is working, and a total would end
+            # it. Any step that got somewhere puts this back to zero.
+            stuck = stuck + 1 if _is_unproductive(step, outcome.steps) else 0
+
             _note_if_repeated(step, outcome.steps)
             _note_if_browsing(step, outcome.steps)
+            # Guarded here rather than passed in as part of `asked`, which was
+            # the first spelling and was dead code: `nudged or _note_if_stuck(…)`
+            # short-circuits, so the argument could never be read as True. One
+            # statement that says the rule -- once per run -- is better than two
+            # that each half-say it. See `_note_if_stuck`.
+            if not nudged:
+                nudged = _note_if_stuck(
+                    step,
+                    stuck,
+                    asked=any(
+                        earlier.name == "ask_user" for earlier in outcome.steps
+                    ),
+                )
             # Last of the batch only, so one turn carries one copy. `turn + 1`
             # rather than `outcome.turns_used` so this does not depend on the
             # order of two assignments in the same loop body.
@@ -919,15 +1254,26 @@ def run(
                 {
                     "role": "tool",
                     "tool_call_id": call.id,
-                    "content": step.result,
+                    # The one place `note` is read: the model is who it is for.
+                    "content": step.note + step.result,
                 }
             )
+
+            if stuck >= _STUCK_AT:
+                # After the step is recorded, so the trail ends with the thing
+                # that was being attempted rather than one step short of it.
+                _close_unrun(messages, reply.tool_calls[index + 1 :])
+                outcome.stopped_because = STUCK.format(
+                    count=stuck,
+                    subject=tools.describe_call(step.name, step.arguments),
+                )
+                return _finish(outcome, messages, notes)
 
     outcome.stopped_because = (
         f"reached the {steps_allowed}-step limit without finishing — the "
         f"task may be too large, or it may be going in circles"
     )
-    return outcome
+    return _finish(outcome, messages, notes)
 
 
 #: Appended when a call returns exactly what the same call returned before.
@@ -1029,6 +1375,63 @@ def _already_failed(call, earlier: list[Step]) -> str:
     if spent < _RETRY_LIMIT:
         return ""
     return ALREADY_FAILED.format(spent=spent)
+
+
+#: Refused when a path is about to be written for the second time with a delete
+#: in between.
+CHURNING = (
+    "ERROR: this run already created {path} and then deleted it, so writing it "
+    "again repeats a cycle rather than making progress. Whatever made the "
+    "delete look necessary will still be true. Say what you are stuck on, or "
+    "write the files you actually want underneath it — write_file creates "
+    "parent directories."
+)
+
+
+def _churning(call, earlier: list[Step]) -> str:
+    """Why this write is refused as part of a create/delete cycle, or "".
+
+    ── THE CASE ``_already_failed`` CANNOT SEE ──────────────────────────────
+    Measured, four approvals in one run::
+
+        write portfolio (0 chars)       allow this? [y/N] y
+        write portfolio/package.json    allow this? [y/N] y   -> WinError 183
+        delete portfolio                allow this? [y/N] y
+        write portfolio (0 chars)       allow this? [y/N] y
+        ...
+
+    Every one of those *succeeded*, so ``_already_failed`` -- which counts
+    ``ERROR`` results -- had nothing to count, and ``_note_if_repeated`` could
+    only append a sentence, which was ignored. **A cycle of successful calls is
+    a loop that every existing guard is blind to**, because each guard asks
+    whether one call worked rather than whether the run is going anywhere.
+
+    Part 5a removes the cause of this particular cycle. This is the general
+    half, and it is kept because the cause was a missing tool improvised with
+    another one, and that has now happened twice with two different tools.
+
+    Narrow deliberately: the *same* path, written, then deleted, then written
+    again. Not "a path written twice" -- rewriting a file you just wrote is
+    ordinary work, and a delete between the two is what makes it a cycle rather
+    than an edit. Arguments arrive canonicalised by ``canonical_paths`` in
+    ``_run_one``, so the three paths compare as strings without a second
+    normalisation here.
+    """
+    if call.name != "write_file":
+        return ""
+    path = call.arguments.get("path")
+    if not isinstance(path, str) or not path:
+        return ""
+
+    wrote = False
+    for step in earlier:
+        if step.arguments.get("path") != path or step.result.startswith("ERROR"):
+            continue
+        if step.name == "write_file":
+            wrote = True
+        elif step.name == "delete_file" and wrote:
+            return CHURNING.format(path=path)
+    return ""
 
 
 def _note_if_repeated(step: Step, earlier: list[Step]) -> None:
@@ -1227,6 +1630,56 @@ def _note_if_browsing(step: Step, earlier: list[Step]) -> None:
         step.result += "\n" + BROWSING_NOTE.format(spent=spent)
 
 
+#: Useless steps in a row before the model is reminded it can ask.
+#:
+#: Half of ``_STUCK_AT``, so there is room to act on it before the run is called
+#: off — a nudge delivered on the step that ends the run is a nudge nobody can
+#: use.
+_NUDGE_AT = _STUCK_AT // 2
+
+#: What a run going nowhere is told, on the step it starts going nowhere.
+ASK_NOTE = (
+    "(that is {count} steps in a row that changed nothing. If what you are "
+    "stuck on is something only the user can settle — which thing they meant, "
+    "where something should go, whether an identifier is right — call ask_user "
+    "now. This run ends on its own after {limit} such steps.)"
+)
+
+
+def _note_if_stuck(step: Step, stuck: int, asked: bool) -> bool:
+    """Remind a run going nowhere that it can ask, once, at the moment it is.
+
+    ``_refuse_listing``'s finding, applied to the other channel. Four warnings
+    about not guessing a shell failed for a reason that was not gentleness —
+    *"a tool description is read once the model has already picked that tool;
+    the note arrives after the approvals are gone"*. ``SYSTEM`` names
+    ``ask_user`` in a paragraph read before step one, which is exactly as far
+    from step nineteen as those four were.
+
+    So this is said **in a tool result**, on the step where the pattern becomes
+    visible, which is the same mechanism and position as ``BROWSING_NOTE``.
+
+    Once per run, and only while there is something to gain: a run that has
+    already asked gets nothing, and neither does one past the nudge point, so a
+    model working through a bad patch is not told the same thing four times.
+    Whether the question is *answerable* is `asker`'s business — it returns
+    ``CANNOT_ASK`` where there is no terminal, which is a better answer than
+    this function second-guessing it.
+
+    **"Once per run" is the caller's half, and it used to be nobody's.**
+    ``stuck`` resets to zero on any productive step, so a run that got stuck,
+    recovered and got stuck again hit ``_NUDGE_AT`` twice and was told the same
+    thing twice — measured at two nudges in one run, which is precisely what
+    the paragraph above says does not happen. Hence the return value: the
+    caller remembers it for the whole run and does not ask again, so the claim
+    is true of the run rather than of a patch.
+    """
+    if asked or stuck != _NUDGE_AT:
+        return False
+    step.result += "\n" + ASK_NOTE.format(count=stuck, limit=_STUCK_AT)
+    return True
+
+
 def _run_one(call, project: Path, confirm, write, handlers=None, earlier=None) -> Step:
     """Execute one tool call, gating it if it changes anything.
 
@@ -1254,6 +1707,25 @@ def _run_one(call, project: Path, confirm, write, handlers=None, earlier=None) -
             "JSON object.",
         )
 
+    # Valid JSON of the wrong shape, which is a different fault and used to get
+    # the sentence above -- a claim about the payload that was false, so the
+    # model could not act on it. See `llm._parse_tool_calls` for the forty steps
+    # that cost. Placed before `canonical_paths` so a repaired call is treated
+    # as the ordinary call it is, all the way through the gate and the trail.
+    repaired = tools.repaired_arguments(call.name, call.arguments)
+    note = ""
+    if repaired is not call.arguments:
+        note = tools.REPAIRED_NOTE.format(key=next(iter(repaired))) + "\n"
+        call = replace(call, arguments=repaired)
+    elif "__not_object__" in call.arguments:
+        return Step(
+            call.name,
+            call.arguments,
+            "ERROR: the arguments must be a JSON object, not "
+            f"{type(call.arguments['__not_object__']).__name__} — send "
+            '{"path": "..."}-shaped arguments, naming each parameter.',
+        )
+
     # Before everything that reads the arguments — the gate, the announcement,
     # the handler and the stored Step — so all four agree on one spelling of a
     # path. `tools.canonical_paths` says why this is done to the argument rather
@@ -1268,7 +1740,7 @@ def _run_one(call, project: Path, confirm, write, handlers=None, earlier=None) -
     # and this was unreachable for exactly the case it was built for. The two
     # earlier attempts already produced their specific errors, and this counts
     # them, so putting it first loses nothing and reaches the third.
-    refused = _already_failed(call, earlier or [])
+    refused = _already_failed(call, earlier or []) or _churning(call, earlier or [])
     if refused:
         return Step(call.name, call.arguments, refused)
 
@@ -1331,4 +1803,10 @@ def _run_one(call, project: Path, confirm, write, handlers=None, earlier=None) -
     if dropped and not result.startswith("ERROR"):
         result += f"\n({tools.describe_unknown(call.name, dropped)})"
 
-    return Step(call.name, call.arguments, result, gated=gated)
+    # Leading, where `describe_unknown` trails. The shape was *repaired before
+    # the call*, so the note explains the arguments the model is about to see
+    # echoed differently from how it sent them; the dropped-argument note
+    # explains something about the output it just got. Each sits next to what it
+    # is about.
+    # Carried beside the result, not spliced into it -- see `Step.note`.
+    return Step(call.name, call.arguments, result, gated=gated, note=note)

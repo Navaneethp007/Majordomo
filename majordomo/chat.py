@@ -26,6 +26,7 @@ wrong way round.
 from __future__ import annotations
 
 import re
+from datetime import datetime
 
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -55,10 +56,14 @@ from majordomo.session import (  # noqa: F401
     find_session,
     latest_transcript,
     load_directory,
+    clear_run,
+    load_run,
     load_turns,
+    run_path,
     match_count,
     needs_compaction,
     new_session,
+    save_run,
     save,
     saved_sessions,
     send,
@@ -348,6 +353,14 @@ def run(
                 break
             continue
 
+        # Before the model call, because the whole point is that no model is
+        # consulted about what "continue" means. `RESUMABLE` has the argument;
+        # `meant_continue` requires a stopped run to exist, so this is invisible
+        # in an ordinary conversation.
+        if meant_continue(line, session):
+            _continue_the_agent(session, config, terminal)
+            continue
+
         try:
             with Waiting():
                 material, kind = _as_material(line)
@@ -515,8 +528,49 @@ def agent_report(outcome) -> AgentReport:
         return AgentReport(f"{markers.NO_SUMMARY}\n\n{salvaged}", salvaged=True)
 
     if outcome.stopped_because:
-        return AgentReport(f"(the agent stopped: {outcome.stopped_because})")
+        return AgentReport(stopped_line(outcome.stopped_because))
     return AgentReport("(the agent finished without saying anything)")
+
+
+def stopped_line(reason: str, now: datetime | None = None) -> str:
+    """"(the agent stopped at 14:31 on 08 Nov 2026: ...)" — one wording, one clock.
+
+    ── WHY IT IS STAMPED ────────────────────────────────────────────────────
+    Measured on a real conversation. A run hit a daily quota and this line
+    correctly recorded it. Hours later, with the allowance long restored and the
+    chat model answering fine, "hi" got *"still rate-limited on the agent side
+    (resets at 05:30), so it can't write to disk right now"* and a worse
+    workaround offered instead of the hand-off.
+
+    **Nothing was fabricated.** The model was faithfully restating an accurate
+    record. The defect is that the record is of *one moment* and nothing said
+    so: ``Session.messages`` sends ``role`` and ``content`` only, dropping
+    ``Turn.at``, so there was no clock anywhere in a chat request and a
+    six-hour-old report and a description of now are the same string from in
+    there. ``prompts._PAST_FAILURES`` was written to work around that, which is
+    a prompt rule standing in for a missing fact.
+
+    ── WHY THE STAMP IS ABSOLUTE AND WRITTEN ONCE ───────────────────────────
+    The obvious design is a *relative* age, rendered when the conversation is
+    sent: "(4 hours ago)". It is wrong here, and not on taste. The content of an
+    old turn would then change on every single request, which invalidates the
+    cached prefix from that turn forward — so the cheap fix would have quietly
+    made every long conversation expensive. An absolute stamp is immutable:
+    written when the report is composed, never recomputed, and with today's date
+    in the system prefix the model can tell stale from current itself.
+
+    ── AND WHY IT IS A FUNCTION ─────────────────────────────────────────────
+    This wording was an f-string in two places, with a comment at the second
+    asking the reader to keep it in step with the first by hand. Two copies of
+    one sentence is how a prefix and its parser drift, which this file has
+    recorded twice. ``agent_trail`` tests ``not in report.text`` against it, so
+    the two *have* to agree exactly or a stopped run gets the line twice.
+    """
+    # With the year, because the whole point is a comparison against the date
+    # in the prefix, and "08 Nov" is ambiguous in exactly the case the stamp
+    # exists for: a transcript resumed across a January.
+    when = (now or datetime.now()).strftime("%H:%M on %d %b %Y")
+    return f"(the agent stopped at {when}: {reason})"
 
 
 def agent_trail(outcome, report: AgentReport) -> str:
@@ -564,9 +618,10 @@ def agent_trail(outcome, report: AgentReport) -> str:
 
     parts = []
     if outcome.stopped_because and outcome.stopped_because not in report.text:
-        # The same wording `agent_report`'s own last branch uses, so one run
-        # does not get two phrasings for one fact.
-        parts.append(f"(the agent stopped: {outcome.stopped_because})")
+        # `stopped_line`, not a copy of it: the test above is `not in
+        # report.text` against the string that function produces, so two
+        # spellings would give one run the line twice.
+        parts.append(stopped_line(outcome.stopped_because))
     trail = agent.digest(outcome)
     if trail:
         parts.append(trail)
@@ -938,7 +993,7 @@ def _looks_like_a_name(token: str) -> bool:
     )
 
 
-def directory_named_in(task: str) -> str:
+def directory_named_in(task: str, allow_new: bool = False) -> str:
     """An existing directory the task mentions, or "".
 
     ── WHAT THIS IS FOR ─────────────────────────────────────────────────────
@@ -975,6 +1030,23 @@ def directory_named_in(task: str) -> str:
     Resolved before being returned, because ``project_directory`` stores what it
     is given and ``agent.run`` resolves again; two spellings of one directory in
     the session file is the drift ``canonical_paths`` exists to prevent.
+
+    Args:
+        allow_new: also accept a path that does not exist *yet*, provided its
+            parent is a directory. Off by default, because the caller this was
+            written for needs somewhere the agent can be put **now** and
+            ``settle_directory`` refuses a root that is not there.
+
+            On, for the one caller that is asking a different question: "does
+            this task disagree with where the agent is set up". Measured, and
+            the reason this argument exists at all — "scaffold a portfolio site
+            at ``C:\\Users\\nvps7\\portfolio``" names a directory that is not
+            there yet, which is what *scaffold* means. Requiring it to exist
+            answered "the task names nowhere" for the whole case the
+            disagreement check was built to catch.
+
+            The parent test is what keeps a typo out: ``C:/Users/nvs7/portfolio``
+            has no existing parent either, so it is still not offered.
     """
     found: list[str] = []
     for match in _ABSOLUTE_IN_TEXT.finditer(task or ""):
@@ -994,11 +1066,104 @@ def directory_named_in(task: str) -> str:
                 continue
             if Path(candidate).is_dir():
                 found.append(str(Path(candidate).resolve()))
+            elif allow_new and _could_be_made(Path(candidate)):
+                found.append(str(Path(candidate).resolve()))
         except (OSError, ValueError):
             # Too long, a bad drive, a reserved name. Not a directory we can
             # offer, and not a reason to fail the prompt.
             continue
     return max(found, key=len, default="")
+
+
+def file_parent_named_in(task: str) -> str:
+    """The directory holding a *file* the task spells out, or "".
+
+    ── WHAT THIS IS FOR ─────────────────────────────────────────────────────
+    ``directory_named_in`` answers "does the task name a directory", and
+    deliberately returns nothing for a file. That is right for its two callers
+    and it left a hole in the default: measured, the first task of a
+    conversation was *"my resume at
+    C:\\Users\\nvps7\\Downloads\\Navaneeth-Prabha-Resume.pdf"*, so the first rule
+    found nothing, the second found nothing, and ``project_directory`` fell
+    through to ``Path.cwd()`` -- the **home directory**, offered with its own
+    warning and accepted with an Enter, giving the agent read access to
+    everything in it. ``Downloads`` was sitting in the sentence.
+
+    So: a file the user spelled out says where they are working, one level up.
+    The same matcher, filtered the other way.
+
+    ── IT IS A DEFAULT, NEVER A TRIGGER ─────────────────────────────────────
+    ``project_directory`` reopens a settled directory only on a disagreement,
+    and last round established that **a file must not be able to cause one** --
+    "write the summary to <home>/report.md" would otherwise interrupt a
+    hand-off and offer the home directory as the answer to a question nobody
+    had. A test pins that. This function is for the first question only, where
+    there is nothing to disagree with and the alternative is a worse guess.
+
+    Ranked between the two existing rules, for the evidence each carries: a path
+    the user spelled out as a directory beats the parent of a file they spelled
+    out, which beats a bare name matched against wherever ``mj`` happens to have
+    started.
+    """
+    found: list[str] = []
+    for match in _ABSOLUTE_IN_TEXT.finditer(task or ""):
+        candidate = _without_prose_punctuation(match.group())
+        try:
+            target = Path(candidate)
+            if target == target.parent or target.is_dir():
+                # A directory is `directory_named_in`'s answer, not this one's.
+                continue
+            parent = target.parent
+            # `is_file` is not required: the task may name a file to *create*.
+            # What is required is that its directory is real -- which is also
+            # what keeps the typo `C:/Users/nvs7/x.md` out, exactly as it keeps
+            # it out of `_could_be_made`.
+            if parent.is_dir() and parent != parent.parent and target.suffix:
+                found.append(str(parent.resolve()))
+        except (OSError, ValueError):
+            continue
+    return max(found, key=len, default="")
+
+
+def _could_be_made(candidate: Path) -> bool:
+    """Is this a path that does not exist yet but plausibly should?
+
+    Three conditions. Every one of them was added by a measurement, and the
+    first on its own is the version that shipped broken twice.
+
+    **Its parent is a directory**, so "scaffold at C:/Users/nvps7/portfolio" is
+    offered and the typo "C:/Users/nvs7/portfolio" is not.
+
+    **Its parent is not a filesystem root.** Found by a test of my own, which is
+    why it is written down here rather than being obvious: the pattern above
+    matches a bare ``/`` followed by anything, so the fragment ``/a.tsx`` inside
+    the perfectly ordinary relative path ``src/a.tsx`` is a match. Its parent is
+    the drive root, which always exists -- so a task listing twenty relative
+    files was read as naming twenty new directories, and the first one of them
+    was offered as the project root. ``is_dir`` had filtered those out for free,
+    and widening the test to the parent let them back in.
+
+    A root being its own parent is the same comparison ``directory_named_in``
+    already makes against a bare root, one level along. Scaffolding directly at
+    a drive root is not something anyone does by accident, and someone who means
+    it can still type it at the prompt.
+
+    **It does not look like a file.** The two conditions above test the parent
+    and say nothing about the candidate, so "write the summary to
+    C:/Users/nvps7/report.md" named a new *directory* -- the hand-off was
+    interrupted with "this task names C:\\Users\\nvps7\\report.md, but the agent
+    is set up in ...", and ``_settleable`` offered its parent, the home
+    directory, as the default an Enter keypress accepts. That is ``is_home``'s
+    warning reached as the path of least resistance, by a task that only said
+    where to put a file. The judgement is ``tools._looks_like_a_folder``'s, kept
+    in step with it on purpose: no extension, and not a dotfile. It costs a
+    directory literally named ``my-site.com``, where the pre-existing behaviour
+    was the same.
+    """
+    parent = candidate.parent
+    if not parent.is_dir() or parent == parent.parent:
+        return False
+    return not candidate.suffix and not candidate.name.startswith(".")
 
 
 def child_named_in(task: str, base: Path | None = None) -> str:
@@ -1188,23 +1353,115 @@ def project_directory(
     needed there: ``cmd_do`` receives a path a shell has already expanded, and
     a prompt inside the REPL does not, so ``~/soundscape`` typed here is
     literally a directory called ``~``.
+
+    ── THE ONE THING THAT REOPENS THE QUESTION ──────────────────────────────
+    A task that names a *different* directory. Measured, and it cost a whole
+    conversation: the first task was "read my resume in Downloads", so Downloads
+    was suggested — correctly, by the rule below — and every later hand-off in
+    that conversation silently inherited it, including "scaffold a portfolio at
+    C:\\Users\\nvps7\\portfolio". Four agent runs, ninety-six steps, all of them
+    spent fighting a project root that was answered once for a different task.
+
+    ``directory_named_in(task)`` would have found the new path. It was computed
+    and thrown away, because this returned before looking.
+
+    Still not "always re-ask": once per conversation is the design, and a
+    question in front of every hand-off is the friction it removed. The trigger
+    is a **disagreement** between the settled answer and what the task says,
+    which is new information rather than a repetition of the same question.
+
+    **Only ``directory_named_in`` reopens it**, never ``child_named_in``. The
+    two are not equally good evidence. A spelled-out absolute path is
+    unambiguous — someone typed it. A bare project name is matched against
+    whatever directory ``mj`` was started in, which need not be anywhere near
+    the settled root, so "fix the build in escalation-timer" would re-ask a
+    question nobody needed. As a *default* for a question already being asked
+    that costs nothing, which is why it stays below; as a trigger it would put
+    a prompt in front of every hand-off, which is the thing this avoids.
     """
     if session.directory:
-        return session.directory
+        named = directory_named_in(task, allow_new=True)
+        if not named or _same_place(named, session.directory):
+            return session.directory
+        terminal.write(
+            f"\n  This task names {named}, but the agent is set up in"
+            f" {session.directory}."
+        )
+        return _ask_where(session, _settleable(named), terminal)
 
     # The task's own directory in preference to wherever `mj` happens to be
     # running, so pressing Enter lands the agent *in* the project rather than
     # above it. `directory_named_in` has the measured cost of the old default.
     #
-    # Two rules, in this order on purpose: a path the user spelled out beats a
-    # name matched against the current directory. `child_named_in` exists
-    # because the first rule only recognises a token with a separator in it, and
-    # "fix the build in escalation-timer" has none -- which cost a run its whole
-    # step budget.
-    here = directory_named_in(task) or child_named_in(task) or str(Path.cwd())
+    # Three rules, in this order on purpose, ranked by how good the evidence is.
+    # A path the user spelled out as a directory beats the directory holding a
+    # *file* they spelled out, which beats a bare name matched against wherever
+    # `mj` happens to have started. `child_named_in` exists because the first
+    # rule only recognises a token with a separator in it, and "fix the build in
+    # escalation-timer" has none -- which cost a run its whole step budget.
+    # `file_parent_named_in` exists because "my resume at
+    # C:\\Users\\nvps7\\Downloads\\x.pdf" satisfies neither of the other two,
+    # and the fall-through answer was the home directory.
+    here = (
+        directory_named_in(task)
+        or file_parent_named_in(task)
+        or child_named_in(task)
+        or str(Path.cwd())
+    )
+    return _ask_where(session, here, terminal)
+
+
+def _settleable(named: str) -> str:
+    """``named`` if the agent can be put there, else the directory above it.
+
+    ``settle_directory`` refuses a root that does not exist, for a stated
+    reason: ``write_file`` creates parent directories, so a typo would populate
+    a whole bogus tree instead of failing. That rule stays.
+
+    But the same property is what makes the parent the right answer here. A task
+    that says "scaffold a site at ``C:/Users/nvps7/portfolio``" names somewhere
+    that is not there *because* the job is to create it — and an agent rooted at
+    ``C:/Users/nvps7`` writes ``portfolio/package.json`` in one call, folder and
+    all. Offering the path itself would hand the user a default their own Enter
+    key then rejects.
+
+    Only one level. If the parent is missing too, the whole thing is more likely
+    a mistyped root than a project to scaffold, and the question should be
+    answered by a person rather than guessed at.
+    """
+    try:
+        target = Path(named).expanduser()
+        return named if target.is_dir() else str(target.parent)
+    except (OSError, ValueError):  # pragma: no cover - platform-specific
+        return named
+
+
+def _same_place(one: str, other: str) -> bool:
+    """Do these two spellings mean the same directory?
+
+    Compared resolved, because the two sides are spelled by different hands: the
+    settled answer went through ``settle_directory`` and is absolute, while a
+    task's path is however the model or the user wrote it -- forward slashes on
+    Windows, a trailing separator, a relative segment. A string comparison
+    reports those as a disagreement and re-asks a question nobody needed.
+
+    Falls back to a plain comparison if either path cannot be resolved, which on
+    Windows a path with a reserved name can do: an unanswerable comparison
+    should not take the hand-off down with it.
+    """
+    try:
+        return Path(one).expanduser().resolve() == Path(other).expanduser().resolve()
+    except (OSError, ValueError):  # pragma: no cover - platform-specific
+        return one == other
+
+
+def _ask_where(session: Session, default: str, terminal: Terminal) -> str | None:
+    """Ask for the project directory until the answer is usable, or give up."""
     for _attempt in range(MAX_DIRECTORY_ATTEMPTS):
         try:
-            answer = terminal.ask(f"  Where should the agent work? [{here}] ").strip()
+            answer = terminal.ask(
+                f"  Where should the agent work? [{default}] "
+            ).strip()
         except KeyboardInterrupt:
             terminal.write("")
             return None
@@ -1212,12 +1469,95 @@ def project_directory(
         # so a caller that passes no terminal behaves exactly as it did before
         # there was a question to answer. Every rule about *what* is acceptable
         # lives in `settle_directory`; this loop owns only the asking.
-        settled = settle_directory(session, answer or here, terminal)
+        settled = settle_directory(session, answer or default, terminal)
         if settled is not None:
             return settled
 
     terminal.write("[the agent needs a directory to work in - not run]\n")
     return None
+
+
+#: What a stopped run leaves on screen, and the words that answer it.
+#:
+#: ── WHY THE HARNESS HOLDS THIS AND NOT THE MODEL ─────────────────────────────
+#: ``/continue`` worked and plain "continue" did not, because the first is this
+#: code reading the transcript and the second was a chat model deciding what the
+#: word meant. Six rounds of prompt rules did not fix the second, and the user's
+#: own reading of it is the right one: *"continue and /continue should work the
+#: same way, and I should not have to think about which."*
+#:
+#: The fix is not to classify the word better -- that is the soft decision that
+#: has failed every time. It is to **print an expectation and then match it
+#: literally**. The set below is small, closed, and owned by the same function
+#: that just told the user about it.
+#:
+#: Only while a stopped run is on disk, so "continue" in an ordinary
+#: conversation is still an ordinary message.
+#:
+#: **An empty line is deliberately not in it.** The plan for this said "press
+#: Enter or type continue", and Enter is one keystroke from everything else a
+#: person does at a prompt: an accidental one would start an agent run against
+#: their files. The word is cheap to type and impossible to press by mistake.
+RESUMABLE = (
+    "  press `continue` to pick it up from where it stopped, or say something "
+    "else"
+)
+
+#: Exact lines, lowercased and stripped, that mean "carry on with that run".
+_CONTINUE_WORDS = frozenset(
+    {"continue", "carry on", "keep going", "go on", "resume", "continue it"}
+)
+
+
+def meant_continue(line: str, session: Session) -> bool:
+    """Is this bare word an answer to ``RESUMABLE``?
+
+    Both halves are required, and the second is what keeps this honest: there
+    has to be a stopped run to continue. Without it "continue" in a sentence
+    about anything else would launch an agent.
+
+    Matched on the **whole line**, not as a substring. "continue the refactor we
+    were discussing" is a message, and treating it as the command would hand the
+    agent the old task while the user was asking about a new one.
+    """
+    return bool(
+        line.strip().lower().rstrip(".!") in _CONTINUE_WORDS
+        and load_run(session)
+    )
+
+
+def _continue_the_agent(session: Session, config: Config, terminal: Terminal) -> None:
+    """Pick up the last agent run. Shared by ``/continue`` and the bare word.
+
+    One function for the two spellings, which is the whole point: the user
+    should not be able to get different behaviour depending on which they
+    reached for.
+
+    Prefers an exact resume -- the stopped run's own conversation, every tool
+    result still in it -- and falls back to re-running the stored task from
+    scratch when there is no run file. The fallback is what shipped last round
+    and it stays the floor: a conversation resumed from disk in an older version
+    has a hand-off in its transcript and no run file beside it.
+    """
+    saved = load_run(session)
+    if saved:
+        task = str(saved.get("task") or "")
+        terminal.write(f"[picking up where it stopped: {task}]")
+        run_agent(session, config, task, terminal, resume=saved)
+        return
+
+    task = last_handoff(session)
+    if not task:
+        terminal.write(
+            "[nothing has been handed to the agent in this conversation "
+            "- /agent <what you want done>]"
+        )
+        return
+    # Said differently from the resume above on purpose. This one *is* starting
+    # over, and a message that claimed otherwise would be the only thing
+    # standing between the user and wondering why it re-read everything.
+    terminal.write(f"[running it again from the start: {task}]")
+    run_agent(session, config, task, terminal)
 
 
 def last_handoff(session: Session) -> str:
@@ -1276,6 +1616,7 @@ def run_agent(
     task: str,
     terminal: Terminal = HEADLESS,
     label: str = "",
+    resume: dict | None = None,
 ) -> str:
     """Put the agent to work and fold what happened back into the conversation.
 
@@ -1351,10 +1692,19 @@ def run_agent(
             # cannot disagree about the identical call. `None` is the headless
             # answer and means "kill on the limit".
             keep_waiting=terminal.keep_waiting,
+            # The free-form channel the terminal has always had and the agent
+            # has never been given. `tools.asker` records the fifteen steps one
+            # run spent working around not having it.
+            ask=terminal.ask,
             # The whole point of the change: `/agent` used to hand over the task
             # string and nothing else, so a plan worked out over ten messages
             # arrived as one sentence and had to be retyped.
             background=agent_briefing(session, skip=task),
+            # The stopped run this is continuing, when it is continuing one.
+            # Everything above is still this run's -- the directory, the
+            # config, the budget -- and only the conversation is inherited.
+            resume_from=(resume or {}).get("messages") or None,
+            resume_notes=str((resume or {}).get("notes") or ""),
         )
     except MissingApiKey as exc:
         # `agent.run` swallows LLMError so a half-finished task keeps its trail,
@@ -1363,6 +1713,25 @@ def run_agent(
         # identical call; the two paths disagreed.
         terminal.write(f"[{exc}]")
         return str(exc)
+
+    # Kept when the run did not finish, forgotten when it did -- a resumable
+    # state that outlives its task would have the next `continue` redo work
+    # that is already done. `session.save_run` has the rest of why.
+    # `answer_cut_off` is a stop reason that is not a stopped run -- the loop
+    # finished and the summary was severed. Offering it for resumption printed
+    # "ask for the rest" and "press `continue`" side by side, and `continue`
+    # answered the wrong one of them. Its field has the rest of why.
+    if outcome.stopped_because and not outcome.answer_cut_off:
+        save_run(
+            session,
+            task=task,
+            root=str(root),
+            messages=outcome.messages,
+            notes=outcome.notes,
+            turns_used=outcome.turns_used,
+        )
+    else:
+        clear_run(session)
 
     # One string, decided first, then both shown and stored. Anything else
     # reintroduces the gap this exists to close.
@@ -1463,6 +1832,15 @@ def run_agent(
     # the memory proposer. Nothing stores this line.
     if outcome.stopped_detail:
         terminal.write(f"  {outcome.stopped_detail}")
+
+    # Last, and only when there is genuinely something to pick up. Printing the
+    # expectation is half of what makes a bare "continue" a command rather than
+    # a guess about intent -- see `RESUMABLE`. Asked of the file rather than of
+    # `stopped_because`, so the offer and the thing it offers cannot disagree:
+    # a run whose conversation failed to save is not resumable, whatever the
+    # reason it stopped for.
+    if load_run(session):
+        terminal.write(RESUMABLE)
 
     # The run happened and its result is in the conversation. Every failure
     # above returns its reason instead; see the docstring.
@@ -1615,11 +1993,32 @@ def _offer_agent(session, config, reply, asked_for, terminal: Terminal = HEADLES
     one blob here and another in ``cli.cmd_ask``, and they drifted twice — see
     that function's note. What genuinely differs is the answer to "then what":
     here it asks permission, because there is a conversation to ask in.
+
+    ── TWO SIGNALS, AND WHY ONE OF THEM IS NOT GOING AWAY ───────────────────
+    ``session.pending_handoff`` is the real one: a ``hand_off`` tool call, which
+    carries the whole task and cannot be mistaken for prose about handing off.
+    ``tools.HANDOFF_TOOL`` has what the prose version cost, measured.
+
+    ``classify_reply`` stays, and not as a courtesy to a forgetful model. It is
+    the path for a provider that cannot do tools at all — the zero-key Ollama
+    setup the README advertises points every role at a local server, and small
+    local models' tool support is uneven. It is also still the only thing
+    standing between a model that *writes* ``NEEDS_AGENT:`` and that token
+    reaching the screen, which is what ``needs_agent`` was built for.
+
+    The field wins when both are present. A tool call is a decision; a sentence
+    is a guess about one.
     """
     from majordomo import prompts
     from majordomo import render as render_mod
 
     handoff = prompts.classify_reply(reply, asked_for)
+    called = (getattr(session, "pending_handoff", "") or "").strip()
+    if called:
+        # The reply's prose is kept as it was written. There is nothing to strip
+        # -- no marker was ever in it -- and `dropped` is 0 because nothing was
+        # discarded, which is the whole difference this makes.
+        handoff = prompts.AgentHandoff(task=called, leaked=False, kept=reply.strip())
     if handoff is None:
         return False
 
@@ -2046,15 +2445,7 @@ def _handle_command(line: str, session: Session, config: Config, terminal: Termi
         return False
 
     if command == "/continue":
-        task = last_handoff(session)
-        if not task:
-            terminal.write(
-                "[nothing has been handed to the agent in this conversation "
-                "- /agent <what you want done>]"
-            )
-            return False
-        terminal.write(f"[running it again: {task}]")
-        run_agent(session, config, task, terminal)
+        _continue_the_agent(session, config, terminal)
         return False
 
     if command == "/build":

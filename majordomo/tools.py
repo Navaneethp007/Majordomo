@@ -57,7 +57,9 @@ from __future__ import annotations
 
 import difflib
 import os
+import platform
 import re
+import shutil
 import signal
 import subprocess
 from dataclasses import dataclass
@@ -89,6 +91,39 @@ NETWORK_TIMEOUT = 60
 
 class ExecutableMissing(Exception):
     """A required external program is not on PATH."""
+
+
+class StopRun(Exception):
+    """The user asked for the whole run to stop, not for one call to be refused.
+
+    ── WHY "STOP" HAD TO BECOME A DIFFERENT ANSWER FROM "NO" ────────────────
+    ``cli._ask_to_allow`` used to catch ``KeyboardInterrupt`` and return ``"n"``,
+    which made Ctrl+C at ``allow this? [y/N]`` byte-for-byte identical to typing
+    no: one call declined, the key remembered in ``cli.Gate._declined``, and the
+    loop straight on to the next tool call — then ``declined already — not
+    asking again`` for the rest of the run. Measured on a real run: fourteen of
+    twenty-four steps spent that way. **There was no way to stop an agent going
+    in circles except to answer every remaining prompt.**
+
+    ── AND WHY THIS IS NOT JUST LETTING THE INTERRUPT THROUGH ───────────────
+    That was tried and is recorded in ``cli._asked_at_the_terminal``: the
+    interrupt escaped ``_run_command`` before the kill, orphaning the process
+    tree, *"and nothing on the way out caught it either, so a `mj chat` run lost
+    its outcome, its report and both turns after the user had already spent
+    approvals on it."* Both things have to hold at once — the run ends, and
+    everything it did is still reported — so this is a controlled stop that
+    ``agent.run`` turns into an ordinary ``stopped_because``, exactly like the
+    step cap.
+
+    Here rather than in ``agent`` because ``cli`` raises it and ``agent`` catches
+    it, and both already import this module. A new import edge for one exception
+    would be the only reason either of them knew about the other.
+
+    Deliberately **not** raised by ``_asked_at_the_terminal``: Ctrl+C at ``still
+    running after 120s - keep waiting?`` means *stop waiting*, which kills that
+    command, keeps what it printed, and carries the run on. Two prompts, two
+    meanings for one keystroke, both written down.
+    """
 
 
 def _resolve_exe(name: str) -> str:
@@ -613,6 +648,12 @@ _GH_READS = frozenset({
     ("pr", "status"),
     ("issue", "view"), ("issue", "list"), ("issue", "status"),
     ("repo", "view"), ("release", "view"), ("release", "list"),
+    # `repo list` reports and nothing else, exactly like the two `list` pairs
+    # above it -- and leaving it out had a measured cost. It is the only command
+    # that answers "what does this person have", `search repos` was free, and a
+    # model picking the cheap read got one result for an account with twenty
+    # repositories. Forty steps of reading strangers' repositories followed.
+    ("repo", "list"),
     # `run list` only. `run view --log` dumps a CI log, and CI logs routinely
     # contain tokens that were masked in the web UI but not in the raw output —
     # a realistic secret path, and one no local denylist can reach.
@@ -1004,6 +1045,36 @@ TOOLS: dict[str, Tool] = {
         gate=lambda arguments: _git_needs_approval(arguments.get("args")),
         reject=lambda _root, arguments: _git_reject(arguments.get("args")),
     ),
+    "ask_user": Tool(
+        name="ask_user",
+        description=(
+            "Ask the user one short question and get their answer back. For a "
+            "decision only they can make: which of two files they meant, "
+            "whether a directory you cannot reach is the right one, which of "
+            "two approaches to take. Not for permission to act -- writes and "
+            "commands are already shown and confirmed -- and not for anything "
+            "you could find out by reading the project. Ask once, act on the "
+            "answer; a run may ask twice at most."
+        ),
+        parameters=_obj(
+            question={
+                "type": "string",
+                "description": "One question, in one sentence, in plain words",
+            },
+        ),
+    ),
+    "system_info": Tool(
+        name="system_info",
+        description=(
+            "Report the machine this is running on: OS and version, CPU count, "
+            "memory, free disk space on the project's drive, the shell "
+            "run_command uses, and the terminal. Takes no arguments and asks "
+            "nobody. Use it instead of guessing a shell command — one that "
+            "reports this has to be approved, and the right spelling differs "
+            "per platform."
+        ),
+        parameters=_obj(),
+    ),
     "github": Tool(
         name="github",
         description=(
@@ -1014,8 +1085,16 @@ TOOLS: dict[str, Tool] = {
             "  [\"repo\", \"view\", \"owner/name\"]\n"
             "  [\"issue\", \"list\", \"--repo\", \"owner/name\"]\n"
             "  [\"pr\", \"view\", \"12\", \"--comments\"]\n"
-            "If you do not know the owner, find it with "
-            "[\"search\", \"repos\", \"<name>\"] rather than guessing one. "
+            "To see what somebody has, list their repositories — this is the "
+            "only command that answers that:\n"
+            "  [\"repo\", \"list\", \"<user>\"]\n"
+            "  [\"api\", \"users/<user>/repos\"]\n"
+            "If you do not know the owner of a repository you can name, find it "
+            "with [\"search\", \"repos\", \"<name>\"] rather than guessing one. "
+            "**search matches text, not ownership, and cannot see private "
+            "repositories** — so few results, or none, is not evidence that "
+            "there is nothing there, and it is never the way to list a "
+            "person's work. "
             "Reading — repo view, pr view, pr list, pr diff, issue view, issue "
             "list, and search repos/prs/issues — runs straight away. Anything "
             "that creates, merges, closes or comments is shown to the user for "
@@ -1046,6 +1125,72 @@ TOOLS: dict[str, Tool] = {
 def schemas() -> list[dict]:
     """Every tool, in the shape the API wants."""
     return [tool.schema() for tool in TOOLS.values()]
+
+
+#: Chat's only tool, and the reason it is a tool at all.
+#:
+#: ── WHY A SENTENCE WAS NEVER GOING TO WORK ───────────────────────────────────
+#: Chat has no tools, deliberately, so the only way it could say "this needs the
+#: agent" was to write ``NEEDS_AGENT:`` into its own prose and hope the parser
+#: caught it. ``prompts.needs_agent`` then keeps the **first non-blank line**
+#: and discards the rest. Measured, on one real conversation: a forty-line task
+#: arrived as
+#:
+#:     scaffold a Next.js 14 portfolio at C:\\Users\\nvps7\\portfolio. Do NOT
+#:     read or list anything outside that directory. Create exactly these
+#:     files:**
+#:
+#: -- ending in a colon, the file list in the 27 dropped lines, carrying ``**``
+#: from the markdown. And twice the model wrote offer-shaped prose with no
+#: marker at all, so ``[Handed to the agent.]`` appeared with nothing behind it.
+#: Across eight transcripts: 16 offer-shaped turns, 3 of 7 offers duds.
+#:
+#: Six rounds of prompt rules tried to make that reliable. A tool call cannot
+#: drift, cannot be cut to one line, and cannot be *described* by accident --
+#: and the argument has no first-line rule, so the whole task arrives.
+#:
+#: ── AND WHY GIVING CHAT A TOOL IS NOT GIVING CHAT TOOLS ──────────────────────
+#: ``chat._offer_agent``'s premise survives intact: *"the agent reads files
+#: freely, with no prompt, and slipping that into the most casual surface you
+#: have is not a thing to do silently."* This one reads nothing and writes
+#: nothing. It proposes, and ``Run it? [y/N]`` and ``project_directory`` are
+#: still in front of it, unchanged.
+#:
+#: Not in ``TOOLS``: nothing executes it, ``set(TOOLS) == set(HANDLERS)`` is
+#: asserted, and ``schemas()`` is the *agent's* list -- an agent that could see
+#: this would hand its own task to itself.
+HANDOFF_TOOL = Tool(
+    name="hand_off",
+    description=(
+        "Hand this task to the agent, which can read and change files in the "
+        "user's project, run commands, and use git and the GitHub CLI. Use it "
+        "when the user wants something *done* rather than discussed. Put the "
+        "whole task in `task`, including every step and every file — the agent "
+        "cannot see this conversation except as background, so a task that "
+        "stops mid-thought is one it has to guess the rest of. Say nothing "
+        "about handing off in your reply: the user is asked to approve it, and "
+        "claiming it has started when it has not is worse than silence."
+    ),
+    parameters=_obj(
+        task={
+            "type": "string",
+            "description": (
+                "The complete task, in as many lines as it takes. Plain text, "
+                "no markdown."
+            ),
+        },
+    ),
+)
+
+
+def chat_schemas() -> list[dict]:
+    """The tools a chat turn sends. One, and it only proposes work.
+
+    A function rather than a constant list, for ``schemas()``'s reason: the
+    shape of a tool on the wire is ``Tool.schema()``'s business and nowhere
+    else's.
+    """
+    return [HANDOFF_TOOL.schema()]
 
 
 def declared(name: str) -> list[str]:
@@ -2090,6 +2235,16 @@ def list_files(root: Path, directory: str = ".", pattern: str = "", **_ignored) 
 def grep(
     root: Path, pattern: str = "", directory: str = ".", glob: str = "", **_ignored
 ) -> str:
+    # An empty pattern is a valid regex that matches every line in every file,
+    # so it answered "search for nothing" with the whole project, one line at a
+    # time. The refusal names the tool that answers the question the model was
+    # probably asking -- `_refuse_listing`'s shape, for the same reason: there
+    # is somewhere strictly better to go, so say where.
+    if not as_text(pattern).strip():
+        return (
+            "ERROR: no pattern given — grep needs something to search for. To "
+            "see what is there rather than search it, use list_files."
+        )
     try:
         regex = re.compile(pattern)
     except re.error as exc:
@@ -2203,7 +2358,55 @@ def _write_reject(root: Path, arguments: dict) -> str:
                 f"not empty. To remove the file use delete_file. To genuinely "
                 f"blank it, say so to the user and let them decide."
             )
+        if not target.exists() and _looks_like_a_folder(path):
+            # The other half, measured on a real run: `write portfolio (0
+            # chars)` was the model **improvising a mkdir**, because there is no
+            # directory tool and this is the one that creates things. It then
+            # spent four approvals on `write portfolio` / `delete portfolio` /
+            # `write portfolio`, because `portfolio/package.json` cannot be
+            # written underneath a *file* called `portfolio` -- `[WinError 183]
+            # Cannot create a file when that file already exists`.
+            #
+            # Exactly the shape of the older measured case where an agent with
+            # no delete tool wrote zero bytes instead. Same cause: a missing
+            # tool, improvised with this one.
+            #
+            # So the answer the model needs is not "that is not allowed" but
+            # "you do not need to do this at all", and this is the only place it
+            # will read it -- the note goes where the mistake is made, which is
+            # `_INSPECTION_COMMANDS`' argument for putting the free-tool advice
+            # in the tool's own refusal.
+            return (
+                f"ERROR: nothing to write — {path} does not exist, has no "
+                f"extension and the content is empty, so this looks like an "
+                f"attempt to create a folder. You do not need to: write_file "
+                f"creates parent directories, so writing {path}/<file> "
+                f"directly creates {path} on the way."
+            )
     return ""
+
+
+def _looks_like_a_folder(path: str) -> bool:
+    """Would a reader take this name for a directory rather than a file?
+
+    The one judgement in ``_write_reject``, and it is narrow on purpose: an
+    empty write to a **new, extensionless** path. That is what improvising a
+    ``mkdir`` looks like, and it is not what any real empty file looks like --
+    ``__init__.py``, ``py.typed``, ``.gitkeep`` and ``.keep`` are the whole
+    population of files people deliberately create empty, and every one of them
+    is either suffixed or a dotfile.
+
+    So the two cases separate cleanly and neither needs the other's permission:
+    ``write_file("portfolio", "")`` is refused with the advice it needs, and
+    ``write_file("pkg/__init__.py", "")`` still works, silently, as it always
+    has.
+
+    A guess in the sense ``_BROWSING_LIMIT`` labels itself, but a cheap one to
+    be wrong about: the cost of a false refusal is one error naming the way
+    through, and the cost of a false allow is the file the model asked for.
+    """
+    name = Path(path).name
+    return bool(name) and not Path(name).suffix and not name.startswith(".")
 
 
 def write_file(
@@ -2472,6 +2675,195 @@ def shell_name() -> str:
     return "/bin/sh"
 
 
+def _memory_bytes() -> tuple[int, int]:
+    """``(total, available)`` physical memory, or ``(0, 0)`` if nothing answers.
+
+    The stdlib has no portable answer, so there are two platform routes and a
+    shrug. Deliberately no dependency: ``psutil`` would give a tidier number and
+    this project's one hard rule about extras is that text has none.
+    """
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            class _Status(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            status = _Status()
+            status.dwLength = ctypes.sizeof(_Status)
+            if not ctypes.windll.kernel32.GlobalMemoryStatusEx(
+                ctypes.byref(status)
+            ):
+                return 0, 0
+            return int(status.ullTotalPhys), int(status.ullAvailPhys)
+        except Exception:  # pragma: no cover - platform-specific
+            return 0, 0
+    # `getattr` rather than `os.sysconf`, because the Windows typeshed stubs do
+    # not have it at all -- mypy runs on this machine, and an `ignore` would
+    # suppress every future attribute error on `os` in the same breath.
+    sysconf = getattr(os, "sysconf", None)
+    if sysconf is None:  # pragma: no cover - Windows reaches the branch above
+        return 0, 0
+    try:  # pragma: no cover - POSIX only
+        size = sysconf("SC_PAGE_SIZE")
+        return size * sysconf("SC_PHYS_PAGES"), size * sysconf("SC_AVPHYS_PAGES")
+    except (OSError, ValueError):  # pragma: no cover
+        return 0, 0
+
+
+def _gigabytes(value: int) -> str:
+    return f"{value / (1024 ** 3):.1f} GB" if value else "unknown"
+
+
+#: The first Windows 11 build. Everything at or above it reports release "10".
+_WINDOWS_11_BUILD = 22000
+
+
+def _windows_release(release: str, version: str) -> str:
+    """``platform.release()``, corrected for the one value it gets wrong.
+
+    It answers ``"10"`` on Windows 11 — this machine is Windows 11 Home and
+    said ``Windows 10 (10.0.26300)``, printing the right answer and the wrong
+    one in the same line. The build number beside it *is* the discriminator, so
+    nothing had to be looked up to know better.
+
+    Worth the special case rather than leaving it: the point of ``system_info``
+    is that the agent stops guessing, and a confidently wrong fact is worse than
+    the "unknown" everything else here is careful to degrade to.
+
+    Unparseable version strings fall back to what ``platform`` said. A narrow
+    guard, not ``_fact``'s: letting this raise would cost the whole ``os`` line,
+    architecture and all, over the one field in it that is in doubt.
+    """
+    if release != "10":
+        return release
+    try:
+        build = int(version.rpartition(".")[2])
+    except ValueError:
+        return release
+    return "11" if build >= _WINDOWS_11_BUILD else "10"
+
+
+def _terminal_name() -> str:
+    """Which terminal this is running in, as far as the environment admits.
+
+    No API answers this, so it is read from the variables terminals set about
+    themselves. ``WT_SESSION`` is Windows Terminal, ``TERM_PROGRAM`` is VS Code,
+    iTerm and others, ``TERM`` is the POSIX answer. None of them present means a
+    plain console — ``conhost`` on Windows — which is itself the answer, not a
+    failure.
+    """
+    if os.environ.get("TERM_PROGRAM"):
+        return os.environ["TERM_PROGRAM"]
+    if os.environ.get("WT_SESSION"):
+        return "Windows Terminal"
+    if os.environ.get("TERM"):
+        return os.environ["TERM"]
+    return "conhost" if os.name == "nt" else "unknown"
+
+
+def _fact(label: str, produce: Callable[[], str]) -> str:
+    """``"label: value"``, or ``"label: unknown"`` if producing it went wrong.
+
+    A helper rather than a ``try`` per fact, and the difference is not tidiness.
+    Written out longhand, two of the seven were wrong in the first version and
+    my own test found both: the memory lookup was called *outside* its guard
+    (its internals are guarded, which is not the same as the call being safe),
+    and the terminal fallback called the very function that had just raised,
+    **from inside the handler**, so the exception escaped anyway.
+
+    One guard, applied uniformly, cannot have either shape of hole.
+    """
+    try:
+        return f"{label}: {produce()}"
+    except Exception:
+        # Bare, and that is the point: every caller below is a read of something
+        # about the machine, and *any* failure of one has to read as absence.
+        # `OSError` would have caught neither of the two bugs above.
+        return f"{label}: unknown"
+
+
+def system_info(root: Path, **_ignored) -> str:
+    """What machine this is. Free, because it changes nothing and asks nobody.
+
+    ── WHY IT EXISTS ────────────────────────────────────────────────────────
+    Before it, the agent knew the shell and the project map and nothing else:
+    no OS version, no CPU, no memory, no disk, no idea which terminal. Anything
+    it needed it had to guess a shell command for, and that command is gated —
+    so "will this build here?" cost an approval and a guess at ``systeminfo``
+    against ``uname -a``, which is the same shape as the ``ls``/``dir`` guessing
+    ``_refuse_listing`` was written for.
+
+    ── ZERO PARAMETERS, ON PURPOSE ──────────────────────────────────────────
+    There is one question and no way to narrow it usefully, and a tool with no
+    arguments cannot be called wrongly — which puts it out of reach of the whole
+    class of fault ``repaired_arguments`` exists to absorb.
+
+    ── EVERY LOOKUP IS GUARDED SEPARATELY ───────────────────────────────────
+    The rule is ``project_map``'s, whose comment states it: a failure here has
+    to read as *absence*, never as something gone wrong. So each fact degrades
+    to "unknown" on its own — an unreadable drive does not cost you the CPU
+    count, and a ``ctypes`` call that a Windows build declines does not take the
+    run down. A system-info tool that can raise is worse than none, because it
+    fails on the step where someone was trying to find out why things were
+    failing.
+
+    That guarantee is ``_fact``'s, uniformly, rather than a ``try`` written out
+    seven times — see there for the two holes the longhand version had.
+
+    ``shell_name()`` rather than a second answer to the same question, so this
+    and the agent's seed cannot disagree about which shell runs a command.
+    """
+    def operating_system() -> str:
+        release = _windows_release(platform.release(), platform.version())
+        return (
+            f"{platform.system()} {release} "
+            f"({platform.version()}), {platform.machine()}"
+        )
+
+    def cpus() -> str:
+        # Not `{os.cpu_count() or 'unknown'} logical`, which read as a quantity
+        # -- "unknown logical" -- where the rest of this tool says "unknown" and
+        # means absence. One spelling for not knowing something.
+        count = os.cpu_count()
+        return f"{count} logical" if count else "unknown"
+
+    def memory() -> str:
+        total, available = _memory_bytes()
+        return f"{_gigabytes(total)} total, {_gigabytes(available)} free"
+
+    def disk() -> str:
+        usage = shutil.disk_usage(root)
+        return f"{_gigabytes(usage.free)} free of {_gigabytes(usage.total)}"
+
+    def terminal() -> str:
+        size = shutil.get_terminal_size()
+        return f"{_terminal_name()}, {size.columns}x{size.lines}"
+
+    return "\n".join(
+        _fact(label, produce)
+        for label, produce in (
+            ("os", operating_system),
+            ("python", platform.python_version),
+            ("cpus", cpus),
+            ("memory", memory),
+            (f"disk ({root})", disk),
+            ("shell for run_command", shell_name),
+            ("terminal", terminal),
+        )
+    )
+
+
 #: Shell words that arrive somewhere before doing anything.
 _DIRECTORY_CHANGERS = ("cd", "chdir", "pushd")
 
@@ -2539,6 +2931,13 @@ def _clauses(command: str) -> list[str]:
     return [part.strip() for part in re.split(r"&&|\|\||;|\||&", command) if part.strip()]
 
 
+#: Suffixes that name the same program as the bare word, on Windows.
+#:
+#: Not read from ``PATHEXT``: the answer has to be the same on every machine
+#: that reads a transcript, and this is used to key an approval.
+_PROGRAM_SUFFIXES = ("exe", "cmd", "bat", "com")
+
+
 def _one_program(command: str) -> str:
     """The single program this line runs, or "" when it runs more than one.
 
@@ -2569,13 +2968,28 @@ def _one_program(command: str) -> str:
     its first word.
 
     That rule is deliberate and is the thing to keep if this is ever widened.
+
+    ── AND WHY THE SUFFIX IS DROPPED ────────────────────────────────────────
+    ``git.exe status`` is the same program as ``git status``, and both callers
+    want the same answer for it: ``_refuse_tool_shadowing`` was redirecting one
+    spelling and letting the other past, and an ``a`` remembered for ``git``
+    would otherwise not cover ``git.exe``. One name per program, so neither
+    question can be answered differently by spelling it longer.
+
+    It is not a fix for the whole family -- ``./git``, ``cmd /c gh …`` and a
+    dozen others still reach the same place, which the redirect's own docstring
+    says plainly. ``.exe`` is in because it is nearest the obvious spelling.
     """
     clauses = _clauses(command)
     if clauses and _starts_by_changing_directory(clauses[0]):
         clauses = clauses[1:]
     if len(clauses) != 1:
         return ""
-    return _first_token(clauses[0])
+    program = _first_token(clauses[0])
+    stem, dot, suffix = program.rpartition(".")
+    if dot and suffix.lower() in _PROGRAM_SUFFIXES:
+        return stem
+    return program
 
 
 def _directory_target(command: str) -> str:
@@ -2814,6 +3228,65 @@ def _refuse_listing(command: str) -> str:
         "those, run a command that reports them rather than one that lists."
     )
 
+
+#: Shell programs this project has a dedicated tool for, and what to say.
+_SHADOWED_PROGRAMS = {
+    "git": (
+        "the git tool, which runs it without a shell — and runs status, log, "
+        'diff --stat and branch listings without asking anyone. Pass ["log", '
+        '"--oneline", "-5"]-style arguments as a list.'
+    ),
+    "gh": (
+        "the github tool, which runs it without a shell — and runs repo view, "
+        "repo list, pr view, pr list, pr diff, issue view, issue list and "
+        'search without asking anyone. Pass ["repo", "list", "<user>"]-style '
+        "arguments as a list."
+    ),
+}
+
+
+def _refuse_tool_shadowing(command: str) -> str:
+    """"ERROR: …" for a shell line running a program that has its own tool.
+
+    ── WHAT THIS IS FOR ─────────────────────────────────────────────────────
+    Measured, three days after the `github` tool's argument bug shipped. One
+    malformed call was answered with "the arguments were not valid JSON" --
+    false, so uncorrectable -- and the model abandoned the tool. Every GitHub
+    call in the forty steps after that was ``run_command gh ...``: **one
+    approval each**, and the tool's own refusals (``gh auth``, ``gh secret``)
+    bypassed completely, because to ``run_command`` a line beginning ``gh`` is
+    just a line.
+
+    Four things already said not to: ``run_command``'s own description,
+    ``agent.SYSTEM``, the README, and the tool descriptions. They fail for the
+    reason ``_refuse_listing`` records about its own four -- not that they are
+    too gentle, but *where* they are: a description is read once the model has
+    already picked that tool.
+
+    ── WHY THIS IS A REFUSAL ────────────────────────────────────────────────
+    The same half that earns ``_refuse_listing`` its place. There is an exactly
+    equivalent tool and it is **strictly better**: free for reads rather than
+    one approval each, and carrying refusals the shell has none of. The model
+    has somewhere better to go and the error names it.
+
+    ── IT IS A REDIRECT, NOT A BOUNDARY ─────────────────────────────────────
+    ``cmd /c gh ...``, ``powershell gh ...``, ``python -c "..."`` and a dozen
+    other spellings reach the same place and none is caught -- the sentence
+    ``_refuse_listing`` already carries about ``cmd /c dir``, and it must be
+    kept here too. **Nothing is policed.** What this buys is that the obvious
+    spelling stops costing the user an approval.
+
+    ``_one_program`` rather than the first token, for everything its docstring
+    says: a leading ``cd`` is skipped, and a chained line returns "" and goes to
+    the gate untouched -- so ``npm test && git commit -am wip`` is still shown
+    and confirmed rather than refused on a technicality.
+    """
+    advice = _SHADOWED_PROGRAMS.get(_one_program(command))
+    if not advice:
+        return ""
+    return f"ERROR: do not run that through a shell — use {advice}"
+
+
 def _reject_command(root: Path, command: FromModel) -> str:
     """Why this command cannot run, or "". The gate and both handlers share it.
 
@@ -2834,7 +3307,11 @@ def _reject_command(root: Path, command: FromModel) -> str:
         return "ERROR: no command given"
     # Impossible before merely redundant: a `cd` to a directory that is not
     # there is the more specific answer, and `cd nowhere && dir` satisfies both.
-    return _refuse_missing_directory(root, command) or _refuse_listing(command)
+    return (
+        _refuse_missing_directory(root, command)
+        or _refuse_listing(command)
+        or _refuse_tool_shadowing(command)
+    )
 
 
 def run_command(root: Path, command: FromModel = "", **_ignored) -> str:
@@ -2871,6 +3348,111 @@ def command_runner(
         return _run_command(root, command, timeout, keep_waiting)
 
     return run
+
+
+#: What ``ask_user`` returns when there is nobody to ask.
+CANNOT_ASK = (
+    "ERROR: there is nobody to ask — this run has no terminal attached. Decide "
+    "with what you have and say what you assumed, or stop and explain what you "
+    "needed to know."
+)
+
+#: What ``ask_user`` returns once a run has spent its questions.
+ASKED_ENOUGH = (
+    "ERROR: you have already asked {spent} questions in this run, which is the "
+    "limit. Decide with what you have and say what you assumed."
+)
+
+#: How many questions one run may ask.
+#:
+#: A guess, labelled one. **Two**, because a model that asks instead of working
+#: has found a new way to spend the budget, and the measured need was one
+#: question: "the project directory is Downloads and I need to write somewhere
+#: else". A run that needs a third conversation is a run that should have ended
+#: and said so.
+_ASK_LIMIT = 2
+
+
+def ask_user(_root: Path, question: FromModel = "", **_ignored) -> str:
+    """Placeholder so ``HANDLERS`` has an entry. Replaced per run by ``asker``.
+
+    Unreachable in a real run: ``agent.run`` overrides this key the way it
+    overrides ``run_command``, because the channel to the user is a closure and
+    not something the model can pass. It exists at all because
+    ``set(TOOLS) == set(HANDLERS)`` is asserted, and because a tool whose
+    handler is missing fails as "no tool called ask_user", which would send the
+    model looking for a different spelling.
+    """
+    return CANNOT_ASK
+
+
+def asker(ask: Callable[[str], str] | None) -> Callable[..., str]:
+    """``ask_user`` with the terminal captured. For ``agent.run``.
+
+    ── WHY A LOOP THAT CANNOT ASK IS A LOOP THAT GUESSES ────────────────────
+    Measured, and this is the whole case for the tool. An agent was rooted in
+    ``Downloads`` and asked to scaffold a project somewhere else. Within three
+    steps it had diagnosed its own problem correctly -- *"my working directory
+    is locked to Downloads"* -- and the only action that would have helped was
+    asking the user to point it elsewhere. It had no channel. So it guessed: a
+    ``workdir`` parameter that does not exist, eight spellings of one ``mkdir``,
+    and finally a shell command with an absolute path. Fifteen steps, to avoid
+    one question.
+
+    A closure rather than a parameter, for ``command_runner``'s stated reason:
+    handlers are called ``handler(project, **call.arguments)`` and those
+    arguments are the model's, so anything reachable that way is something the
+    model can set. The *question* is the model's to write; the channel is not.
+
+    ``ask`` of ``None`` means nobody can be asked -- a piped ``mj do``, a
+    headless test -- and says so rather than hanging on a prompt no one will
+    see. That is ``keep_waiting``'s convention too: ``cli.terminal()`` passes
+    ``None`` when stdin is not a terminal rather than a callable that refuses.
+
+    The count is kept here, in the closure, because it is per run and this
+    object is built per run. ``agent`` would otherwise have to thread yet
+    another list into ``_run_one``, which is the coupling ``cli.Gate``'s
+    docstring declines for the same reason.
+    """
+    spent = 0
+
+    def ask_user(_root: Path, question: FromModel = "", **_ignored) -> str:
+        nonlocal spent
+        text = as_text(question).strip()
+        if not text:
+            return (
+                "ERROR: `question` was empty. Ask something specific, in one "
+                "sentence."
+            )
+        if ask is None:
+            return CANNOT_ASK
+        if spent >= _ASK_LIMIT:
+            return ASKED_ENOUGH.format(spent=spent)
+        spent += 1
+        try:
+            answer = ask(f"  {_one_line(text)}\n  your answer: ").strip()
+        except (EOFError, KeyboardInterrupt, UnicodeEncodeError):
+            # Not `StopRun`. Ctrl+C at a question means "I am not answering
+            # that", which the model can work with -- unlike Ctrl+C at the
+            # gate, where the thing being refused is an action and the only
+            # useful reading is "stop". `UnicodeEncodeError` for the reason
+            # `STILL_RUNNING` records: this becomes a real prompt, encoded with
+            # the console codepage, and the question is the model's text.
+            return "The user did not answer. Decide with what you have."
+        return answer or "The user did not answer. Decide with what you have."
+
+    return ask_user
+
+
+def _one_line(text: str) -> str:
+    """``text`` as a single line, so a prompt cannot be made of paragraphs.
+
+    The question is the model's words going straight into an ``input()``
+    prompt. A model that sends four lines and a bulleted list would otherwise
+    print all of it with ``your answer:`` lost somewhere above.
+    """
+    joined = " ".join(text.split())
+    return joined if len(joined) <= 200 else joined[:197] + "..."
 
 
 #: The question put to the user when a command outlives its limit.
@@ -3235,8 +3817,10 @@ def _argv(args, program: str) -> list[str] | str:
     with a non-string body — except for two coercions that are unambiguous and
     which models get wrong constantly:
 
-    - a leading literal ``"git"`` is **stripped**, because the model will send it
-      about half the time and the alternative is an error the user has to read;
+    - a leading literal copy of the program's own name — ``"git"`` for the git
+      tool, ``"gh"`` for the github one — is **stripped**, because the model will
+      send it about half the time and the alternative is an error the user has
+      to read;
     - an ``int`` element becomes ``str(5)``, which has exactly one sensible
       reading, unlike joining a list of lines.
 
@@ -3261,6 +3845,52 @@ def _argv(args, program: str) -> list[str] | str:
     if not argv:
         return f"ERROR: no arguments given — what should {program} do?"
     return argv
+
+
+def repaired_arguments(name: str, arguments: dict) -> dict:
+    """``arguments``, with a bare list put under the key it belongs to.
+
+    ``llm._parse_tool_calls`` hands back ``{"__not_object__": [...]}`` for a
+    payload that was valid JSON and not an object. For the two tools that take a
+    single array -- ``git`` and ``github`` -- that has **exactly one reading**,
+    which is the bar ``_argv``'s docstring already sets for its own coercions:
+    "exactly one sensible reading, unlike joining a list of lines".
+
+    Deliberately narrow on both sides. One property, and it must be an array: a
+    tool with two parameters has no unambiguous slot for a loose list, and
+    guessing one would be the opposite of this project's policy of saying what
+    it wants. Anything it cannot place comes back unchanged, and ``agent``
+    answers with the accurate error.
+
+    Lives here rather than in ``llm`` because it needs ``TOOLS``, and transport
+    does not know about tools -- an import edge worth keeping absent.
+    """
+    if set(arguments) != {"__not_object__"}:
+        return arguments
+    value = arguments["__not_object__"]
+    if not isinstance(value, (list, tuple)):
+        return arguments
+
+    tool = TOOLS.get(name)
+    properties = (tool.parameters.get("properties") or {}) if tool else {}
+    if len(properties) != 1:
+        return arguments
+    key, spec = next(iter(properties.items()))
+    if spec.get("type") != "array":
+        return arguments
+    return {key: list(value)}
+
+
+#: Prepended to the result when ``repaired_arguments`` placed a bare list.
+#:
+#: Said in the *result* rather than by refusing the call, because the call is
+#: unambiguous and refusing it would spend a step to teach a spelling. It does
+#: not begin with ``ERROR``, so ``agent._is_unproductive`` counts the step as
+#: the progress it is.
+REPAIRED_NOTE = (
+    "(note: your arguments arrived as a bare list; they were read as "
+    '{{"{key}": [...]}}. Send a JSON object next time.)'
+)
 
 
 def _refuse_sensitive_argument(argv: list[str]) -> str:
@@ -3487,6 +4117,8 @@ HANDLERS: dict[str, Callable[..., str]] = {
     "run_command": run_command,
     "git": git,
     "github": github,
+    "ask_user": ask_user,
+    "system_info": system_info,
 }
 
 

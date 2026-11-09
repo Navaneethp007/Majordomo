@@ -2087,14 +2087,34 @@ def test_only_the_broken_call_is_repaired(monkeypatch):
 
 
 def test_arguments_that_parse_to_something_other_than_an_object(monkeypatch):
-    """`json.loads('"hello"')` succeeds and is not a dict. The provider wants an
-    object string, so this is the same defect by another route."""
+    """`json.loads('"hello"')` succeeds and is not a dict. The provider still
+    wants an object string, so the echo is repaired the same way.
+
+    **It gets its own sentinel**, and that is the point of this test now. It
+    used to be `__malformed__`, shared with a genuine parse failure, so both
+    were answered with "the arguments were not valid JSON" -- a claim about the
+    payload that is false here, which the model therefore could not act on. See
+    `_parse_tool_calls` for the forty steps that cost.
+    """
     monkeypatch.setattr(llm, "_request", lambda *_a, **_kw: _tool_reply('"hello"'))
 
     reply = llm.complete_with_tools(MSG, NO_FALLBACK, "m", [])
 
-    assert reply.tool_calls[0].arguments == {"__malformed__": "hello"}
+    assert reply.tool_calls[0].arguments == {"__not_object__": "hello"}
+    # Still `broken`, so the echo is repaired: the unsendable arguments string
+    # is the same string whichever fault produced it.
     assert json.loads(reply.raw["tool_calls"][0]["function"]["arguments"]) == {}
+
+
+def test_a_genuine_parse_failure_keeps_the_other_sentinel(monkeypatch):
+    """The guard for the pair. The two faults need two messages, so they need
+    two sentinels, and a change that collapsed them again would be invisible
+    without this."""
+    monkeypatch.setattr(llm, "_request", lambda *_a, **_kw: _tool_reply('{"a": '))
+
+    reply = llm.complete_with_tools(MSG, NO_FALLBACK, "m", [])
+
+    assert reply.tool_calls[0].arguments == {"__malformed__": '{"a": '}
 
 
 # ---------------------------------------------------------------------------
@@ -3238,3 +3258,82 @@ def test_a_limit_that_says_it_has_already_cleared_still_says_that():
     headline = llm.failure_headline(per_minute(reset_in=0), "vendor/busy")
 
     assert "already cleared" in headline
+
+
+# ---------------------------------------------------------------------------
+# A server that rejects the `tools` payload
+#
+# Chat sends `chat_schemas()` on every turn now, and nothing retried without
+# them: both legs spent, the turn answered nothing, and every message failed
+# where before only `mj do` did. The sentence is `verify_model`'s own measured
+# one -- a self-hosted vLLM started without --enable-auto-tool-choice.
+# ---------------------------------------------------------------------------
+
+
+def _refuses_tools(monkeypatch):
+    """A transport that 400s any request carrying tools, and records each one."""
+    sent = []
+
+    def post(url, headers, json, timeout):
+        sent.append("tools" in json)
+        if "tools" in json:
+            r = failing(400)
+            r.text = '{"message": "tool choice requires --enable-auto-tool-choice"}'
+            return r
+        return ok()
+
+    monkeypatch.setattr(llm, "_post", post)
+    return sent
+
+
+def test_a_server_that_rejects_tools_is_asked_again_without_them(monkeypatch):
+    both_keys(monkeypatch)
+    sent = _refuses_tools(monkeypatch)
+
+    answer = llm.complete_detailed(MSG, BRAIN, BRAIN.chat_model, tools=[{"x": 1}])
+
+    assert answer.text == "ok", "the turn has to be answered, not lost"
+    # Both legs are tried with the tools first -- a 400 is not retryable, so it
+    # breaks to the fallback -- and only then are the tools dropped. The drop is
+    # the last request, once.
+    assert sent == [True, True, False]
+
+
+def test_the_tools_are_dropped_once_and_no_leg_is_paid_twice(monkeypatch):
+    """`not extra` is the guard: the retry has no tools, so a second 400 on the
+    retry cannot start a third attempt. Without it a server that 400s
+    everything would spend both legs again on every continuation."""
+    both_keys(monkeypatch)
+    sent = []
+
+    def post(url, headers, json, timeout):
+        sent.append("tools" in json)
+        r = failing(400)
+        r.text = "{}"
+        return r
+
+    monkeypatch.setattr(llm, "_post", post)
+
+    with pytest.raises(LLMError):
+        llm.complete_detailed(MSG, BRAIN, BRAIN.chat_model, tools=[{"x": 1}])
+
+    assert sent == [True, True, False, False]
+
+
+def test_a_401_is_not_a_tools_problem_and_is_not_retried(monkeypatch):
+    """Narrow on purpose. 400 means "the request was malformed as sent", which
+    is a claim about the payload; every other failure is about the account, the
+    quota or the wire, and dropping the tools would only hide it."""
+    both_keys(monkeypatch)
+    sent = []
+
+    def post(url, headers, json, timeout):
+        sent.append("tools" in json)
+        return failing(401)
+
+    monkeypatch.setattr(llm, "_post", post)
+
+    with pytest.raises(LLMError):
+        llm.complete_detailed(MSG, BRAIN, BRAIN.chat_model, tools=[{"x": 1}])
+
+    assert all(sent), "nothing should have been sent without the tools"
