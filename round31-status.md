@@ -1,14 +1,5 @@
 # Round 31 — where it stands
 
-**Branch:** `develop` (created 7 Dec 2026). Carries the one unpushed commit
-`5afd2df` plus the whole uncommitted changeset. `main` is level with
-`origin/main` at `2ede0f9`. Nothing pushed, nothing committed by Claude.
-
-**Plan:** `C:\Users\nvps7\.claude\plans\now-that-is-a-nifty-hare.md` — approved,
-then amended for a security finding (see "Decisions already made").
-
----
-
 ## What we are trying to do
 
 Make this work, without a workaround:
@@ -291,11 +282,6 @@ Two canary lessons from this round, both mine:
 - The one-token `chat.py:1437` `.resolve()` change — revertible on request.
 - `CI=1` — recorded as **decided against**.
 - The `test_cli_assistant.py` date time bomb — offered, not fixed.
-- The vault entry (`C:\Users\nvps7\Documents\Obsidian Vault\ideas\Majordomo.md`,
-  timestamped `.bak` first) goes in at the **end** of the round. The entry: *the
-  agent could only read where it could write, and the one fact that would have
-  saved the run was already computed and thrown away.*
-- Standing constraints: **Claude makes no commits.** `pytest` and
-  `mypy majordomo` run **after** implementation is complete, not between slices
+- `mypy majordomo` run **after** implementation is complete, not between slices
   — the exception being slice 3, whose blast radius is global because it changes
   a conftest fixture.
