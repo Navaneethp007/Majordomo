@@ -11,6 +11,7 @@ from majordomo.markers import (  # noqa: F401
     DIGEST_MARKER,
     DOCUMENT_CLOSE,
     DOCUMENT_OPEN,
+    FORGET_MARKER,
     HANDOFF_FAILED,
     NEEDS_AGENT_MARKER,
     PLAN_CLOSE,
@@ -148,6 +149,31 @@ _REMEMBER = (
 )
 
 
+#: The inverse, and it exists because the save half had none.
+#:
+#: Measured: a stored memory said he was "a full-stack developer at TCS". He
+#: said he is not and has never said so anywhere. The model answered *"I pulled
+#: that from a cached note that appears to be inaccurate. I'll disregard it
+#: going forward"* — honest, and **a promise it had no mechanism to keep**. The
+#: file was in the next morning's prefix, because nothing in a conversation
+#: could reach ``memory.delete_memory``.
+#:
+#: Says "the one it came from" rather than "the fact", because the marker
+#: carries a name: see ``wants_forgotten`` for why matching prose against
+#: stored prose is the wrong way to decide which file was meant.
+_FORGET = (
+    "\n\nThe memories listed above can be **wrong**. If he tells you a fact you "
+    "stated is not true, and it came from one of them, end your reply with a "
+    "line of its own naming that memory:\n\n"
+    f"{FORGET_MARKER} <the name in square brackets, exactly as listed above>\n\n"
+    "Say you will stop using it, not that you have deleted it: something else "
+    "acts on this line and asks him first. Only when a listed memory is "
+    "actually wrong — not for a fact that has merely changed, which is "
+    f"{REMEMBER_MARKER} with the new one, and not for anything you said that "
+    "came from somewhere else."
+)
+
+
 #: What the model emits around a plan worth carrying out. Parsed by
 #: ``wants_plan``, then offered — the agent is what actually runs it, and it
 #: still asks before every write and command.
@@ -253,6 +279,86 @@ def proposed_plan(reply: str) -> ProposedPlan | None:
     return ProposedPlan(plan=plan, kept=kept.strip() or plan)
 
 
+#: One numbered step: the number, its separator, and the text after it.
+#:
+#: ``\S`` after the space so a bare ``1.`` on its own line is not a step. The
+#: separator is ``.`` or ``)`` because briefs use both and nothing else is
+#: common enough to guess at.
+_NUMBERED_LINE = re.compile(r"^[^\S\n]*(\d{1,2})[.)][^\S\n]+(\S.*)$", re.MULTILINE)
+
+#: Above how many steps a list is declined, and how much of each is read.
+#:
+#: Both are limits on what goes in front of the model for a whole run, not on
+#: what a person may write. A brief with thirty numbered lines is a document,
+#: not a task, and a step whose text is three paragraphs would crowd out the
+#: task it is supposed to index.
+#:
+#: ── AND WHY THE LIST IS DECLINED RATHER THAN TRUNCATED ───────────────────
+#: It was truncated, and truncation makes two sentences elsewhere false.
+#: Measured on a brief of thirty-nine numbered lines: after marking the
+#: twentieth, ``progress_tracker`` answered *"every step is marked done — say
+#: what you changed and stop"* with nineteen steps of the brief untouched, and a
+#: model correctly reaching for step 21 was told *"`step` must be a number from
+#: 1 to 20"* about a task it can read for itself. Half a step list is a
+#: confident wrong answer, and ``steps_in`` errs towards ``[]`` everywhere else
+#: for exactly that reason. Declining degrades to "this brief has no step
+#: list", which is a state the whole product worked in before the tool existed.
+_MAX_STEPS = 20
+_MAX_STEP_CHARS = 120
+
+
+def steps_in(task: str) -> list[str]:
+    """The numbered steps a brief spells out, or ``[]`` if it does not spell any.
+
+    ── WHY THIS EXISTS ──────────────────────────────────────────────────────
+    Measured, one session: a brief with **seven numbered steps**, and nothing in
+    the product turned them into anything. ``proposed_plan`` reduces a plan to
+    two strings and hands the body to ``agent.run`` as one opaque ``task``;
+    ``AgentHandoff`` keeps the first non-blank line and *counts* the rest as
+    ``dropped``. So every guard in ``agent`` could ask whether one call worked
+    and none could ask which step the run had spent itself on, because no step
+    existed as an object. Thirty-eight steps, twenty-four of them on step two.
+
+    ── STRICT, BECAUSE A FALSE POSITIVE LASTS THE WHOLE RUN ─────────────────
+    A wrong step list is in front of the model for every turn of the run, so
+    every rule here errs towards answering ``[]``:
+
+    - **Outside fenced blocks**, via ``_outside_fences``, applied once to the
+      whole text — ``proposed_plan``'s offsets docstring has why that is done
+      in one pass and not by slicing. A numbered list inside a code block is a
+      code sample.
+    - **Starting at 1 and ascending by one.** A brief that merely mentions
+      "point 3" in prose yields nothing, and so does a list that skips. This is
+      the clause doing most of the work: prose contains stray numbers
+      constantly and almost never contains ``1.`` then ``2.`` then ``3.``.
+    - **At least two, and no more than ``_MAX_STEPS``.** One numbered line is a
+      sentence that happens to start with a digit; thirty of them are a
+      document. Both ends answer ``[]`` rather than returning part of a list —
+      the cap's own comment has what a truncated list made the tracker say.
+
+    Returns the step *texts*, in order, so the caller never has to care that
+    the numbering in the brief and the index in the list are off by one. Their
+      position in the list is their number minus one, and that is the only
+    place that arithmetic lives.
+    """
+    found = [
+        (int(number), text.strip())
+        for number, text in _NUMBERED_LINE.findall(_outside_fences(task))
+    ]
+    if not 2 <= len(found) <= _MAX_STEPS:
+        return []
+
+    steps: list[str] = []
+    for expected, (number, text) in enumerate(found, start=1):
+        if number != expected:
+            # Not a numbered list, or not one from the top. Everything before
+            # the break is discarded with it: a brief whose list starts at 3 is
+            # quoting something, and half a list is worse than none.
+            return []
+        steps.append(text[:_MAX_STEP_CHARS].strip())
+    return steps
+
+
 #: A hand-off marker and the rest of its line. ``.`` does not cross a newline,
 #: so this takes the marker and its task wherever the marker appears — matching
 #: how ``needs_agent`` *detects* one, which is anywhere at all.
@@ -296,6 +402,41 @@ def strip_remember(reply: str) -> str:
     if REMEMBER_MARKER not in reply:
         return reply
     head, _, _ = reply.partition(REMEMBER_MARKER)
+    return head.rstrip()
+
+
+def wants_forgotten(reply: str) -> str | None:
+    """The memory the model wants deleted, by name, if it asked for one.
+
+    ``wants_remembered``'s mirror, and the same discipline: a marker the model
+    was told to emit, parsed in Python. Whether a correction "sounds like" the
+    user wants a stored fact gone is not something to branch on -- which is also
+    why nothing here acts on it. ``chat`` offers; the user answers.
+
+    A **name**, deliberately, where ``wants_remembered`` returns a fact: that is
+    what ``memory.delete_memory`` takes, and the names are already in the prefix
+    as ``- [slug] description``. Asking for the fact instead would mean matching
+    prose against stored prose to decide which file was meant, and a wrong match
+    deletes the wrong memory.
+    """
+    if FORGET_MARKER not in reply:
+        return None
+    _, _, rest = reply.partition(FORGET_MARKER)
+    for line in rest.splitlines():
+        # The same stripping as above, plus the brackets the index renders the
+        # name inside -- a model copying `- [slug] …` off the screen sends
+        # `[slug]` about as often as `slug`, and both mean one file.
+        name = line.strip().strip("`").strip().strip("[]").strip()
+        if name:
+            return name
+    return None
+
+
+def strip_forget(reply: str) -> str:
+    """The reply without the marker line. ``strip_remember``'s mirror."""
+    if FORGET_MARKER not in reply:
+        return reply
+    head, _, _ = reply.partition(FORGET_MARKER)
     return head.rstrip()
 
 
@@ -642,6 +783,15 @@ def wrap_document(name: str, body: str) -> str:
       document-authored memory is offered for confirmation and then replays into
       every future conversation, which is precisely why ``propose`` never writes
       one directly.
+    - ``FORGET:`` — the same again, pointing the other way: a document that
+      names a memory gets a deletion offered for it, and what a file would want
+      deleted is whatever is true about the person reading it. Destructive where
+      ``REMEMBER:`` is additive, so it is the one place in this list where the
+      confirmation is the *only* thing between a quoted line and a lost fact.
+
+    The list is prose; the loop is derived from the registry, so a new marker is
+    defanged by filling in its row rather than by anyone remembering to come
+    back here.
 
     Defanged, not censored: a space goes in so the text still reads as written and
     can be discussed, while the exact-match parse no longer fires. The cost is
@@ -902,6 +1052,7 @@ def build_chat_system_prompt(context_text: str, today: str = "") -> str:
         + _HANDOFF_CARRIES
         + _PAST_FAILURES
         + _REMEMBER
+        + _FORGET
         + _PLAN
         + _DOCUMENT
     )

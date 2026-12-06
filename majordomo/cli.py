@@ -766,7 +766,11 @@ def _what_an_always_would_cover(name: str, arguments: dict) -> str:
     from majordomo import tools
 
     command = arguments.get("command")
-    return tools._approval_key(command) if isinstance(command, str) else ""
+    if not isinstance(command, str):
+        return ""
+    # The directory goes with it, because the prompt showed it: see
+    # `_approval_key`, which keys on every place the command was shown to go.
+    return tools._approval_key(command, arguments.get("directory", ""))
 
 
 def _ask_to_allow(name: str, arguments: dict, offer_always: bool = False) -> str:
@@ -875,15 +879,29 @@ class Gate:
         self._declined: set[str] = set()
 
     def forget(self) -> None:
-        """Start a new run. Called by ``chat.run_agent``.
+        """Start a new task. Called by ``chat.run_agent``.
 
-        One run, not one conversation, because ``terminal()`` is built once per
-        `mj chat` session: without this, a decline in one task would silently
-        block an unrelated later one and an ``a`` would grant a program for the
-        evening. ``mj do`` is one run per process and never needs it.
+        One **task**, not one conversation, because ``terminal()`` is built once
+        per `mj chat` session: without this, a decline in one task would
+        silently block an unrelated later one and an ``a`` would grant a program
+        for the evening. ``mj do`` is one run per process and never needs it.
+
+        Not one *run*, which is what it used to be: ``run_agent`` skips this on
+        a resume, because a resume is the same task by construction. Its comment
+        has the three runs that measured the difference.
         """
         self._allowed.clear()
         self._declined.clear()
+
+    def remembered(self) -> int:
+        """How many ``a`` answers are being carried. For the resume line.
+
+        A count, not the set: the caller is writing one line for a human, and
+        handing out the keys would let a reader build a second description of
+        what an approval covers. ``_approval_key``'s format is this class's
+        business and nobody else's.
+        """
+        return len(self._allowed)
 
     def __call__(self, name: str, arguments: dict) -> bool:
         # `repr` of the sorted items rather than `json.dumps`, to keep this

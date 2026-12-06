@@ -63,7 +63,7 @@ Inside the session:
 | `/context` | what memory and activity are loaded, and how large it has grown |
 | `/clear` | start fresh, keeping the loaded context |
 | `/read PATH` | hand it a document — text, PDF or Word — to talk about |
-| `/remember` | propose what from this conversation is worth keeping |
+| `/remember` | propose what from this conversation is worth keeping. And if it tells you something a memory got wrong, it offers to delete that memory — nothing is written or removed without a yes |
 | `/agent TASK` | put the agent to work without leaving the conversation |
 | `/continue` | pick the last agent run up from where it stopped, with everything it had read still in context. Typing `continue` on its own does the same thing once a run has stopped |
 | `/directory [PATH]` | where the agent works; with no path it just tells you |
@@ -108,24 +108,44 @@ mj sessions               list live / idle / blocked coding sessions
 
 ## What the agent may do
 
-Eleven tools: read, list, grep, write, edit, delete, run a command, **git**, **GitHub** via
+Twelve tools: read, list, grep, write, edit, delete, run a command — in the project or in a
+folder below it — **git**, **GitHub** via
 the `gh` CLI, one for **asking you a question** when it is stuck on something only you
-can settle, and one that reports **what machine it is on**. So `mj do "commit this"` and
+can settle, one for **marking off a step** of the task, and one that reports **what
+machine it is on**. So `mj do "commit this"` and
 `mj do "open a PR for this branch"` work.
+
+**Write your task as numbered steps and the agent tracks them.** A brief whose steps are
+numbered from 1 becomes a checklist the run can point at: the steps go in front of the
+model, it marks each one off as it lands, and `/continue` tells you which are finished
+rather than reprinting the brief. It also gives the run a way to notice it is stuck —
+once it has marked anything, going eight steps without marking anything new gets the
+next write or command refused, and the agent is told to ask you instead. A brief that is
+not written as numbered steps — or that runs to more than twenty of them, which is a
+document rather than a task — behaves exactly as it did before.
 
 | | |
 |---|---|
-| runs freely | read, list, grep, ask you a question, system info · `git status`, `log`, `diff --stat` · `gh repo view`, `repo list`, `pr view`, `pr list`, `issue view` |
-| shown and confirmed | write, edit, delete, any shell command · `git commit`, `add`, `checkout`, `push` · git commands that print file contents. Answer `a` and that *program* needs no further approval this task |
+| runs freely | read, list, grep, ask you a question, mark off a step, system info · `git status`, `log`, `diff --stat` · `gh repo view`, `repo list`, `pr view`, `pr list`, `issue view` |
+| shown and confirmed | write, edit, delete, any shell command · `git commit`, `add`, `checkout`, `push` · git commands that print file contents. Answer `a` and that *program, in that folder,* needs no further approval this task — including after `/continue`, which picks the same task back up |
 | asked about again | any command past `brain.agent_command_timeout` (120s) — it is still running while you decide |
 | stopped on a budget | any task past `brain.agent_max_steps` (24 model calls) — or sooner, if four steps in a row change nothing and learn nothing |
-| refused outright | credential files · force-pushing · `gh auth`, `gh secret` · a command that only lists, which `list_files` does for free · a command that runs `git` or `gh`, which their own tools do without a shell and without asking for reads · a write that could not apply, before you are asked about it |
+| refused outright | credential files · force-pushing · `gh auth`, `gh secret` · a command that only lists, which `list_files` does for free · a command that runs `git` or `gh`, which their own tools do without a shell and without asking for reads · `gh repo view <owner>`, which returns that account's profile page and nothing about the rest · the third command from one package that stopped on a question nothing could answer · `mkdir`, which nothing needs — `write_file` makes the folders on its way · a write or command once eight steps have passed with nothing new marked · a write, or a command naming a folder, that could not work — before you are asked about it |
 
 Those last two refusals are **redirects, not boundaries**. `git.exe` counts as `git`, but
 `cmd /c dir`, `./git status` and `powershell gh ...` reach the same places and are not
 caught; what the refusal buys is
 that the obvious spelling stops costing you an approval, and that the agent is pointed at
 the tool rather than left guessing at a shell.
+
+**A command that asks a question cannot be answered, and is not reported as a success.**
+Commands run with no input attached, so an interactive one — `npx create-next-app` with no
+project name, `npm init` without `-y` — prints its question into a closed pipe and stops
+there. Several of them exit `0` having done nothing at all, which reads as success. When a
+command stops mid-question the result says so and quotes the question, and if the same
+package does it three times in one run the third is refused and the agent is told to ask
+you instead — keyed on the package, so `npx tsc` and `npx vitest` stay available after
+`npx create-next-app` has used the budget up.
 
 **Ctrl+C means two different things, at two prompts.** At `allow this? [y/N]` it stops the
 whole run — the report and everything the run did are still shown, and you are back in the

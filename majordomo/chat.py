@@ -372,7 +372,7 @@ def run(
 
         # Strip the marker first — it was never meant to be read, and
         # storing it would put the protocol token in the transcript.
-        reply, remember = _proposed_memory(reply)
+        reply, remember, forget = _proposed_memories(reply)
         reply, plan = _proposed_plan(reply)
         if plan:
             # The plan wins, decided here rather than left to the prompt.
@@ -434,6 +434,15 @@ def run(
                 _save_memory(remember, config, terminal)
             except KeyboardInterrupt:
                 # Declines the memory and stays in the conversation.
+                terminal.write("")
+
+        # Beside the save, and after the answer, for the same reason: you are
+        # being asked about a deletion and the thing that prompted it should be
+        # on screen above the question.
+        if forget:
+            try:
+                _drop_memory(forget, config, terminal)
+            except KeyboardInterrupt:
                 terminal.write("")
 
         # Last, because saying yes here runs an agent for several minutes, and
@@ -1402,11 +1411,36 @@ def project_directory(
     # `file_parent_named_in` exists because "my resume at
     # C:\\Users\\nvps7\\Downloads\\x.pdf" satisfies neither of the other two,
     # and the fall-through answer was the home directory.
+    #
+    # `allow_new=True` here, and the second time this function has had to learn
+    # it. Measured: "read the resume at …\Downloads\x.pdf … create a Next.js app
+    # in a new folder at C:\Users\nvps7\portfolio" offered **Downloads**,
+    # because the only rule that reads an absolute path demanded `is_dir()` and
+    # the folder whose creation was the task is not there yet. The site was
+    # built where nothing could reach it.
+    #
+    # `_settleable` is what makes it safe, and its docstring was already written
+    # about exactly this task: `settle_directory` refuses a root that is not
+    # there -- a rule that stays, because `write_file` creates parents and a
+    # typo would populate a bogus tree -- so the answer is the parent, where the
+    # agent can actually be put and from which it writes `portfolio/package.json`
+    # folder and all. Both pieces existed; both were wired only into the
+    # disagreement re-ask above.
+    named = directory_named_in(task, allow_new=True)
     here = (
-        directory_named_in(task)
+        # Guarded rather than relying on `_settleable("")`, which happens to
+        # answer "" because `Path("")` is `Path(".")` and that is a directory.
+        # Correct by accident is not a rule anyone can read.
+        (_settleable(named) if named else "")
         or file_parent_named_in(task)
         or child_named_in(task)
-        or str(Path.cwd())
+        # Resolved, so the directory *offered* is the one the agent is actually
+        # given. `settle_directory` resolves the answer on the way out, so an
+        # unresolved default here meant the prompt could show one spelling and
+        # the agent get another. Invisible until this session's shell handed
+        # Python a `c:\…` cwd while `resolve()` answered `C:\…`, which turned a
+        # green suite red without a line of the code having changed.
+        or str(Path.cwd().resolve())
     )
     return _ask_where(session, here, terminal)
 
@@ -1526,6 +1560,95 @@ def meant_continue(line: str, session: Session) -> bool:
     )
 
 
+def _resuming_line(saved: dict, terminal: Terminal = HEADLESS) -> str:
+    """One line saying what is being picked up. Not the brief again.
+
+    This used to be ``f"[picking up where it stopped: {task}]"`` -- the *whole*
+    task, verbatim, on every resume. Measured on a real conversation: three
+    resumes, three copies of the same six-point brief, unchanged, and not one
+    word about what had already been spent on it. The task is three lines up
+    the screen in the transcript; what the reader does not have is the state.
+
+    So: the steps already gone, that the tool results are still in context (the
+    thing ``save_run`` exists for and the reason a resume beats starting over),
+    and the approvals being kept -- which is the one place that fact is said,
+    because an approval granted in an earlier run and spent silently in this one
+    would be an approval nobody saw being used.
+
+    Both counts are duck-typed and both degrade to silence: ``turns_used`` is
+    absent from a run file written before it existed, and ``remembered`` is
+    absent from the headless gate and from every test lambda.
+    """
+    parts = []
+    spent = saved.get("turns_used")
+    if isinstance(spent, int) and spent > 0:
+        parts.append(f"{spent} steps already spent")
+
+    done, total = _finished_steps(saved)
+    if done:
+        which = ", ".join(str(number) for number in done)
+        parts.append(
+            f"step {which} of {total} finished"
+            if len(done) == 1
+            else f"steps {which} of {total} finished"
+        )
+
+    parts.append("what it learned is still in context")
+
+    remembered = getattr(terminal.confirm, "remembered", None)
+    kept = remembered() if callable(remembered) else 0
+    if kept:
+        thing = "approval" if kept == 1 else "approvals"
+        parts.append(f"the {kept} {thing} you gave still stand")
+
+    return f"[continuing — {', '.join(parts)}]"
+
+
+def _finished_steps(saved: dict) -> tuple[list[int], int]:
+    """Which of the task's numbered steps a stopped run marked done, and how many
+    there are. ``([], 0)`` for a task that was not written as numbered steps.
+
+    ── WHY THIS IS NOT A DERIVATION ─────────────────────────────────────────
+    ``last_handoff``'s docstring is blunt about the alternative: *"asking a
+    model to compose 'what is left' is precisely the step that has failed every
+    time."* This composes nothing. It reads back the ``progress`` calls the run
+    actually made and subtracts them from the steps the task actually spelled
+    out, so the worst it can be is incomplete — never wrong.
+
+    Both halves come from the run file, and both are re-derived rather than
+    stored: ``steps_in`` from the saved task, the marks from the saved messages
+    through ``steps_from_messages``. So a run saved before any of this existed
+    answers ``([], 0)`` and the caller says nothing, which is the degradation
+    the rest of ``_resuming_line`` already has.
+
+    A mark whose result is an ``ERROR`` is skipped: a bad step number is a call
+    the tool refused, and counting it would report a step finished because the
+    model asked for one that does not exist.
+    """
+    # Imported here rather than at module scope, like every other reach into
+    # `agent` from this file: `chat` is what `agent` is launched from, and the
+    # lazy import is what keeps that one-directional.
+    from majordomo import agent as agent_mod
+    from majordomo import prompts, tools
+
+    total = len(prompts.steps_in(str(saved.get("task") or "")))
+    if not total:
+        return [], 0
+
+    marks: dict[int, str] = {}
+    for step in agent_mod.steps_from_messages(saved.get("messages") or []):
+        if step.name != "progress" or step.result.startswith("ERROR"):
+            continue
+        number = tools.step_number(step.arguments.get("step"))
+        if number is None or not 1 <= number <= total:
+            continue
+        # Last word wins, exactly as the tool's own roll-up does: a step marked
+        # blocked and then done is done.
+        state = tools.as_text(step.arguments.get("state")).strip().casefold()
+        marks[number] = state or "done"
+    return sorted(n for n, state in marks.items() if state == "done"), total
+
+
 def _continue_the_agent(session: Session, config: Config, terminal: Terminal) -> None:
     """Pick up the last agent run. Shared by ``/continue`` and the bare word.
 
@@ -1542,7 +1665,7 @@ def _continue_the_agent(session: Session, config: Config, terminal: Terminal) ->
     saved = load_run(session)
     if saved:
         task = str(saved.get("task") or "")
-        terminal.write(f"[picking up where it stopped: {task}]")
+        terminal.write(_resuming_line(saved, terminal))
         run_agent(session, config, task, terminal, resume=saved)
         return
 
@@ -1666,14 +1789,24 @@ def run_agent(
         # attempts. This is the same fact in the one line the caller stores.
         return "no directory to work in"
 
-    # One run's worth of memory, not one conversation's. `cli.terminal()` builds
-    # its gate once per `mj chat` session, so without this a call declined in
-    # one task would be auto-declined in an unrelated later one, and an `a`
-    # given for one task would still be granting that program an hour later.
-    # Duck-typed because the headless default and every test lambda have no such
-    # method and need none.
+    # One *task's* worth of memory, not one conversation's and not one run's.
+    # `cli.terminal()` builds its gate once per `mj chat` session, so without
+    # this a call declined in one task would be auto-declined in an unrelated
+    # later one, and an `a` given for one task would still be granting that
+    # program an hour later. Duck-typed because the headless default and every
+    # test lambda have no such method and need none.
+    #
+    # ── AND WHY A RESUME KEEPS IT ────────────────────────────────────────
+    # "This task" was being read as "this call of `agent.run`", and a resume is
+    # the same task by construction -- `_continue_the_agent` passes the stored
+    # one. Measured on a real conversation: run 1 was given an `a` on `npm`,
+    # run 2 asked about `npm` again, and run 3 opened with a prompt the user
+    # declined and then spent its whole budget re-sending that one command. The
+    # declines matter as much as the approvals: `_declined` is what answers
+    # "declined already - not asking again", and carrying it would have ended
+    # that run at its first step instead of its fourth.
     forget = getattr(terminal.confirm, "forget", None)
-    if callable(forget):
+    if callable(forget) and resume is None:
         forget()
 
     try:
@@ -2571,6 +2704,123 @@ def _save_memory(description: str, config: Config, terminal: Terminal = HEADLESS
 
     terminal.write(f"  saved as {written.name}")
     return True
+
+
+def _drop_memory(name: str, config: Config, terminal: Terminal = HEADLESS) -> bool:
+    """Ask, then delete one memory. ``_save_memory``'s mirror.
+
+    ── WHY THIS EXISTS ──────────────────────────────────────────────────────
+    A memory said the user was "a full-stack developer at TCS". He said he is
+    not and never has been. The model agreed and said *"I'll disregard it going
+    forward"* — **a promise it had no mechanism to keep**: the file was in the
+    next morning's prefix. ``memory.delete_memory`` existed and ``mj remember
+    --forget NAME`` reached it, but nothing did from inside the conversation
+    where a wrong memory actually shows itself.
+
+    ── WHAT IT SHOWS BEFORE ASKING, AND WHY THAT IS NOT COSMETIC ────────────
+    The stored fact, read back by name. The model chose that name, out of an
+    index it was shown, and a model can misread an index — so what is confirmed
+    has to be *the file's own text* rather than the model's account of it.
+    Approving "forget navaneeth-prabha-full-stack-developer-tcs" is approving a
+    slug; approving the sentence it holds is approving the deletion.
+
+    An unknown name says so rather than silently doing nothing, which is
+    ``delete_memory``'s own distinction — it returns a bool for "there was
+    nothing there" — and here it means the model named something that is not a
+    memory, which the user should hear about rather than infer from silence.
+    """
+    from majordomo import memory as memory_mod
+
+    if not config.memory.enabled:
+        terminal.write("[memory is disabled in config]")
+        return False
+
+    stored = memory_mod.read_memory(name)
+    if stored is None:
+        terminal.write(f"\n  [no memory named {name!r} — nothing to forget]")
+        return False
+
+    terminal.write(f"\n  [{stored.type}] {stored.description}")
+    if not terminal.yes("  forget this? [y/N] "):
+        return False
+
+    try:
+        existed = memory_mod.delete_memory(name)
+    except memory_mod.MemoryError_ as exc:
+        terminal.write(f"  not forgotten: {exc}")
+        return False
+
+    # `read_memory` found it a moment ago, so a False here is a file that went
+    # away underneath us -- said, not swallowed, because the user just approved
+    # a deletion and is owed the outcome either way.
+    terminal.write(f"  forgot {name}" if existed else f"  {name} was already gone")
+    return True
+
+
+def _proposed_memories(reply: str) -> tuple[str, str | None, str | None]:
+    """Both memory markers, read off **one** reply. What to show, keep, drop.
+
+    ── WHY THESE CANNOT BE CHAINED ──────────────────────────────────────────
+    They were, and it dropped half the cases. Each stripper truncates at *its
+    own* marker, so feeding the first one's output to the second hides anything
+    that sat below::
+
+        FORGET first     remember='…'  forget='works-at-tcs'
+        REMEMBER first   remember='…'  forget=None            <- gone
+
+    Not an unlucky half, either: a ``REMEMBER:`` and a ``FORGET:`` together is
+    precisely the correction this feature exists for -- "that is wrong, and here
+    is the right version" -- and ``_FORGET``'s own text contemplates it. Worse,
+    **both prompt blocks tell the model their line goes last**, so which marker
+    lands first is the model's to pick and nothing downstream may rely on it.
+    The user was offered the new memory, never asked about the wrong one, and
+    never told a deletion had been proposed.
+
+    So both are read from the original text, and the **earlier** marker decides
+    the cut. Length stands in for position because each stripper returns a
+    prefix of the same string, so the shorter answer is the earlier cut -- and
+    where a marker is absent its stripper returns the whole reply, which is the
+    longest of all and therefore never wins.
+
+    ``_proposed_memory``'s placeholder is reapplied afterwards rather than
+    competing on length: ``"(noted)"`` is not a prefix of anything and would win
+    that comparison by being short.
+
+    ``_proposed_plan`` stays chained below this, and that is not an oversight.
+    It returns the plan **in** the text by design -- you have to see what you are
+    approving -- so it truncates nothing and can hide nothing under it.
+    """
+    after_remember, remember = _proposed_memory(reply)
+    after_forget, forget = _proposed_forget(reply)
+
+    shown = min(after_remember, after_forget, key=len)
+    if not shown.strip() and remember:
+        # `_proposed_memory`'s rule, preserved: an empty assistant turn is
+        # stored, replayed and resumed as a blank.
+        shown = "(noted)"
+    return shown, remember, forget
+
+
+def _proposed_forget(reply: str) -> tuple[str, str | None]:
+    """Split a reply into what to show and the memory it asked to drop.
+
+    ``_proposed_memory``'s mirror, and pure for the same reason: the marker has
+    to come out of the text *before* anything is printed or stored, and the
+    question about it has to come *after*, or you are approving a deletion
+    before you have seen what produced it.
+
+    Unlike that one, a reply stripped to nothing is **not** rewritten to a
+    placeholder. ``REMEMBER:`` can legitimately be a whole reply ("noted"); a
+    bare ``FORGET:`` with no prose would mean the model deleted something
+    instead of answering, and the empty-reply guard in ``session.send`` is the
+    right place for that to surface rather than here.
+    """
+    from majordomo import prompts
+
+    name = prompts.wants_forgotten(reply)
+    if name is None:
+        return reply, None
+    return prompts.strip_forget(reply), name
 
 
 def _proposed_plan(reply: str) -> tuple[str, str | None]:

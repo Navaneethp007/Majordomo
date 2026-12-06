@@ -153,6 +153,185 @@ def test_every_tool_refuses_an_escaping_path(project):
 
 
 # ---------------------------------------------------------------------------
+# The second base: a path may also sit under a directory reads are allowed from
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def two_bases(tmp_path):
+    """A read base and a project root that is *not* under it.
+
+    Both are pinned under `tmp_path` on purpose. The read base must never be
+    computed as `Path.home()` inside the code under test, because `tempdir` is
+    itself under the home directory on this platform:
+
+        tempdir: C:\\Users\\nvps7\\AppData\\Local\\Temp
+        home   : C:\\Users\\nvps7
+
+    So a base of `Path.home()` would quietly contain every `tmp_path` in the
+    suite, and every "this path is outside the project" test above would pass
+    while asserting nothing. The guard would look like it worked and its tests
+    would have stopped testing it.
+    """
+    base = tmp_path / "home"
+    (base / "Downloads").mkdir(parents=True)
+    (base / "Downloads" / "resume.txt").write_text("NAME\n", encoding="utf-8")
+    (base / ".git-credentials").write_text(
+        "https://user:hunter2@github.com\n", encoding="utf-8"
+    )
+
+    root = tmp_path / "work" / "proj"
+    root.mkdir(parents=True)
+    (root / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+
+    (tmp_path / "nowhere").mkdir()
+    (tmp_path / "nowhere" / "x.txt").write_text("x\n", encoding="utf-8")
+    return base, root
+
+
+def test_a_path_under_the_read_base_resolves(two_bases):
+    """The motivating case: the task names a file the project does not contain.
+
+    "Read the resume in Downloads and build a portfolio in portfolio/" had no
+    action that could satisfy it, because the file tools could only read where
+    they could write.
+    """
+    base, root = two_bases
+    wanted = base / "Downloads" / "resume.txt"
+
+    assert tools.resolve(root, str(wanted), read_base=base) == wanted.resolve()
+
+
+def test_the_project_stays_readable_when_it_lives_outside_the_read_base(two_bases):
+    """Why both bases are allowed rather than only the wider one: a project can
+    sit outside the profile the read base names (`D:\\code\\x`)."""
+    base, root = two_bases
+
+    assert tools.resolve(root, "app.py", read_base=base).name == "app.py"
+    assert tools.resolve(root, ".", read_base=base) == root.resolve()
+
+
+def test_a_path_under_neither_base_is_still_refused(two_bases):
+    base, root = two_bases
+    stranger = base.parent / "nowhere" / "x.txt"
+
+    with pytest.raises(tools.OutsideProject):
+        tools.resolve(root, str(stranger), read_base=base)
+
+
+def test_the_refusal_names_both_places_it_looked(two_bases):
+    """A model told only "outside the project" when the project is not the only
+    place it may read has been given a reason it can disprove, and SYSTEM tells
+    it a refusal will not change on a second attempt."""
+    base, root = two_bases
+    stranger = base.parent / "nowhere" / "x.txt"
+
+    with pytest.raises(tools.OutsideProject) as caught:
+        tools.resolve(root, str(stranger), read_base=base)
+
+    assert str(root.resolve()) in str(caught.value)
+    assert str(base.resolve()) in str(caught.value)
+
+
+@pytest.mark.parametrize("where", ["base", "root"])
+def test_a_credential_is_refused_under_both_bases(two_bases, where):
+    """The test that matters most in this change.
+
+    The root used to be the wall and the denylist was the second one. With a
+    read base set, the denylist is the *only* wall, so it has to hold on both
+    sides of it.
+    """
+    base, root = two_bases
+    if where == "base":
+        target = base / ".git-credentials"
+    else:
+        target = root / ".env"
+        target.write_text("KEY=hunter2", encoding="utf-8")
+
+    with pytest.raises(tools.Sensitive):
+        tools.resolve(root, str(target), read_base=base)
+
+
+def test_no_read_base_is_byte_identical_to_before(two_bases):
+    """`None` means confined, so the twelve call sites that never pass it keep
+    today's behaviour — including the wording of the refusal they produce."""
+    base, root = two_bases
+    wanted = str(base / "Downloads" / "resume.txt")
+
+    with pytest.raises(tools.OutsideProject) as without:
+        tools.resolve(root, wanted)
+    with pytest.raises(tools.OutsideProject) as explicit:
+        tools.resolve(root, wanted, read_base=None)
+
+    assert str(without.value) == str(explicit.value)
+    assert "outside the project directory" in str(without.value)
+    assert str(base.resolve()) not in str(without.value)
+
+
+def test_the_two_spellings_of_read_file_differ_only_in_their_base(two_bases):
+    """The seam itself: one body, two reaches.
+
+    `HANDLERS["read_file"]` is confined and the per-run product is not, and
+    both have to be pinned. The confined one especially — 72 tests and
+    `chat.read_into` call `tools.read_file(project, …)` directly, and if that
+    spelling quietly widened, every one of them would still pass while the
+    thing they assert had stopped being true. A canary that gave the bare
+    `read_file` a base of `Path.home()` broke nothing at all until this test
+    existed.
+    """
+    base, root = two_bases
+    wanted = str(base / "Downloads" / "resume.txt")
+
+    confined = tools.read_file(root, path=wanted)
+    assert "ERROR" in confined and "NAME" not in confined
+
+    widened = tools.reader(base)(root, path=wanted)
+    assert "NAME" in widened
+
+    # And the wider spelling is no laxer about anything else: same body.
+    assert "ERROR" in tools.reader(base)(root, path=str(base / ".git-credentials"))
+    assert "ERROR" in tools.reader(base)(root, path=str(base.parent / "nowhere" / "x.txt"))
+
+
+def test_the_home_directory_is_the_suites_own_and_both_spellings_agree(tmp_path):
+    """The read base defaults to the user's profile, so the suite must not be
+    able to see the developer's real one — and the two spellings of "home" have
+    to give the same answer.
+
+    `Path.home()` and `expanduser` are both used in this project
+    (`paths.py:18`, `scaffold.py:130` against `config.py:1551`,
+    `chat.py:1324`). Faking only one would leave a test pointing at the real
+    profile through the other, which is the kind of hole that is invisible
+    until it has already read something.
+
+    **This test deliberately does not request `isolated_user_profile`.** Asking
+    for it by name would pass whether or not the fixture is autouse, which is
+    the only property worth asserting — a guarantee that holds only for the
+    tests that remember to ask for it is not a guarantee. Caught by a canary
+    that did exactly that.
+    """
+    home = Path.home()
+
+    # Under this test's own tmp_path, so it cannot be the developer's profile.
+    assert tmp_path in home.parents
+
+    # And not tmp_path itself, or every "outside the project" assertion in this
+    # file would sit inside the home directory and test nothing.
+    assert home != tmp_path
+
+    assert Path("~").expanduser() == home
+    assert Path("~/Downloads/resume.pdf").expanduser().parent.parent == home
+
+    # Both variables, not just the one this platform happens to read first:
+    # Windows takes USERPROFILE and POSIX takes HOME, and a fixture that set
+    # only one would leave the other platform reading the real profile — which
+    # no test running *here* could ever catch.
+    assert os.environ["USERPROFILE"] == str(home)
+    assert os.environ["HOME"] == str(home)
+    assert "HOMEDRIVE" not in os.environ and "HOMEPATH" not in os.environ
+
+
+# ---------------------------------------------------------------------------
 # The read tools
 # ---------------------------------------------------------------------------
 
@@ -1298,6 +1477,58 @@ def test_every_declared_parameter_is_one_the_handler_accepts():
             assert parameter in accepts, f"{name} declares {parameter!r} and cannot take it"
 
 
+def test_the_per_run_spellings_accept_what_the_schema_declares():
+    """The test above checks `HANDLERS`, which is not what a run uses.
+
+    Four tools are replaced per run by a factory's product, and that product is
+    what the model's arguments actually reach. So the one test that exists to
+    catch schema/handler divergence was blind to the spelling that matters: a
+    factory whose inner signature dropped `path` would answer every real call
+    with `ERROR: bad arguments` while this file stayed green.
+    """
+    import inspect
+
+    per_run = {
+        "run_command": tools.command_runner(30, None),
+        "ask_user": tools.asker(None),
+        "progress": tools.progress_tracker(["one"]),
+        "read_file": tools.reader(None),
+    }
+
+    for name, handler in per_run.items():
+        accepts = set(inspect.signature(handler).parameters)
+        for parameter in tools.declared(name):
+            assert parameter in accepts, (
+                f"the per-run {name} declares {parameter!r} and cannot take it"
+            )
+
+
+def test_the_captured_values_are_not_parameters_the_model_could_send():
+    """Why every one of those four is a closure.
+
+    `handler(project, **call.arguments)` does not filter the arguments against
+    the schema — an unknown one is merely named afterwards — so anything in a
+    handler's signature is model-settable. A `read_base` parameter would let a
+    run widen its own base to the whole disk; a `timeout` parameter would let
+    it grant itself the extension the limit exists to withhold.
+    """
+    import inspect
+
+    captured = {
+        "read_file": (tools.reader(Path("C:/")), ["read_base"]),
+        "run_command": (tools.command_runner(30, None), ["timeout", "keep_waiting"]),
+        "progress": (tools.progress_tracker(["one"]), ["steps"]),
+        "ask_user": (tools.asker(None), ["ask"]),
+    }
+
+    for name, (handler, hidden) in captured.items():
+        accepts = set(inspect.signature(handler).parameters)
+        for parameter in hidden:
+            assert parameter not in accepts, (
+                f"the per-run {name} lets the model set {parameter!r}"
+            )
+
+
 def test_an_argument_the_tool_does_not_take_is_named(project):
     """The fix for the *class* of loop rather than for one parameter.
 
@@ -1358,18 +1589,22 @@ def test_only_world_changing_tools_need_confirmation():
     change the world is either always gated or gated by a predicate.
     """
     free = {name for name, tool in tools.TOOLS.items() if not tool.needs_confirmation}
-    # `ask_user` and `system_info` are the two free tools that are not reads of
-    # the project, and they belong here for the same reason the reads do: they
-    # cannot change anything. A confirmation prompt in front of a question would
-    # be two prompts for one question, and the thing being "approved" would be
-    # the model's wish to speak; `system_info` takes no arguments and reports
-    # facts about the machine, which is the alternative to it guessing a gated
-    # shell command for the same answer.
+    # `ask_user`, `progress` and `system_info` are the free tools that are not
+    # reads of the project, and they belong here for the same reason the reads
+    # do: they cannot change anything. A confirmation prompt in front of a
+    # question would be two prompts for one question, and the thing being
+    # "approved" would be the model's wish to speak; `system_info` takes no
+    # arguments and reports facts about the machine, which is the alternative to
+    # it guessing a gated shell command for the same answer; and `progress`
+    # writes nothing but a sentence back to the model — gating it would put a
+    # prompt in front of the one call the run wants to be cheapest, which is the
+    # whole reason it can be asked for at all.
     assert free == {
         "read_file",
         "list_files",
         "grep",
         "ask_user",
+        "progress",
         "system_info",
     }
 
@@ -1438,6 +1673,14 @@ def test_describe_call_shows_what_you_are_approving():
         "service-account.json",
         "secrets.yaml",
         "credentials.toml",
+        # Measured as readable against a real home directory, which is what a
+        # read base makes this list responsible for.
+        ".git-credentials",
+        ".bash_history",
+        ".config/gh/hosts.yml",
+        "AppData/Roaming/GitHub CLI/hosts.yml",
+        ".majordomo/chats/20261205-2207.jsonl",
+        ".majordomo/config.yml",
     ],
 )
 def test_credential_files_are_refused_even_inside_the_project(project, path):
@@ -1456,7 +1699,18 @@ def test_credential_files_are_refused_even_inside_the_project(project, path):
 
 @pytest.mark.parametrize(
     "path",
-    ["app.py", "environment.py", "keyboard.py", "notes.md", "sub/deep.py", "envoy.txt"],
+    [
+        "app.py",
+        "environment.py",
+        "keyboard.py",
+        "notes.md",
+        "sub/deep.py",
+        "envoy.txt",
+        # An Ansible inventory, which is why `hosts.yml` is sensitive only in
+        # the GitHub CLI's own directories and not by name.
+        "deploy/hosts.yml",
+        "inventory/hosts.yml",
+    ],
 )
 def test_ordinary_files_are_not_caught_by_the_denylist(project, path):
     """A denylist that eats environment.py or keyboard.py would be worse than
@@ -1466,6 +1720,27 @@ def test_ordinary_files_are_not_caught_by_the_denylist(project, path):
     target.write_text("x = 1", encoding="utf-8")
 
     assert tools.resolve(project, path).name == Path(path).name
+
+
+def test_the_saved_conversations_are_refused_whatever_they_are_called(project):
+    """The sharpest entry in the denylist, and the only one that is a directory
+    rather than a name.
+
+    A transcript is not named like a credential — it is a date — so none of the
+    per-file rules would catch one. But `~/.majordomo/chats` holds every saved
+    conversation, which means every key, connection string and confidence
+    anyone ever typed into one. It is listed as a directory so that whatever is
+    added under it later is covered on arrival.
+    """
+    saved = project / ".majordomo" / "chats" / "20261205-2207.jsonl"
+    saved.parent.mkdir(parents=True)
+    saved.write_text('{"text": "my key is sk-hunter2"}\n', encoding="utf-8")
+
+    with pytest.raises(tools.Sensitive):
+        tools.resolve(project, ".majordomo/chats/20261205-2207.jsonl")
+
+    result = tools.read_file(project, path=".majordomo/chats/20261205-2207.jsonl")
+    assert "ERROR" in result and "hunter2" not in result
 
 
 def test_a_credential_file_cannot_be_written_either(project):
@@ -4171,28 +4446,69 @@ def test_the_program_an_approval_could_generalise_over(command, program):
     assert tools._one_program(command) == program
 
 
-@pytest.mark.parametrize(
-    "command, key",
-    [
-        # No leading `cd`: an empty place, which is the project root.
-        ("npm install", "\x00npm"),
-        ("cd app && npm install", "app\x00npm"),
-        # The operand is part of the key, so the same program somewhere else is
-        # a different approval and gets asked about.
-        ("cd other && npm install", "other\x00npm"),
-        # Literal text, not a resolved path: a different spelling asks again,
-        # which is the safe direction.
-        ("cd ./app && npm install", "./app\x00npm"),
-        # Nothing to remember, so nothing is offered.
-        ("npm install && rm -rf dist", ""),
-    ],
-)
-def test_what_an_approval_remembers_includes_where_it_was_to_run(command, key):
+def test_what_an_approval_remembers_includes_where_it_was_to_run():
     """`_one_program` skips a leading directory change, and the operand it skips
     is part of what the user was shown and approved. Keyed on the program alone,
     an `a` for `cd app && npm install` also covered `cd C:\\elsewhere && npm run
-    whatever` -- a different `package.json` and arbitrary code."""
-    assert tools._approval_key(command) == key
+    whatever` -- a different `package.json` and arbitrary code.
+
+    Asserted as the **property**, not as the literal key. This test pinned the
+    exact string, so adding a slot for the `directory` argument broke four
+    parametrisations that were not about the format -- and the format is this
+    module's business, which `_approval_key`'s own docstring says when it
+    declines to hand the set out.
+    """
+    key = tools._approval_key
+
+    # The same command keys the same way, which is the whole mechanism.
+    assert key("npm install") == key("npm install")
+
+    # Somewhere else is a different approval and gets asked about.
+    assert key("cd app && npm install") != key("cd other && npm install")
+    assert key("cd app && npm install") != key("npm install")
+
+    # Literal text, not a resolved path: a different spelling asks again, which
+    # is the safe direction.
+    assert key("cd ./app && npm install") != key("cd app && npm install")
+
+    # A different program in the same place is a different approval.
+    assert key("cd app && npm install") != key("cd app && npx serve")
+
+    # Nothing to remember, so nothing is offered.
+    assert key("npm install && rm -rf dist") == ""
+
+
+def test_the_gate_asks_about_the_directory_it_was_given():
+    """**Through the call site**, because a canary pass found the test below
+    does not reach it: it calls `_approval_key` directly, so dropping the
+    argument at `cli._what_an_always_would_cover` broke nothing. Two rounds
+    running, this has been the gap."""
+    from majordomo import cli
+
+    here = cli._what_an_always_would_cover(
+        "run_command", {"command": "npm install", "directory": "portfolio"}
+    )
+    there = cli._what_an_always_would_cover(
+        "run_command", {"command": "npm install", "directory": "other"}
+    )
+    root = cli._what_an_always_would_cover("run_command", {"command": "npm install"})
+
+    assert here and here != there and here != root
+
+
+def test_an_approval_covers_one_directory_argument_and_not_another():
+    """The measured case, and the one that cost a whole run its prompts. Every
+    command in the subproject was `cd portfolio && …`, which keys on the `cd`
+    operand — so the `a` the user spent on bare `npm` covered none of them."""
+    key = tools._approval_key
+
+    assert key("npm install", "portfolio") == key("npm install", "portfolio")
+    assert key("npm install", "portfolio") != key("npm install", "other")
+    assert key("npm install", "portfolio") != key("npm install")
+
+    # **Both places, always.** Taking the argument instead of the `cd` operand
+    # would let one `a` cover a command going somewhere nobody approved.
+    assert key("cd x && npm i", "portfolio") != key("cd y && npm i", "portfolio")
 
 
 def test_the_browsing_count_still_sees_a_leading_cd(project):
@@ -6751,3 +7067,1561 @@ def test_the_same_program_spelled_longer_is_the_same_program(project):
 
     refused = tools._reject_command(project, "git.exe status")
     assert refused and "git" in refused
+
+
+# ---------------------------------------------------------------------------
+# Part 1 — a resumed run inherits what the stopped one knew
+# ---------------------------------------------------------------------------
+
+
+def _conversation(*pairs):
+    """An assistant/tool message pair per call, shaped the way a provider sends it."""
+    messages = []
+    for index, (name, arguments, result) in enumerate(pairs):
+        identifier = f"old{index}"
+        messages.append(
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": identifier,
+                        "type": "function",
+                        "function": {"name": name, "arguments": json.dumps(arguments)},
+                    }
+                ],
+            }
+        )
+        messages.append(
+            {"role": "tool", "tool_call_id": identifier, "content": result}
+        )
+    return messages
+
+
+def test_an_earlier_runs_calls_come_back_as_steps():
+    rebuilt = agent.steps_from_messages(
+        _conversation(
+            ("read_file", {"path": "a.py"}, "VALUE = 1"),
+            ("write_file", {"path": "b.py"}, agent.DECLINED),
+        )
+    )
+
+    assert [step.name for step in rebuilt] == ["read_file", "write_file"]
+    assert rebuilt[0].arguments == {"path": "a.py"}
+    assert rebuilt[0].approved is True
+    assert rebuilt[1].approved is False, "a decline must not come back a success"
+
+
+def test_steps_from_messages_survives_what_a_saved_run_contains():
+    """Tolerant on purpose: this parses a provider's output through a JSON round
+    trip, and a resume is worth less than the run it resumes."""
+    messages = [
+        # `llm._sendable` writes "{}" over a broken arguments string.
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {"id": "a", "function": {"name": "edit_file", "arguments": "{}"}}
+            ],
+        },
+        {"role": "tool", "tool_call_id": "a", "content": "ERROR: bad"},
+        # A half-answered final batch: no result, so it did not happen.
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {"id": "orphan", "function": {"name": "git", "arguments": "{}"}}
+            ],
+        },
+        # Not valid JSON at all, and no name.
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {"id": "b", "function": {"name": "", "arguments": "{oh no"}}
+            ],
+        },
+        {"role": "tool", "tool_call_id": "b", "content": "x"},
+        {"role": "user", "content": "the seed"},
+    ]
+
+    rebuilt = agent.steps_from_messages(messages)
+
+    assert [step.name for step in rebuilt] == ["edit_file"]
+    assert rebuilt[0].arguments == {}
+
+
+def test_a_call_from_the_earlier_run_is_known_to_be_a_repeat(project):
+    """**The measured defect.** `package.json` was read in run 1 and read again
+    in run 2 with no note, while the second read *inside* run 2 got one. The
+    guards were not broken; they were looking at an empty list, because
+    `agent.run` restores the conversation and then builds a fresh `Outcome`."""
+    # The *tool's* own output, not the file's text. `_note_if_repeated` compares
+    # results, so a fixture that invents one is testing nothing — which is how
+    # this test failed first time round.
+    resume = _conversation(("read_file", {"path": "app.py"}, tools.read_file(project, path="app.py")))
+    again = tool_reply(call("read_file", path="app.py"))
+
+    with mock.patch(
+        "majordomo.llm.complete_with_tools", replies(again, final("same as before"))
+    ):
+        outcome = agent.run(
+            "read it",
+            CFG,
+            root=project,
+            confirm=lambda *_: True,
+            write=lambda *_: None,
+            resume_from=resume,
+        )
+
+    assert agent.REPEATED_CALL in outcome.steps[0].result
+
+
+def test_a_failure_from_the_earlier_run_counts_toward_the_retry_limit(project):
+    """`_already_failed` could not see across the resume either, so the cheap
+    refusal that lets a model adapt was unreachable and only the run dying at
+    `_STUCK_AT` was left."""
+    failure = "ERROR: that text does not appear in app.py"
+    resume = _conversation(
+        *[("edit_file", {"path": "app.py", "old": "nope", "new": "x"}, failure)]
+        * agent._RETRY_LIMIT
+    )
+    again = tool_reply(call("edit_file", path="app.py", old="nope", new="x"))
+
+    with mock.patch(
+        "majordomo.llm.complete_with_tools", replies(again, final("gave up"))
+    ):
+        outcome = agent.run(
+            "edit it",
+            CFG,
+            root=project,
+            confirm=lambda *_: True,
+            write=lambda *_: None,
+            resume_from=resume,
+        )
+
+    assert "already failed" in outcome.steps[0].result
+
+
+def test_the_report_still_describes_only_this_run(project):
+    """The line between the two. `prior` is for the guards; `outcome.steps` is
+    what `digest`, `agent_trail` and `last_result` call "what the run did", and
+    folding an earlier run's work into it would make the trail a claim rather
+    than a record."""
+    resume = _conversation(("read_file", {"path": "notes.md"}, "# Notes\nsomething\n"))
+    one = tool_reply(call("read_file", path="app.py"))
+
+    with mock.patch(
+        "majordomo.llm.complete_with_tools", replies(one, final("done"))
+    ):
+        outcome = agent.run(
+            "read it",
+            CFG,
+            root=project,
+            confirm=lambda *_: True,
+            write=lambda *_: None,
+            resume_from=resume,
+        )
+
+    assert len(outcome.steps) == 1
+    assert "notes.md" not in agent.digest(outcome)
+    assert "app.py" in agent.digest(outcome)
+
+
+def test_a_run_that_already_asked_is_not_nudged_after_the_resume(project):
+    """The nudge reads the same list, so a resumed run could not know the
+    question had already been put."""
+    resume = _conversation(("ask_user", {"question": "which repo?"}, "the first one"))
+    declined = tool_reply(call("write_file", path="x.txt", content="no"))
+
+    with mock.patch(
+        "majordomo.llm.complete_with_tools",
+        replies(declined, declined, final("stopped")),
+    ):
+        outcome = agent.run(
+            "write it",
+            CFG,
+            root=project,
+            confirm=lambda *_: False,
+            write=lambda *_: None,
+            resume_from=resume,
+        )
+
+    assert not any("call ask_user now" in step.result for step in outcome.steps)
+
+
+# ---------------------------------------------------------------------------
+# Part 2 — the command tool can work in a sub-folder
+# ---------------------------------------------------------------------------
+
+
+def test_a_command_runs_in_the_directory_it_was_given(project):
+    (project / "sub" / "marker.txt").write_text("here", encoding="utf-8")
+
+    # Not `dir`/`ls`, which `_refuse_listing` redirects to `list_files` before
+    # this gets anywhere near a shell.
+    reader = "type marker.txt" if os.name == "nt" else "cat marker.txt"
+    result = tools.run_command(project, command=reader, directory="sub")
+
+    assert "here" in result, "it ran where the marker is"
+    assert "exit code 0" in result
+    # And the same command in the root cannot see it.
+    assert "here" not in tools.run_command(project, command=reader)
+
+
+@pytest.mark.parametrize("escape", ["..", "../..", "C:\\Windows", "/etc"])
+def test_a_directory_cannot_escape_the_project(project, escape):
+    """The same rule as every other path in this module, through the same
+    function. `run_command`'s *command string* stays outside the path rules for
+    the reason stated there; its directory does not."""
+    result = tools.run_command(project, command="echo hi", directory=escape)
+
+    assert result.startswith("ERROR")
+    assert "echo hi" not in result, "it must not have run"
+
+
+def test_a_directory_that_is_not_there_is_refused_before_the_gate(project):
+    """A refusal after the prompt is a prompt that approved nothing — the defect
+    `Tool.unusable` exists to record. And it reads as absence, because the
+    commonest cause is a folder the task has not created yet."""
+    refusal = tools.TOOLS["run_command"].unusable(
+        project, {"command": "npm install", "directory": "portfolio"}
+    )
+
+    assert refusal.startswith("ERROR")
+    assert "portfolio" in refusal
+    assert "no directory" in refusal
+
+
+def test_the_pre_gate_screen_reads_the_whole_call(project):
+    """The screen is `_reject_call`, not `_reject_command`: the directory is
+    part of what is being refused.
+
+    A canary pass pointed this out by disabling the wrong half. Passing the
+    resolved directory on to `_reject_command` turns out to be **advisory
+    only** — `_refuse_missing_directory` checks absolute `cd` targets with
+    `Path(target).is_dir()` and uses the root solely for the near-miss
+    comparison in its message, and `_refuse_listing` and
+    `_refuse_tool_shadowing` ignore the root entirely. So what is load-bearing
+    here is that the directory is screened *at all*, which is this.
+    """
+    screen = tools.TOOLS["run_command"].unusable
+
+    # The directory half.
+    assert screen(project, {"command": "echo hi", "directory": "nope"}).startswith(
+        "ERROR"
+    )
+    # The command half, still, through the same screen.
+    assert screen(project, {"command": "gh pr list", "directory": "sub"}).startswith(
+        "ERROR"
+    )
+    # And a call that can run is not refused.
+    assert screen(project, {"command": "echo hi", "directory": "sub"}) == ""
+
+
+def test_the_directory_is_shown_at_the_gate(project):
+    """It is part of what is being approved, so it is part of what is shown."""
+    shown = tools.describe_call(
+        "run_command", {"command": "npm install", "directory": "portfolio"}
+    )
+
+    assert "npm install" in shown
+    assert "portfolio" in shown
+    # And not on an ordinary command, where it would be noise.
+    assert "(in" not in tools.describe_call("run_command", {"command": "npm install"})
+
+
+def test_a_failing_command_says_where_it_ran(project):
+    """**The measured chain.** `npm run dev` in the wrong folder answered
+    `npm ERR! Missing script: "dev"`, which names no path — so `_missed_a_path`
+    stayed silent and nothing in the result mentioned the working directory.
+    The model read it as a file problem and spent three steps adding a script to
+    a `package.json` that already had one."""
+    failing = (
+        'cmd /c "echo npm ERR! Missing script: dev 1>&2 & exit 1"'
+        if os.name == "nt"
+        else "echo 'npm ERR! Missing script: dev' >&2; exit 1"
+    )
+
+    result = tools.run_command(project, command=failing)
+
+    assert str(project.resolve()) in result
+    assert "ran in" in result
+
+
+def test_a_successful_command_is_not_told_where_it_ran(project):
+    """Only on a failure. On a success it is noise, and the seed already names
+    the project directory."""
+    result = tools.run_command(project, command="echo hi")
+
+    assert "ran in" not in result
+
+
+def test_the_path_hint_still_wins_where_it_fires(project):
+    """`_missed_a_path`'s narrowness is right and stays: it points somewhere,
+    and on a non-zero exit "no such file or directory" is one of the commonest
+    *legitimate* outputs in this workload. Where it does fire, it is the richer
+    line and the directory is not said twice."""
+    result = tools.run_command(project, command="cd nowhere-at-all")
+
+    assert result.count(str(project.resolve())) == 1
+
+
+# ---------------------------------------------------------------------------
+# Part 5 — the github tool, and the evidence
+# ---------------------------------------------------------------------------
+
+
+def test_the_double_wrap_reaches_the_tool_it_was_meant_for(project):
+    """The mirror of the bare list, from the same conversation. The model sent
+    it, was told `args must be a list of strings, not dict`, and retried
+    correctly — a step spent on a payload nobody could mistake."""
+    handlers = dict(tools.HANDLERS)
+    seen = {}
+
+    def fake(_root, **kwargs):
+        seen.update(kwargs)
+        return "exit code 0"
+
+    handlers["github"] = fake
+    step = agent._run_one(
+        ToolCall(id="1", name="github", arguments={"args": {"args": ["repo", "list"]}}),
+        project,
+        lambda *_: True,
+        lambda *_: None,
+        handlers=handlers,
+    )
+
+    assert seen == {"args": ["repo", "list"]}
+    assert "one wrap too many" in step.note
+    assert not step.result.startswith("ERROR")
+
+
+def test_two_wrong_shapes_get_two_different_notes(project):
+    """`llm._parse_tool_calls`' rule, applied to the repairs: a message that
+    describes the wrong fault sends the model round in circles fixing it."""
+    handlers = dict(tools.HANDLERS)
+    handlers["github"] = lambda _root, **_kw: "exit code 0"
+
+    def note_for(arguments):
+        return agent._run_one(
+            ToolCall(id="1", name="github", arguments=arguments),
+            project,
+            lambda *_: True,
+            lambda *_: None,
+            handlers=handlers,
+        ).note
+
+    assert "bare list" in note_for({"__not_object__": ["repo", "list"]})
+    assert "one wrap too many" in note_for({"args": {"args": ["repo", "list"]}})
+
+
+def test_a_disagreeing_inner_key_is_not_guessed_at(project):
+    """`{"args": {"path": [...]}}` is a model saying two different things, and
+    picking a winner is the opposite of this project's policy of saying what it
+    wants."""
+    assert tools.repaired_arguments("github", {"args": {"path": ["x"]}}) == {
+        "args": {"path": ["x"]}
+    }
+
+
+def test_viewing_an_owner_is_redirected_to_listing_their_repos():
+    """**Measured: this is not an error to gh.** `gh repo view Navaneethp007`
+    finds the profile repository and returns exit 0 — a result that looks right
+    and answers a different question, which is the worst thing the tool can
+    return. The run that sent it went on to search the global index and spend
+    five more steps on a stranger's project."""
+    refusal = tools._gh_reject(["repo", "view", "Navaneethp007"])
+
+    assert refusal.startswith("ERROR")
+    assert '"repo", "list"' in refusal
+    assert "no approval" in refusal
+
+
+def test_viewing_a_real_repository_still_works():
+    assert tools._gh_reject(["repo", "view", "Navaneethp007/Majordomo"]) == ""
+    # No target at all means the repository you are in.
+    assert tools._gh_reject(["repo", "view"]) == ""
+    # A flag's value must not be promoted into the target slot.
+    assert tools._gh_reject(["repo", "view", "--json", "name"]) == ""
+
+
+def test_a_malformed_call_keeps_what_arrived(project):
+    """`llm._sendable` writes "{}" over the broken string and `save_run` stores
+    *messages*, so a saved run recorded two `edit_file` calls as `{}` and what
+    the model sent was gone. A tool result is kept, so the error carries it."""
+    step = agent._run_one(
+        ToolCall(
+            id="1",
+            name="edit_file",
+            arguments={"__malformed__": '{"path": "a.py", "old": "const re = /\\d'},
+        ),
+        project,
+        lambda *_: True,
+        lambda *_: None,
+    )
+
+    assert step.result.startswith("ERROR")
+    assert "What arrived began:" in step.result
+    assert "const re" in step.result
+
+
+def test_what_arrived_is_capped(project):
+    """Enough to recognise the call; not enough for a 15 KB `edit_file` to push
+    the rest of the conversation out."""
+    step = agent._run_one(
+        ToolCall(id="1", name="edit_file", arguments={"__malformed__": "x" * 9000}),
+        project,
+        lambda *_: True,
+        lambda *_: None,
+    )
+
+    assert len(step.result) < 400
+    assert step.result.endswith("…")
+
+
+# ---------------------------------------------------------------------------
+# Review: _churning only counts calls that happened
+# ---------------------------------------------------------------------------
+
+
+def _write(path="x.txt"):
+    return ToolCall(id="w", name="write_file", arguments={"path": path, "content": "x"})
+
+
+def test_a_declined_delete_does_not_refuse_the_next_write():
+    """**The user is given neither outcome, for a reason that never happened.**
+    The model tries delete-then-recreate, the user says no to the delete, the
+    model falls back to overwriting — and that is refused too, on the strength
+    of the deletion the user prevented: *"this run already created x.txt and
+    then deleted it"* about a file still sitting there.
+
+    `_is_unproductive` reads `approved` for exactly this reason; this did not.
+    """
+    earlier = [
+        agent.Step("write_file", {"path": "x.txt"}, "wrote 1 line"),
+        agent.Step("delete_file", {"path": "x.txt"}, agent.DECLINED, approved=False),
+    ]
+
+    assert agent._churning(_write(), earlier) == ""
+
+
+def test_a_delete_that_did_happen_still_refuses_the_next_write():
+    """The guard this is, unchanged: a cycle of *successful* calls that every
+    other guard is blind to."""
+    earlier = [
+        agent.Step("write_file", {"path": "x.txt"}, "wrote 1 line"),
+        agent.Step("delete_file", {"path": "x.txt"}, "deleted x.txt"),
+    ]
+
+    assert "already created" in agent._churning(_write(), earlier)
+
+
+def test_a_failed_write_is_not_part_of_a_cycle():
+    """The `ERROR` skip that was already here, pinned because this round
+    restructured the condition around it — and nothing was asserting it. A
+    delete that *failed* left the file where it was, so the next write is not
+    the third step of a cycle."""
+    earlier = [
+        agent.Step("write_file", {"path": "x.txt"}, "wrote 1 line"),
+        agent.Step("delete_file", {"path": "x.txt"}, "ERROR: x.txt is not there"),
+    ]
+
+    assert agent._churning(_write(), earlier) == ""
+
+
+def test_a_call_the_user_interrupted_did_not_happen():
+    """`_close_unrun` fills every un-run call of an interrupted batch so the
+    conversation stays valid, and `STOPPED_UNRUN` does **not** begin with
+    `ERROR` — so a `delete_file` the user stopped came back out of a saved run
+    as a delete that landed.
+
+    Dropped in `steps_from_messages`, where "it did not happen" is established,
+    rather than tested for again in each guard: nothing else writes that string
+    and it reaches a `Step` only through there.
+    """
+    messages = _conversation(
+        ("write_file", {"path": "x.txt"}, "wrote 1 line"),
+        ("delete_file", {"path": "x.txt"}, agent.STOPPED_UNRUN),
+    )
+
+    rebuilt = agent.steps_from_messages(messages)
+
+    assert [step.name for step in rebuilt] == ["write_file"]
+    assert agent._churning(_write(), rebuilt) == ""
+
+
+# ---------------------------------------------------------------------------
+# A command that asks a question must not report success
+#
+# One measured session: four runs, 38 steps, no project built, because
+# `npx create-next-app --yes` asked a question, got EOF on a closed stdin, and
+# exited 0. The agent read success and spent 24 steps answering a question
+# nobody was listening to.
+# ---------------------------------------------------------------------------
+
+#: What `npx create-next-app@latest --ts --tailwind --app --yes` actually wrote
+#: to stdout with stdin closed, captured byte for byte. Kept verbatim because
+#: the colour is the whole difficulty: my first pattern was built against the
+#: *rendering* in a transcript, anchored `?` to the start of the line, and
+#: therefore matched nothing at all.
+SCAFFOLDER_BYTES = (
+    "\x1b[2K\x1b[1G\x1b[36m?\x1b[39m \x1b[1mWhat is your project named?"
+    "\x1b[22m \x1b[90m\u00bb\x1b[39m \x1b[90mmy-app\x1b[39m\x1b7\x1b8"
+)
+
+#: A command that prints a question and stops on it, exactly as a scaffolder
+#: does: no trailing newline, exit code 0.
+ASKS_A_QUESTION = (
+    f'"{sys.executable}" -c '
+    "\"import sys; sys.stdout.write(chr(63) + ' Pick a name ' + chr(187) + ' my-app')\""
+)
+
+
+def test_the_measured_scaffolder_output_is_recognised():
+    """The case the whole round exists for, pinned to the real bytes.
+
+    `prompts` colours its question whether or not anything is a terminal, so the
+    line starts with an erase-line and a cursor-home rather than with `?`.
+    """
+    assert tools._wanted_input(SCAFFOLDER_BYTES, "", 0) == (
+        "? What is your project named? \u00bb my-app"
+    )
+
+
+def test_an_answered_question_is_not_a_question():
+    """The precision case, and the one the design turns on.
+
+    `create-next-app` prints this on a *successful* run. A pattern that matched
+    the answered form would fire on every clean scaffold — and then refuse the
+    third legitimate one.
+    """
+    answered = "\x1b[32m\u2714\x1b[39m What is your project named? \u2026 my-app\n"
+
+    assert tools._wanted_input(answered, "", 0) == ""
+
+
+@pytest.mark.parametrize(
+    "out",
+    [
+        # Every row here *matches a shape* and is ordinary, successful output.
+        # The only thing between them and a refusal on their third appearance is
+        # that they end in a newline, so the frame after the last break is empty.
+        "Overwrite? (y/N)\n",                  # a help page or a changelog
+        "? Ok to proceed? (y)\n",              # a log of an earlier, answered run
+        "  allow this? [y/N] y\n",             # agent.py's own docstring, read back
+        "\u25c7  Project name:\n",             # a clack transcript quoted in a README
+        "usage: deploy [--force] Continue [Y,N]?\n",
+    ],
+)
+def test_output_that_ends_in_a_newline_is_never_a_question(out):
+    """A prompt is written *without* a terminating newline, because the cursor
+    has to stay on the line for the answer that is coming.
+
+    These rows are the whole false-positive surface: this agent reads source,
+    help text, logs and transcripts for a living, and all of those quote
+    prompts. Every one of them would be refused on its third appearance if the
+    shapes were consulted on their own.
+    """
+    assert tools._wanted_input(out, "", 0) == ""
+
+
+@pytest.mark.parametrize(
+    "out",
+    [
+        " M tools.py\n?? scratch.md\n",      # git status --short: `??` at line start
+        "added 1266 packages\nfound 0 vulnerabilities\n",
+        "Success: no issues found in 40 source files\n",
+        "tools.py:40:    | \\s\u00bb\\s\n",  # grepping this very pattern
+        "x\r\u28ff progress idealTree\n",    # an npm progress redraw
+    ],
+)
+def test_ordinary_output_is_not_a_question(out):
+    """The sanity half: output that resembles a prompt without being one."""
+    assert tools._wanted_input(out, "", 0) == ""
+
+
+@pytest.mark.parametrize(
+    ("out", "arm"),
+    [
+        # Each row is the only row that exercises its arm, so each arm is
+        # separately disprovable. The measured scaffolder line matches two of
+        # them at once, which is why it cannot stand in for either.
+        ("? Ok to proceed? (y)", "prompts / inquirer, no pointer"),
+        ("◇  Project name:", "@clack/prompts — create-vite"),
+        ("◆  Select a framework", "@clack/prompts, second glyph"),
+        ("Overwrite? (y/N)", "the classic confirm"),
+        ("Continue [Y,N]?", "cmd.exe choice"),
+        ("Proceed (Y/n)?", "pip"),
+    ],
+)
+def test_each_question_shape_is_recognised(out, arm):
+    """One row per arm of `_PROMPT_TAIL`, because the measured line matches both
+    the `?` arm and the `»` arm and so proves neither on its own."""
+    assert tools._wanted_input(out, "", 0) == out.strip(), arm
+
+
+def test_the_pointer_is_only_read_in_the_position_prompts_writes_it():
+    """A bare `»` anywhere would fire on this project's own files — the
+    guillemet is in `tools.py`'s own table — so it counts only as ` » `."""
+    assert tools._wanted_input("see tools.py line 40 for »", "", 0) == ""
+    assert tools._wanted_input("? Name » my-app", "", 0) != ""
+
+
+def test_a_failing_command_is_not_searched_for_a_question():
+    """A non-zero exit is the case the model already reads correctly.
+
+    Not detection — the measured command exited 0 — but blast radius: requiring
+    a zero exit halves what a false positive can reach.
+    """
+    assert tools._wanted_input(SCAFFOLDER_BYTES, "", 1) == ""
+
+
+def test_a_command_that_stopped_on_a_question_does_not_read_as_success(project):
+    """End to end: the result still says `exit code 0`, and now says why that
+    is not the whole story."""
+    result = tools.run_command(project, command=ASKS_A_QUESTION)
+
+    assert "exit code 0" in result
+    assert tools.WANTED_INPUT_HEAD in result
+    # It quotes what it found, so the model can see which question it was.
+    assert "Pick a name" in result
+
+
+def test_the_question_outlives_a_truncated_result(project):
+    """The detector reads the raw streams, so a long log cannot bury the note.
+
+    `_format_result` truncates the *join*, which is why `_missed_a_path` is
+    asked of stderr before formatting. Same decision, same reason: without it,
+    an install that printed more than `MAX_RESULT_CHARS` before asking would
+    lose the one line that mattered.
+    """
+    noisy = (
+        f'"{sys.executable}" -c '
+        "\"import sys; sys.stdout.write('x' * 9000); "
+        "sys.stdout.write(chr(63) + ' Pick a name ' + chr(187) + ' my-app')\""
+    )
+
+    result = tools.run_command(project, command=noisy)
+
+    assert "truncat" in result.casefold()
+    assert tools.WANTED_INPUT_HEAD in result
+    assert "Pick a name" in result
+
+
+def test_the_note_keeps_its_redirect(project):
+    """A note is not a refusal, so `SYSTEM`'s "stop and tell the user" rule does
+    not reach it, and on a first occurrence naming a way forward is right.
+
+    The refusal that counts these is deliberately the other thing — see
+    `test_the_refusal_is_a_wall_and_not_a_redirect`.
+    """
+    result = tools.run_command(project, command=ASKS_A_QUESTION)
+
+    assert "write_file" in result and "ask_user" in result
+
+
+# ---------------------------------------------------------------------------
+# ... and the third one is refused
+# ---------------------------------------------------------------------------
+
+
+def _asked_already(command, times):
+    """A saved conversation in which `command` already stopped on a question.
+
+    Shaped the way `steps_from_messages` reads a run back off disk, so these
+    tests exercise the resume path rather than a hand-built `Step` list — which
+    is also the measured case: the real loop spanned three runs and two resumes.
+    """
+    messages = [{"role": "user", "content": "scaffold it"}]
+    for n in range(times):
+        messages.append(
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": f"q{n}",
+                        "function": {
+                            "name": "run_command",
+                            "arguments": json.dumps({"command": command}),
+                        },
+                    }
+                ],
+            }
+        )
+        messages.append(
+            {
+                "role": "tool",
+                "tool_call_id": f"q{n}",
+                "content": "exit code 0\n"
+                + tools.WANTED_INPUT.format(asked="? What is your project named?"),
+            }
+        )
+    return messages
+
+
+def test_the_third_command_to_ask_the_same_question_is_refused(project):
+    """Two attempts, then a wall — and the wall costs nobody a prompt.
+
+    `_RETRY_LIMIT`'s shape and for its reason: the first attempt is how the
+    model learns the program is interactive, the second is a legitimate try with
+    a flag that might have fixed it, and the measured run made about fifteen.
+    """
+    asked = []
+    command = "cd portfolio && npx create-next-app@latest --yes"
+
+    with mock.patch(
+        "majordomo.llm.complete_with_tools",
+        replies(
+            tool_reply(call("run_command", command=command)),
+            final("I stopped and told the user."),
+        ),
+    ):
+        outcome = agent.run(
+            "scaffold it",
+            CFG,
+            root=project,
+            confirm=lambda n, a: asked.append(n) or True,
+            write=lambda *_: None,
+            resume_from=_asked_already(command, 2),
+        )
+
+    # Refused before the gate, so the user was never asked about a command that
+    # cannot help.
+    assert asked == []
+    assert outcome.steps[0].result.startswith("ERROR")
+    # The number is the part of a refusal that works on a model which has
+    # stopped reading notes.
+    assert "2 times" in outcome.steps[0].result
+    assert "npx" in outcome.steps[0].result
+
+
+@pytest.mark.parametrize(
+    "command, refused",
+    [
+        # A different directory and different flags, same package: the hole
+        # every other guard fell through, since `_note_if_repeated` and
+        # `_already_failed` both need byte-identical arguments and the measured
+        # run changed a flag every time.
+        ("cd web && npx create-next-app@latest other --ts", True),
+        ("npx --yes create-next-app@latest other", True),
+        # A different package gets one attempt of its own. This is the half of
+        # the old program-wide key that was given up, and the reason is in
+        # `tools.asking_key`: keeping it cost the run every `npx` verification
+        # command it had.
+        ("npx create-vite@5 --ts", False),
+        # The commands the program-wide key was measurably walling off. None of
+        # them asks a question; all of them were refused.
+        ("npx tsc --noEmit", False),
+        ("npx vitest run", False),
+        ("cd portfolio && npx eslint . --max-warnings 0", False),
+    ],
+)
+def test_what_the_budget_counts_as_the_same_asker(project, command, refused):
+    """Keyed on the program *and* the package, so flags and directories do not
+    escape the budget and a different package is not punished for it."""
+    asked = []
+
+    with mock.patch(
+        "majordomo.llm.complete_with_tools",
+        replies(
+            tool_reply(call("run_command", command=command)),
+            final("stopped"),
+        ),
+    ):
+        outcome = agent.run(
+            "scaffold it",
+            CFG,
+            root=project,
+            # Declined rather than approved, so a command that is *not* refused
+            # is observed reaching the gate without this test running `npx`.
+            confirm=lambda n, a: asked.append(n) and False,
+            write=lambda *_: None,
+            resume_from=_asked_already(
+                "cd portfolio && npx create-next-app@latest --yes", 2
+            ),
+        )
+
+    head = agent.STILL_WANTING_INPUT.split("{")[0]
+    assert outcome.steps[0].result.startswith(head) is refused
+    # Refused before the gate, so nobody was asked about a command that cannot
+    # help — and asked about normally when it is not refused.
+    assert (asked == []) is refused
+
+
+def test_a_command_that_never_asked_is_never_refused(project):
+    """The misfire case, and the one worth most.
+
+    `npm install`, `npm run dev` and `npm run build` are three calls to one
+    program. None of them asks a question, so the budget never sees them — which
+    is why the refusal is keyed on the question and not on the program alone.
+    """
+    quiet = f'"{sys.executable}" -c "print({{n}})"'
+    asked = []
+
+    with mock.patch(
+        "majordomo.llm.complete_with_tools",
+        replies(
+            tool_reply(call("run_command", command=quiet.format(n=1))),
+            tool_reply(call("run_command", command=quiet.format(n=2))),
+            tool_reply(call("run_command", command=quiet.format(n=3))),
+            final("all three ran"),
+        ),
+    ):
+        outcome = agent.run(
+            "build it",
+            CFG,
+            root=project,
+            confirm=lambda n, a: asked.append(n) or True,
+            write=lambda *_: None,
+        )
+
+    assert len(asked) == 3
+    assert not any(
+        s.result.startswith(agent.STILL_WANTING_INPUT[:40]) for s in outcome.steps
+    )
+
+
+def test_two_different_programs_do_not_add_up(project):
+    """Keyed on the program, so one question from each of two is not a loop."""
+    asked = []
+    messages = _asked_already("npx create-next-app@latest", 1)
+    messages += _asked_already("pip install -r requirements.txt", 1)[1:]
+
+    with mock.patch(
+        "majordomo.llm.complete_with_tools",
+        replies(
+            tool_reply(call("run_command", command="npx create-next-app@latest")),
+            final("ran"),
+        ),
+    ):
+        agent.run(
+            "scaffold it",
+            CFG,
+            root=project,
+            confirm=lambda n, a: asked.append(n) or False,
+            write=lambda *_: None,
+            resume_from=messages,
+        )
+
+    # One each is not two of either, so this reached the gate.
+    assert asked == ["run_command"]
+
+
+def test_a_command_with_no_single_program_is_never_refused(project):
+    """`program_in` answers "" for a pipe, and "" must not match "".
+
+    Without the guard every piped command in the run would share one key with
+    every other, and the third one would be refused for a question none of them
+    asked.
+    """
+    asked = []
+    piped = "type nothing.txt | findstr x"
+
+    with mock.patch(
+        "majordomo.llm.complete_with_tools",
+        replies(
+            tool_reply(call("run_command", command=piped)),
+            final("ran"),
+        ),
+    ):
+        agent.run(
+            "look",
+            CFG,
+            root=project,
+            confirm=lambda n, a: asked.append(n) or False,
+            write=lambda *_: None,
+            resume_from=_asked_already(piped, 3),
+        )
+
+    assert asked == ["run_command"]
+
+
+def test_the_refusal_is_a_wall_and_not_a_redirect():
+    """`SYSTEM` tells the model a refusal means stop and tell the user, with one
+    exception for a *free* tool, and says a refusal pointing at a tool that
+    still has to ask the user is not in that group.
+
+    So this refusal must not offer `write_file` — that would be one message
+    carrying two instructions, which is what sends the model round in circles
+    trying to satisfy both. It names `ask_user`, which is how it talks to the
+    user from inside the run.
+    """
+    refusal = agent.STILL_WANTING_INPUT.format(program="npx", spent=2)
+
+    assert "ask_user" in refusal
+    assert "write_file" not in refusal
+    # And not the wording reserved for a refusal that can never be worked around.
+    assert "will be refused every time" not in refusal
+
+
+def test_every_refusal_head_is_distinctive():
+    """A head is derived by splitting on the first placeholder, so it is only as
+    distinctive as the words in front of it.
+
+    This refusal opened as ``ERROR: `{program}` …``, which made its head the
+    eight characters ``ERROR: `` plus a backquote — enough to exclude any error
+    whose message starts with a quoted name from `_already_failed`'s count,
+    silently and forever.
+    """
+    for head in agent._REFUSAL_HEADS:
+        assert len(head) > 25, head
+
+
+# ---------------------------------------------------------------------------
+# ... and a run that only asks questions ends
+# ---------------------------------------------------------------------------
+
+
+def test_a_step_that_only_printed_a_question_got_nowhere():
+    """`_is_unproductive`'s sharpest line is that `exit code 3` is *productive*,
+    because a failing build is information. A question is the one case that
+    reasoning does not reach: there is no result, only the question, and the
+    exit code says 0 about it.
+
+    Measured: twenty such steps scored as twenty productive ones, so `stuck`
+    never left zero and the step cap was the only thing that ever ended the run.
+    """
+    step = agent.Step(
+        "run_command",
+        {"command": "npx create-next-app@latest"},
+        "exit code 0\n" + tools.WANTED_INPUT.format(asked="? Project name?"),
+    )
+
+    assert agent._is_unproductive(step, [])
+
+
+def test_a_run_that_only_asks_questions_is_handed_back(project):
+    """Four steps that got nowhere ends it, instead of spending all 24."""
+    with mock.patch(
+        "majordomo.llm.complete_with_tools",
+        replies(
+            *[tool_reply(call("run_command", command=ASKS_A_QUESTION))] * 6,
+            final("never reached"),
+        ),
+    ):
+        outcome = agent.run(
+            "scaffold it",
+            CFG,
+            root=project,
+            confirm=lambda n, a: True,
+            write=lambda *_: None,
+        )
+
+    assert "changed nothing and learned nothing" in outcome.stopped_because
+
+
+def test_a_refused_write_is_not_counted_as_a_failure_of_itself(project):
+    """`_REFUSAL_HEAD` excluded only `ALREADY_FAILED`, so `CHURNING` inflated the
+    very number its sibling's comment exists to keep honest.
+
+    Found while reading for `_still_wanting_input`: a write refused as a cycle
+    and then sent again unchanged was counted as having *failed*, and the next
+    attempt was answered with "already failed 2 times" about a call that had
+    never once run.
+    """
+    with mock.patch(
+        "majordomo.llm.complete_with_tools",
+        replies(
+            tool_reply(call("write_file", path="site/index.html", content="<p>hi")),
+            tool_reply(call("delete_file", path="site/index.html")),
+            tool_reply(call("write_file", path="site/index.html", content="<p>hi")),
+            tool_reply(call("write_file", path="site/index.html", content="<p>hi")),
+            tool_reply(call("write_file", path="site/index.html", content="<p>hi")),
+            final("gave up"),
+        ),
+    ):
+        outcome = agent.run(
+            "make a site",
+            CFG,
+            root=project,
+            confirm=lambda n, a: True,
+            write=lambda *_: None,
+        )
+
+    last = outcome.steps[-1].result
+    # Still refused as the cycle it is, and never described as a failure.
+    assert last.startswith(agent.CHURNING.split("{")[0])
+    assert not last.startswith(agent._REFUSAL_HEAD)
+
+
+# ---------------------------------------------------------------------------
+# The steps become objects the run can point at
+# ---------------------------------------------------------------------------
+
+#: A task written as steps, short enough to read in a failure message.
+STEPPED_TASK = (
+    "Set the project up.\n\n"
+    "1. check the folder\n"
+    "2. scaffold the project\n"
+    "3. write the page\n"
+)
+
+
+def test_the_seed_carries_the_steps_and_the_task_still_comes_last(project):
+    """The steps are an *index* of the task, not a replacement, so the full
+    wording stays below them where recency works for it."""
+    seen = []
+
+    def capture(messages, *_args, **_kwargs):
+        seen.append(messages[1]["content"])
+        return final("done")
+
+    with mock.patch("majordomo.llm.complete_with_tools", capture):
+        agent.run(STEPPED_TASK, CFG, root=project, write=lambda *_: None)
+
+    seed = seen[0]
+    assert markers.TASK_STEPS_MARKER in seed
+    assert "1. check the folder" in seed
+    assert seed.index(markers.TASK_STEPS_MARKER) < seed.index("Set the project up.")
+    assert seed.rstrip().endswith("3. write the page")
+
+
+def test_a_task_with_no_numbered_steps_gets_no_block(project):
+    """Nothing changes from before for a brief that was not written as steps."""
+    seen = []
+
+    def capture(messages, *_args, **_kwargs):
+        seen.append(messages[1]["content"])
+        return final("done")
+
+    with mock.patch("majordomo.llm.complete_with_tools", capture):
+        agent.run("fix the retry bug", CFG, root=project, write=lambda *_: None)
+
+    assert markers.TASK_STEPS_MARKER not in seen[0]
+
+
+def test_the_seed_is_byte_identical_across_the_turns_of_a_run(project):
+    """The caching property, pinned.
+
+    The seed is `messages[1]` and is re-sent whole on every turn, so a block
+    that recorded progress *there* would rewrite the prefix on every request and
+    invalidate the cache from that point on. `context.py`'s module docstring has
+    the arithmetic; `chat.stopped_line` records the same trap being avoided.
+    Progress comes back appended to a tool result instead, which costs nothing.
+    """
+    seen = []
+
+    def capture(messages, *_args, **_kwargs):
+        seen.append(messages[1]["content"])
+        return (
+            final("done")
+            if len(seen) > 2
+            else tool_reply(call("progress", step=len(seen)))
+        )
+
+    with mock.patch("majordomo.llm.complete_with_tools", capture):
+        agent.run(STEPPED_TASK, CFG, root=project, write=lambda *_: None)
+
+    assert len(seen) == 3
+    assert seen[0] == seen[1] == seen[2]
+
+
+def test_marking_a_step_asks_nobody_and_names_what_is_open(project):
+    """Free and ungated: it changes nothing on disk and interrupts no one. The
+    roll-up is the answer to "where am I", which nothing could answer before."""
+    asked = []
+
+    with mock.patch(
+        "majordomo.llm.complete_with_tools",
+        replies(tool_reply(call("progress", step=1)), final("done")),
+    ):
+        outcome = agent.run(
+            STEPPED_TASK,
+            CFG,
+            root=project,
+            confirm=lambda n, a: asked.append(n) or True,
+            write=lambda *_: None,
+        )
+
+    assert asked == []
+    assert outcome.steps[0].result == "step 1 of 3 marked done. still open: 2, 3."
+
+
+def test_a_mark_batched_with_real_work_costs_no_turn(project):
+    """`steps_allowed` bounds *turns*, not calls, so the honest call is also the
+    free one — which is the whole reason the tool can be asked for at all."""
+    batched = tool_reply(
+        call("progress", step=1), call("read_file", path="app.py")
+    )
+    with mock.patch(
+        "majordomo.llm.complete_with_tools", replies(batched, final("done"))
+    ):
+        together = agent.run(
+            STEPPED_TASK, CFG, root=project, write=lambda *_: None
+        )
+
+    with mock.patch(
+        "majordomo.llm.complete_with_tools",
+        replies(
+            tool_reply(call("progress", step=1)),
+            tool_reply(call("read_file", path="app.py")),
+            final("done"),
+        ),
+    ):
+        apart = agent.run(STEPPED_TASK, CFG, root=project, write=lambda *_: None)
+
+    assert len(together.steps) == len(apart.steps) == 2
+    assert together.turns_used == 2
+    assert apart.turns_used == 3
+
+
+def test_a_mark_reaches_the_digest_as_what_landed(project):
+    """`finished` has to be in `digest`'s emission tuple or the line is silently
+    dropped — the one hazard of adding a verb."""
+    outcome = agent.Outcome()
+    outcome.steps = [
+        agent.Step("progress", {"step": 2}, "step 2 of 3 marked done."),
+        agent.Step("read_file", {"path": "app.py"}, "1  x"),
+    ]
+    outcome.stopped_because = "stopped"
+
+    trail = agent.digest(outcome)
+
+    assert "finished: step 2 done" in trail
+    # First, because it is the only line that says what *landed*.
+    assert trail.index("finished:") < trail.index("read:")
+
+
+def test_the_model_cannot_rewrite_the_step_list(project):
+    """The step list is the task's. An agent that can edit its own plan can
+    excuse itself from it, so it is captured in a closure where arguments
+    cannot reach."""
+    with mock.patch(
+        "majordomo.llm.complete_with_tools",
+        replies(
+            tool_reply(call("progress", step=1, steps=["one", "two", "three", "four"])),
+            final("done"),
+        ),
+    ):
+        outcome = agent.run(
+            STEPPED_TASK, CFG, root=project, write=lambda *_: None
+        )
+
+    # Still three, and the stray argument is reported rather than honoured.
+    assert "of 3" in outcome.steps[0].result
+
+
+@pytest.mark.parametrize(
+    ("arguments", "says"),
+    [
+        ({"step": 99}, "from 1 to 3"),
+        ({"step": "step two"}, "from 1 to 3"),
+        ({"step": 2, "state": "sideways"}, '"done" or "blocked"'),
+    ],
+)
+def test_a_mark_that_cannot_be_read_says_so(arguments, says, project):
+    marker = tools.progress_tracker(["a", "b", "c"])
+
+    out = marker(project, **arguments)
+
+    assert out.startswith("ERROR") and says in out
+
+
+def test_a_task_with_no_steps_has_nothing_to_mark(project):
+    """Reachable mainly by a model that guessed, since the seed only describes
+    the tool when there are steps — so it says the thing that stops it
+    guessing again."""
+    assert tools.progress_tracker([])(project, step=1) == tools.NO_STEPS
+
+
+# ---------------------------------------------------------------------------
+# ... and a step that eats the run is refused
+# ---------------------------------------------------------------------------
+
+
+def _marks_then_reads(step, state, reads, result="marked"):
+    """One `progress` call with these arguments, then `reads` free reads.
+
+    Raw messages with no leading user turn, so several of these compose into one
+    saved conversation — which is how the guard's resets are exercised: the
+    whole point is what a *sequence* of marks does, and `_reads_since` can only
+    build marks of steps 1..n in a block.
+    """
+    plan = [("progress", {"step": step, "state": state}, result)]
+    plan += [("read_file", {"path": f"f{n}.py"}, f"body {n}") for n in range(reads)]
+    messages = []
+    for name, arguments, outcome in plan:
+        token = f"{name}{step}{len(messages)}"
+        messages.append(
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": token,
+                        "function": {
+                            "name": name,
+                            "arguments": json.dumps(arguments),
+                        },
+                    }
+                ],
+            }
+        )
+        messages.append({"role": "tool", "tool_call_id": token, "content": outcome})
+    return messages
+
+
+def _reads_since(marks, reads):
+    """A saved conversation: `marks` progress calls, then `reads` free reads.
+
+    Built in the shape `steps_from_messages` reads back off disk, because the
+    budget has to span a resume — the measured loop spanned three runs.
+    """
+    messages = [{"role": "user", "content": "go"}]
+    plan = [("progress", {"step": n + 1}) for n in range(marks)]
+    plan += [("read_file", {"path": f"f{n}.py"}) for n in range(reads)]
+    for index, (name, arguments) in enumerate(plan):
+        messages.append(
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": f"s{index}",
+                        "function": {
+                            "name": name,
+                            "arguments": json.dumps(arguments),
+                        },
+                    }
+                ],
+            }
+        )
+        messages.append(
+            {"role": "tool", "tool_call_id": f"s{index}", "content": f"result {index}"}
+        )
+    return messages
+
+
+def test_a_step_that_has_eaten_the_run_stops_it_before_the_gate(project):
+    """The question no other guard can ask.
+
+    `_already_failed` compares a call to itself, `_churning` watches one path,
+    `_still_wanting_input` watches one program, `stuck` counts steps that each
+    individually got nowhere. All four are blind to a run that is busy,
+    productive-looking, and spending its whole budget inside one sub-goal.
+    """
+    asked = []
+
+    with mock.patch(
+        "majordomo.llm.complete_with_tools",
+        replies(
+            tool_reply(call("run_command", command="echo hi")),
+            final("I stopped and asked."),
+        ),
+    ):
+        outcome = agent.run(
+            STEPPED_TASK,
+            CFG,
+            root=project,
+            confirm=lambda n, a: asked.append(n) or True,
+            write=lambda *_: None,
+            resume_from=_reads_since(marks=1, reads=8),
+        )
+
+    assert asked == [], "nobody should have been interrupted"
+    assert outcome.steps[0].result.startswith("ERROR")
+    assert "ask_user" in outcome.steps[0].result
+    assert "8 steps" in outcome.steps[0].result
+
+
+def test_a_run_that_never_marked_anything_is_never_refused(project):
+    """The chosen trade, and the misfire case worth most.
+
+    Waiting for the first mark makes the guard evadable by doing nothing. The
+    alternative applies the budget from step one and interrupts a healthy run to
+    ask a question it did not need to ask — and a guard that misfires on good
+    runs is a guard that gets switched off.
+    """
+    asked = []
+
+    with mock.patch(
+        "majordomo.llm.complete_with_tools",
+        replies(
+            tool_reply(call("run_command", command="echo hi")),
+            final("done"),
+        ),
+    ):
+        agent.run(
+            STEPPED_TASK,
+            CFG,
+            root=project,
+            confirm=lambda n, a: asked.append(n) or True,
+            write=lambda *_: None,
+            resume_from=_reads_since(marks=0, reads=20),
+        )
+
+    assert asked == ["run_command"]
+
+
+@pytest.mark.parametrize(
+    "allowed",
+    [
+        # Reading stays free so it can still look around, `ask_user` stays open
+        # because the refusal names it, and `progress` stays open because a
+        # guard that blocked the one call which clears it would be a deadlock.
+        ("read_file", {"path": "app.py"}),
+        ("list_files", {"directory": "."}),
+        ("ask_user", {"question": "where should this go?"}),
+        ("progress", {"step": 2}),
+    ],
+)
+def test_what_is_still_allowed_while_stalled(allowed, project):
+    name, arguments = allowed
+
+    with mock.patch(
+        "majordomo.llm.complete_with_tools",
+        replies(tool_reply(call(name, **arguments)), final("done")),
+    ):
+        outcome = agent.run(
+            STEPPED_TASK,
+            CFG,
+            root=project,
+            write=lambda *_: None,
+            ask=lambda _q: "here",
+            resume_from=_reads_since(marks=1, reads=12),
+        )
+
+    assert not outcome.steps[0].result.startswith(
+        agent.STALLED_ON_A_STEP.split("{")[0]
+    )
+
+
+def test_a_new_mark_restarts_the_count(project):
+    """A mark resets it, which is what makes the guard a budget per step rather
+    than a cap on the run."""
+    asked = []
+    # `marks=2` so the second mark is step 2 and not step 1 again: the guard
+    # resets on new information, and re-marking one step is not any. That is
+    # what this test is named for, and `marks=1` twice was pinning the re-mark.
+    messages = _reads_since(marks=1, reads=8)
+    messages += _reads_since(marks=2, reads=0)[1:]
+
+    with mock.patch(
+        "majordomo.llm.complete_with_tools",
+        replies(
+            tool_reply(call("run_command", command="echo hi")),
+            final("done"),
+        ),
+    ):
+        agent.run(
+            STEPPED_TASK,
+            CFG,
+            root=project,
+            confirm=lambda n, a: asked.append(n) or True,
+            write=lambda *_: None,
+            resume_from=messages,
+        )
+
+    assert asked == ["run_command"]
+
+
+def test_re_marking_one_step_does_not_buy_another_budget(project):
+    """The guard was clearable by the call it recommends, and that is the
+    measured failure reachable through the guard.
+
+    `progress(step=2, state="blocked")` is what the refusal tells the model to
+    do. When any mark reset the count, following that advice bought eight more
+    world-changing steps, every time it was followed: measured at twenty-four
+    steps, three marks, all of them step 2, nothing finished, never refused.
+    """
+    asked = []
+    messages = [{"role": "user", "content": "go"}]
+    for _ in range(3):
+        messages += _marks_then_reads(step=2, state="blocked", reads=7)
+
+    with mock.patch(
+        "majordomo.llm.complete_with_tools",
+        replies(
+            tool_reply(call("run_command", command="echo hi")),
+            final("stopped"),
+        ),
+    ):
+        outcome = agent.run(
+            STEPPED_TASK,
+            CFG,
+            root=project,
+            confirm=lambda n, a: asked.append(n) or True,
+            write=lambda *_: None,
+            resume_from=messages,
+        )
+
+    assert asked == []
+    assert outcome.steps[0].result.startswith(
+        agent.STALLED_ON_A_STEP.split("{")[0]
+    )
+
+
+def test_finishing_a_step_it_was_blocked_on_is_new_information(project):
+    """The other half of "new information", and the half the step number alone
+    cannot see: one step marked `blocked` and later `done` is real progress and
+    has to reset the count, or the guard punishes the recovery it asked for."""
+    asked = []
+    messages = [{"role": "user", "content": "go"}]
+    messages += _marks_then_reads(step=2, state="blocked", reads=7)
+    messages += _marks_then_reads(step=2, state="done", reads=0)
+
+    with mock.patch(
+        "majordomo.llm.complete_with_tools",
+        replies(
+            tool_reply(call("run_command", command="echo hi")),
+            final("done"),
+        ),
+    ):
+        agent.run(
+            STEPPED_TASK,
+            CFG,
+            root=project,
+            confirm=lambda n, a: asked.append(n) or True,
+            write=lambda *_: None,
+            resume_from=messages,
+        )
+
+    assert asked == ["run_command"]
+
+
+def test_a_mark_whose_call_was_refused_resets_nothing(project):
+    """`chat._finished_steps`' rule, and for its reason: a mark the tool
+    rejected marked nothing, so it cannot stand in for progress here either."""
+    asked = []
+    messages = [{"role": "user", "content": "go"}]
+    # One real mark, then a rejected one with seven steps after it. Counted from
+    # the real mark that is eight, so the rejected mark must not have reset it.
+    messages += _marks_then_reads(step=1, state="done", reads=0)
+    messages += _marks_then_reads(step=2, state="done", reads=7, result="ERROR: no")
+
+    with mock.patch(
+        "majordomo.llm.complete_with_tools",
+        replies(
+            tool_reply(call("run_command", command="echo hi")),
+            final("stopped"),
+        ),
+    ):
+        outcome = agent.run(
+            STEPPED_TASK,
+            CFG,
+            root=project,
+            confirm=lambda n, a: asked.append(n) or True,
+            write=lambda *_: None,
+            resume_from=messages,
+        )
+
+    assert asked == []
+    assert outcome.steps[0].result.startswith(
+        agent.STALLED_ON_A_STEP.split("{")[0]
+    )
+
+
+def test_a_stalled_write_is_refused_too(project):
+    """Wider than its siblings' one-tool scope, deliberately: the measured loop
+    was all `run_command`, but a stall made of writes is the same stall and
+    `_churning` only catches one shape of it."""
+    with mock.patch(
+        "majordomo.llm.complete_with_tools",
+        replies(
+            tool_reply(call("write_file", path="x.txt", content="hi")),
+            final("done"),
+        ),
+    ):
+        outcome = agent.run(
+            STEPPED_TASK,
+            CFG,
+            root=project,
+            write=lambda *_: None,
+            resume_from=_reads_since(marks=1, reads=9),
+        )
+
+    assert outcome.steps[0].result.startswith(agent.STALLED_ON_A_STEP.split("{")[0])
+    assert not (project / "x.txt").exists()
+
+
+def test_a_run_that_has_asked_twice_ends_rather_than_deadlocking(project):
+    """`ask_user` is capped at two per run, so a run that has asked twice is
+    refused here and refused there. Stated so it is tested rather than stumbled
+    into: this refusal is an `ERROR`, so `_is_unproductive` counts it and
+    `stuck` ends the run — which is the right outcome for a run that has asked
+    twice and still cannot name progress."""
+    with mock.patch(
+        "majordomo.llm.complete_with_tools",
+        replies(
+            *[tool_reply(call("run_command", command=f"echo {n}")) for n in range(6)],
+            final("never reached"),
+        ),
+    ):
+        outcome = agent.run(
+            STEPPED_TASK,
+            CFG,
+            root=project,
+            write=lambda *_: None,
+            resume_from=_reads_since(marks=1, reads=8),
+        )
+
+    assert "changed nothing and learned nothing" in outcome.stopped_because
+
+
+# ---------------------------------------------------------------------------
+# ... and one shell verb that was never needed
+# ---------------------------------------------------------------------------
+
+
+def test_a_stall_refusal_is_not_counted_as_a_failure_of_the_call(project):
+    """The third round in a row this has mattered. `_already_failed` counts
+    earlier `ERROR` results for the same call, so a refusal that is not in
+    `_REFUSAL_HEADS` gets counted as a failure of the call it refuses — and the
+    model is told it "already failed 2 times" about a command that never ran.
+    """
+    with mock.patch(
+        "majordomo.llm.complete_with_tools",
+        replies(
+            *[tool_reply(call("run_command", command="echo hi")) for _ in range(3)],
+            final("done"),
+        ),
+    ):
+        outcome = agent.run(
+            STEPPED_TASK,
+            CFG,
+            root=project,
+            write=lambda *_: None,
+            resume_from=_reads_since(marks=1, reads=8),
+        )
+
+    head = agent.STALLED_ON_A_STEP.split("{")[0]
+    assert all(step.result.startswith(head) for step in outcome.steps)
+    assert not any(step.result.startswith(agent._REFUSAL_HEAD) for step in outcome.steps)
+
+
+@pytest.mark.parametrize("command", ["mkdir portfolio", "mkdir -p a/b", "md x", "cd src && mkdir y"])
+def test_making_a_folder_is_refused_because_nothing_needs_it(command, project):
+    """A third and narrower ground than the rows above it: not "a free tool does
+    this" but "this call cannot help" — applied for the first time to a call
+    that *succeeds*.
+
+    Measured: `mkdir -p C:\\...\\portfolio` on cmd.exe is POSIX syntax on the
+    wrong shell. It exits 0 and creates a directory called `-p` beside the one
+    that was wanted.
+    """
+    refusal = tools._reject_command(project, command)
+
+    assert refusal.startswith("ERROR:")
+    assert "write_file" in refusal
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "mkdir a && npm install",   # two clauses: the user sees the whole line
+        "del stale.txt",            # delete_file is gated, so nothing is saved
+        "rmdir build",              # no equivalent; delete_file refuses a tree
+        "rm -rf build",             # same, and the flag parsing is refused too
+        "copy a.png b.png",         # no equivalent exists at all
+        "move a.txt b.txt",         # likewise
+        "ren a.txt b.txt",          # likewise
+        "type notes.md",            # a pipeline citizen, excluded on the record
+        "findstr TODO app.py",      # likewise
+        'echo "x" > temp.txt',      # redirection: it writes
+        "ls -R > tree.txt",         # the recorded case, still allowed
+    ],
+)
+def test_the_shell_verbs_that_stay_available(command, project):
+    """The real deliverable of this part.
+
+    Each of these was in the measured session or is one keystroke from it, and
+    each is left alone for a reason recorded beside the table: the equivalent is
+    gated, or there is no equivalent, or refusing it would destroy work, or the
+    browsing note's own tests depend on it reaching the gate.
+    """
+    assert tools._reject_command(project, command) == ""

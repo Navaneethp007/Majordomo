@@ -58,6 +58,22 @@ NEEDS_AGENT_MARKER = "NEEDS_AGENT:"
 #: ``prompts.wants_remembered``, then offered — never written unattended.
 REMEMBER_MARKER = "REMEMBER:"
 
+#: The model asks for a *stored* memory to be deleted, by name. Parsed by
+#: ``prompts.wants_forgotten``, then offered — never deleted unattended.
+#:
+#: The mirror of ``REMEMBER_MARKER``, and it exists because the save half had
+#: no inverse. Measured: a memory said the user was "a full-stack developer at
+#: TCS", which was wrong; he corrected it, and the model answered *"I'll
+#: disregard it going forward"* — a promise it had no mechanism to keep. The
+#: file was in every prefix the next morning. ``memory.delete_memory`` and ``mj
+#: remember --forget`` both existed; neither was reachable from the conversation
+#: where the error shows up.
+#:
+#: It carries a **name**, not a fact, because that is what deletion takes and
+#: because the names are already in front of the model: ``memory.read_index``
+#: renders ``- [slug] description`` into the prefix.
+FORGET_MARKER = "FORGET:"
+
 #: A plan the model thinks is worth carrying out, bracketed. Parsed by
 #: ``prompts.proposed_plan``.
 PLAN_OPEN = "PROPOSED_PLAN:"
@@ -74,6 +90,13 @@ BACKGROUND_CLOSE = "<<<END EARLIER CONVERSATION>>>"
 
 #: Folded notes inside an agent's seed. Written by ``agent.run``.
 TASK_SUMMARY_MARKER = "[Earlier in this task, summarised]"
+
+#: Heads the numbered steps ``prompts.steps_in`` found in the task, in the seed.
+#:
+#: A label, like ``TASK_SUMMARY_MARKER``, and written for the same reason: the
+#: model needs a stable name for the block so a later turn can refer to "the
+#: steps in this task" and mean something definite.
+TASK_STEPS_MARKER = "[the steps in this task]"
 
 #: Folded notes as a chat turn. Written by ``session.compact``.
 SUMMARY_MARKER = "[Earlier in this conversation, summarised]"
@@ -302,6 +325,7 @@ MARKERS: tuple[Marker, ...] = (
     ),
     Marker(NEEDS_AGENT_MARKER, FROM_REPLY, defanged=True),
     Marker(REMEMBER_MARKER, FROM_REPLY, defanged=True),
+    Marker(FORGET_MARKER, FROM_REPLY, defanged=True),
     Marker(PLAN_OPEN, FROM_REPLY, defanged=True),
     Marker(PLAN_CLOSE, FROM_REPLY, defanged=True),
     Marker(
@@ -352,6 +376,20 @@ MARKERS: tuple[Marker, ...] = (
             "partitioning the seed, which destroyed the task whenever the "
             "literal appeared earlier in it; agent.run now holds the notes as "
             "a local, so this is a label for the model and nothing else."
+        ),
+    ),
+    Marker(
+        TASK_STEPS_MARKER,
+        WRITE_ONLY,
+        defanged=False,
+        exempt_because=(
+            "Nothing parses it, by construction. agent.run writes the block "
+            "and prompts.steps_in reads the *task*, never the seed -- which is "
+            "deliberate, because TASK_SUMMARY_MARKER's row records what "
+            "happened last time something recovered state by partitioning the "
+            "seed: a task containing the literal destroyed the task. The step "
+            "marks are read back from the tool results instead, where the model "
+            "cannot forge them into a user-supplied string."
         ),
     ),
     Marker(

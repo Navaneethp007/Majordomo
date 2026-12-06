@@ -73,6 +73,49 @@ def isolated_claude_home(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def isolated_user_profile(tmp_path, monkeypatch):
+    """Point the *home directory itself* at a per-test directory, for every test.
+
+    The third hole of the same shape, and the one that opens the moment
+    anything in the agent is allowed to read outside the project it was pointed
+    at: ``tools.resolve``'s read base defaults to the user's profile, so a test
+    driving ``agent.run`` with default config would hand the agent a base of
+    the developer's real ``C:\\Users\\<name>`` — every document, every
+    credential, every other project on the machine.
+
+    Six tests already knew, and set ``USERPROFILE`` and ``HOME`` to ``tmp_path``
+    by hand (``test_chat_and_context.py:3188``, ``test_cli_assistant.py:811``).
+    That is the convention-not-guarantee pattern this file's docstring is about,
+    and those tests keep working: they set the same two variables later, so
+    theirs win.
+
+    **Environment rather than ``monkeypatch.setattr(Path, "home", …)``**, because
+    the two spellings have to agree. ``Path.home()`` is ``expanduser("~")``
+    underneath, and the project uses both spellings — ``paths.py:18`` and
+    ``scaffold.py:130`` call ``Path.home()``, while ``config.py:1551`` and
+    ``chat.py:1324`` call ``expanduser``. Patching the classmethod would move
+    one and leave the other pointing at the real profile. Setting the variables
+    moves both, on both platforms: ``HOME`` is what POSIX reads, ``USERPROFILE``
+    what Windows reads first.
+
+    **A subdirectory, not ``tmp_path`` itself.** This matters more than it
+    looks: ``tmp_path`` is where every test builds its project roots, so a fake
+    home *of* ``tmp_path`` would contain all of them, and every assertion that
+    a path outside the project is refused would pass without testing anything —
+    which is the same trap as using the real home, just harder to see.
+    """
+    profile = tmp_path / "user-profile"
+    profile.mkdir()
+    monkeypatch.setenv("USERPROFILE", str(profile))   # Windows reads this first
+    monkeypatch.setenv("HOME", str(profile))          # everywhere else
+    # Windows falls back to these two when USERPROFILE is unset; leaving the
+    # developer's real pair in place would be a second answer to one question.
+    monkeypatch.delenv("HOMEDRIVE", raising=False)
+    monkeypatch.delenv("HOMEPATH", raising=False)
+    return profile
+
+
+@pytest.fixture(autouse=True)
 def no_real_network(monkeypatch, request):
     """**No test may reach the network.** Anything that tries fails loudly.
 

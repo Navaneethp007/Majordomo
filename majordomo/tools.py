@@ -256,9 +256,13 @@ class Tool:
     #:
     #: **The boundary is wider than "cannot run", and deliberately so.** A call
     #: is also refused when an ungated tool returns the same thing and the error
-    #: says which — ``_refuse_listing`` is the one case, and its docstring
+    #: says which — ``_refuse_listing`` was the first case, and its docstring
     #: argues it against ``_refuse_missing_directory``'s recorded objection to
-    #: exactly this widening. The condition on the wider half is strict: there
+    #: exactly this widening. ``_refuse_tool_shadowing`` is the second, on the
+    #: same ground. Its ``mkdir`` rows are a **third** and narrower ground, kept
+    #: distinct deliberately: not "a free tool does this" but "this call cannot
+    #: help" — the original purpose — applied for the first time to a call that
+    #: *succeeds*. The condition on the wider half is strict: there
     #: has to be an *exact* free equivalent, and the error has to name it, so
     #: the model is redirected rather than stopped. Anything short of that
     #: belongs in a tool description, not here.
@@ -485,7 +489,49 @@ def _gh_reject(args) -> str:
 
     if noun == "api":
         return _refuse_sensitive_api_path(argv)
-    return ""
+    return _redirect_bare_owner(argv)
+
+
+def _redirect_bare_owner(argv: list[str]) -> str:
+    """"ERROR: …" for ``gh repo view <owner>``, naming ``repo list`` instead.
+
+    ── WHY A REFUSAL AND NOT A NOTE ─────────────────────────────────────────
+    Measured. ``gh repo view Navaneethp007`` is not an error to gh: it finds the
+    profile repository — ``Navaneethp007/Navaneethp007``, the README with the
+    animated banner — and returns **exit 0**. So it looks like a success, says
+    nothing about the twenty other repositories under that account, and the run
+    that sent it went on to search the global index and spend five more steps on
+    a stranger's project with a similar name.
+
+    A result that looks right and answers a different question is the worst
+    thing this tool can return, and a note appended to a successful-looking
+    result is read as commentary. ``_refuse_listing``'s test applies and is met:
+    there is an exactly equivalent free tool and it is strictly better.
+
+    Only for a target with no ``/`` in it. ``repo view owner/name`` is the whole
+    point of the subcommand, and ``repo view`` with no target at all means the
+    repository you are in, which is also fine.
+    """
+    noun, verb = _gh_pair(argv)
+    if (noun, verb) != ("repo", "view"):
+        return ""
+    # The word immediately after the verb, and only if it is a word. Filtering
+    # flags out of the whole tail instead would promote a *flag's value* into
+    # the target slot -- `repo view --json name owner/x` would read as the
+    # target "name" and be refused for having no slash. `_gh_pair`'s docstring
+    # records the same mistake made one classifier earlier. gh puts the
+    # positional first, so this is where a target is.
+    rest = argv[2:]
+    if not rest or rest[0].startswith("-") or "/" in rest[0]:
+        return ""
+    targets = rest
+    return (
+        f"ERROR: `gh repo view {targets[0]}` names an owner, not a repository — "
+        f"it would return that account's profile repository and tell you "
+        f"nothing about the rest. To see what {targets[0]} has, send "
+        f'["repo", "list", "{targets[0]}"], which needs no approval. For one '
+        f'repository, name it in full: ["repo", "view", "{targets[0]}/<name>"].'
+    )
 
 
 #: Decoding passes before giving up. Three is well past anything a real path
@@ -1006,7 +1052,9 @@ TOOLS: dict[str, Tool] = {
         name="run_command",
         description=(
             "Run a shell command and return its output. It already runs in the "
-            "project directory, so do not cd there first. Use it for tests, "
+            "project directory, so do not cd there first — to run in a folder "
+            "below it, pass that folder as `directory` rather than chaining a "
+            "cd, which costs a separate approval each time. Use it for tests, "
             "linters, installs and build steps — not for editing files, which "
             "edit_file does more safely; not for git, which the git tool does "
             "without a shell and without asking for read-only commands; and "
@@ -1018,11 +1066,26 @@ TOOLS: dict[str, Tool] = {
         ),
         parameters=_obj(
             command={"type": "string", "description": "The command to run"},
+            directory={
+                # Genuinely optional, so `_required` is off: a model forced to
+                # send it would send "." or "" and the gate would have to read
+                # those as "the root", which is a second spelling of the
+                # default. Absent means absent.
+                "_required": False,
+                "type": "string",
+                "description": (
+                    "Optional. A folder below the project directory to run it "
+                    "in, like 'portfolio'. Leave it out to run in the project "
+                    "directory itself."
+                ),
+            },
         ),
         needs_confirmation=True,
-        reject=lambda root, arguments: _reject_command(
-            root, arguments.get("command", "")
-        ),
+        # The whole call, because `directory` is part of what is being refused
+        # and a refusal after the prompt is a prompt that approved nothing.
+        # A lambda like its siblings, because `TOOLS` is built at import and
+        # `_reject_call` is defined three thousand lines below it.
+        reject=lambda root, arguments: _reject_call(root, arguments),
     ),
     "git": Tool(
         name="git",
@@ -1060,6 +1123,38 @@ TOOLS: dict[str, Tool] = {
             question={
                 "type": "string",
                 "description": "One question, in one sentence, in plain words",
+            },
+        ),
+    ),
+    "progress": Tool(
+        name="progress",
+        description=(
+            "Mark one of the task's numbered steps finished, or say you are "
+            "stuck on it. Free, and interrupts nobody -- send it in the same "
+            "reply as your next tool call and it costs you no step at all. The "
+            "result tells you which steps are still open, so this is also how "
+            "you keep track of where you are in a long task, and it is what "
+            "lets the run tell the user what landed and what did not."
+        ),
+        parameters=_obj(
+            step={
+                "type": "integer",
+                "description": "Which numbered step, counting from 1",
+            },
+            # Both optional, because the common call is "step 3 is done" and a
+            # tool that made the model spell that out every time would be
+            # ignored for the reason the whole round exists: the cheapest honest
+            # call has to be the shortest one.
+            state={
+                "type": "string",
+                "enum": ["done", "blocked"],
+                "description": 'Default "done"',
+                "_required": False,
+            },
+            note={
+                "type": "string",
+                "description": "If blocked, what you need in one sentence",
+                "_required": False,
             },
         ),
     ),
@@ -1259,7 +1354,17 @@ class Sensitive(Refused):
 
 
 #: Directories whose entire contents are off limits, matched on any path segment.
-_SECRET_DIRS = frozenset({".ssh", ".aws", ".gnupg", ".azure", ".kube", ".docker"})
+#:
+#: ``.majordomo`` is this program's own state directory, and it is the sharpest
+#: entry here: ``chats/`` holds every saved conversation, so a run able to read
+#: it could read every secret anyone ever typed into one — pasted keys,
+#: connection strings, whatever the user told it in confidence — without
+#: tripping any of the per-file rules below, because a transcript is not named
+#: like a credential. It is listed as a directory rather than a set of names so
+#: that whatever is added under it later is covered on arrival.
+_SECRET_DIRS = frozenset(
+    {".ssh", ".aws", ".gnupg", ".azure", ".kube", ".docker", ".majordomo"}
+)
 
 #: Exact filenames that hold credentials.
 _SECRET_NAMES = frozenset(
@@ -1274,11 +1379,25 @@ _SECRET_NAMES = frozenset(
         ".htpasswd",
         ".npmrc",
         ".pypirc",
+        ".git-credentials",
+        ".bash_history",
         "secrets.json",
         "credentials.json",
         "service-account.json",
     }
 )
+
+#: Filenames that hold credentials *only* in particular directories, mapped to
+#: the parent directory names that make them sensitive (compared lowercased).
+#:
+#: ``hosts.yml`` is the GitHub CLI's token store — cleartext OAuth tokens, at
+#: ``~/.config/gh/hosts.yml`` or ``~/AppData/Roaming/GitHub CLI/hosts.yml``. It
+#: cannot go in ``_SECRET_NAMES``, because ``hosts.yml`` is also what every
+#: Ansible inventory in the world is called, and refusing to read one of those
+#: would be a bug with no security story behind it.
+_SECRET_IN_DIRS: dict[str, frozenset[str]] = {
+    "hosts.yml": frozenset({"gh", "github cli"}),
+}
 
 #: Filename patterns: .env and its variants, private keys, keystores.
 _SECRET_PATTERNS = (
@@ -1286,6 +1405,17 @@ _SECRET_PATTERNS = (
     re.compile(r"^.+\.(pem|key|p12|pfx|jks|keystore|ppk)$"),
     re.compile(r"^\.?(secrets?|credentials)\.(ya?ml|json|toml|ini)$"),
 )
+
+
+def _at_or_below(base: Path, target: Path) -> bool:
+    """Is an *already resolved* ``target`` at or below an already resolved ``base``?
+
+    Pure comparison, no filesystem access — which is what separates it from
+    ``within``. ``resolve`` has to ask this of two bases now, and asking via
+    ``within`` would re-resolve a path that was just resolved and turn an
+    ``OSError`` into a silent ``False``.
+    """
+    return target == base or base in target.parents
 
 
 def within(base: Path, target: Path) -> bool:
@@ -1324,27 +1454,59 @@ def is_sensitive(target: Path) -> bool:
     by the time you see it, and the remedy is revocation. That asymmetry is why
     this is a flat refusal rather than a confirmation — there is no answer to
     "shall I send your private key to OpenRouter?" that should be yes.
+
+    Once ``resolve`` is given a ``read_base``, this list stops being the second
+    wall and becomes the *only* one, so it was measured against a real home
+    directory rather than a project tree. That measurement is what added
+    ``.git-credentials``, the GitHub CLI's ``hosts.yml``, ``.bash_history`` and
+    the ``.majordomo`` tree: all four were readable, and none of them looks
+    like a key to the patterns that were written with a repository in mind.
     """
     name = target.name.lower()
     if name in _SECRET_NAMES:
         return True
     if any(pattern.match(name) for pattern in _SECRET_PATTERNS):
         return True
-    return any(part.lower() in _SECRET_DIRS for part in target.parts)
+    parts = [part.lower() for part in target.parts]
+    if name in _SECRET_IN_DIRS and len(parts) >= 2:
+        if parts[-2] in _SECRET_IN_DIRS[name]:
+            return True
+    return any(part in _SECRET_DIRS for part in parts)
 
 
-def resolve(root: Path, candidate: str) -> Path:
+def resolve(root: Path, candidate: str, *, read_base: Path | None = None) -> Path:
     """Resolve a model-supplied path, refusing anything outside ``root``.
 
     Resolution happens *before* the check because that is the only order that
     works: ``../../.ssh/id_rsa`` and a symlink out of the tree both look
     ordinary until resolved.
 
+    ``read_base`` is a *second* directory the path may sit under, and
+    ``None`` — the default — means the root is the only one, which is what
+    every write goes on using. It exists because a task routinely names a file
+    the project does not contain: *"read the resume in Downloads and build a
+    portfolio in portfolio/"* had no action that could satisfy it, because the
+    file tools could only read where they could write.
+
+    Both bases are allowed rather than only the wider one, because a project
+    can live outside the profile that ``read_base`` names (``D:\\code\\x``) and
+    must stay fully readable.
+
+    Only ``read_file`` passes it. The two walking tools do not: ``grep`` reads
+    every candidate file it finds and prints matching lines to a model
+    provider with no prompt, so pointing its base at a home directory is an
+    ungated recursive read of the profile, not "read a named file". A caller
+    that never passes the keyword keeps today's behaviour exactly.
+
     Raises:
-        OutsideProject: the path escapes ``root``.
+        OutsideProject: the path escapes ``root`` — and ``read_base`` too, when
+            one was given.
         Sensitive: the path names a credential file, wherever it sits. This one
             applies even *inside* the root — a project's own ``.env`` is exactly
-            as leakable as one in your home directory.
+            as leakable as one in your home directory. With ``read_base`` set it
+            is the *only* wall left standing, which is why its pattern list
+            covers credentials that live in a home directory rather than a
+            project.
     """
     base = Path(root).resolve()
     try:
@@ -1352,10 +1514,17 @@ def resolve(root: Path, candidate: str) -> Path:
     except OSError as exc:
         raise OutsideProject(f"could not resolve {candidate!r}: {exc}") from exc
 
-    if target != base and base not in target.parents:
-        raise OutsideProject(
-            f"{candidate!r} is outside the project directory ({base})"
-        )
+    if not _at_or_below(base, target):
+        if read_base is None:
+            raise OutsideProject(
+                f"{candidate!r} is outside the project directory ({base})"
+            )
+        wider = Path(read_base).resolve()
+        if not _at_or_below(wider, target):
+            raise OutsideProject(
+                f"{candidate!r} is outside both the project directory ({base}) "
+                f"and the directory the agent may read from ({wider})"
+            )
     if is_sensitive(target):
         raise Sensitive(
             f"{candidate!r} holds credentials and cannot be read or written. "
@@ -2100,21 +2269,28 @@ def _read_reject(arguments: dict) -> str:
     return window if isinstance(window, str) else ""
 
 
-def read_file(
+def _read_file_in(
     root: Path,
-    path: str = "",
-    from_line: FromModel = None,
-    to_line: FromModel = None,
-    line_range: FromModel = None,
-    **_ignored,
+    path: str,
+    from_line: FromModel,
+    to_line: FromModel,
+    line_range: FromModel,
+    read_base: Path | None,
 ) -> str:
+    """The body of ``read_file``, with the read base as an ordinary argument.
+
+    Private and positional, so that the two spellings of this tool — the bare
+    ``read_file`` and the one ``reader`` closes over a base — cannot disagree
+    about what is refused. The same arrangement ``run_command`` and
+    ``command_runner`` share through ``_command_in``.
+    """
     window = _line_window(from_line, to_line, line_range)
     if isinstance(window, str):
         return window
     first, last = window
 
     try:
-        target = resolve(root, path)
+        target = resolve(root, path, read_base=read_base)
     except Refused as exc:
         return f"ERROR: {exc}"
     if not target.is_file():
@@ -2205,6 +2381,60 @@ def read_file(
         # `list_files` uses for its walk notice.
         out += f"\n(lines {first}-{end} of {len(lines)})"
     return out
+
+
+def read_file(
+    root: Path,
+    path: str = "",
+    from_line: FromModel = None,
+    to_line: FromModel = None,
+    line_range: FromModel = None,
+    **_ignored,
+) -> str:
+    """Read a file, confined to ``root``. The spelling in ``HANDLERS``.
+
+    No read base, so this is exactly what it has always been — which is what
+    keeps the dozens of tests that call ``tools.read_file(project, …)``
+    directly, and ``chat.read_into``, asserting the thing they were written to
+    assert rather than silently gaining a wider reach.
+    """
+    return _read_file_in(root, path, from_line, to_line, line_range, None)
+
+
+def reader(read_base: Path | None) -> Callable[..., str]:
+    """``read_file`` with a second directory it may read from. For ``agent.run``.
+
+    A closure rather than a parameter, and here that is not tidiness but the
+    guard itself. Handlers are called ``handler(project, **call.arguments)``
+    and the arguments are the *model's*, unfiltered against the schema — every
+    handler ends in ``**_ignored``, and an unknown argument is merely named
+    afterwards. So a ``read_base`` parameter would be one the model could set:
+    ``read_file(path="…", read_base="C:/")`` would widen its own base to the
+    whole disk. It is captured, and it is not named in the signature below
+    either.
+
+    ``None`` is a real and ordinary value here — it means confined, which is
+    what an unconfigured read base resolves to — so this factory is safe to
+    wire before the policy that fills it in exists.
+
+    The same separation ``command_runner`` keeps: ``agent`` resolves the config
+    and hands this module a plain ``Path``, so ``tools`` still knows nothing
+    about ``Config``.
+    """
+
+    def read(
+        root: Path,
+        path: str = "",
+        from_line: FromModel = None,
+        to_line: FromModel = None,
+        line_range: FromModel = None,
+        **_ignored,
+    ) -> str:
+        # The same body as the bare `read_file`, so the two spellings of this
+        # tool cannot disagree about what is refused.
+        return _read_file_in(root, path, from_line, to_line, line_range, read_base)
+
+    return read
 
 
 def list_files(root: Path, directory: str = ".", pattern: str = "", **_ignored) -> str:
@@ -3019,8 +3249,15 @@ def _directory_target(command: str) -> str:
     return tail
 
 
-def _approval_key(command: str) -> str:
+def _approval_key(command: str, directory: FromModel = "") -> str:
     """What an ``a`` at the gate remembers, or "" when nothing can be.
+
+    ``directory`` is the explicit argument, where there is one, and it stands in
+    for the ``cd`` operand below: the user was shown ``(in portfolio)`` and
+    approved *that*, so it is as much a part of what they agreed to. With it,
+    one ``a`` covers a program in a folder for the whole task -- which is the
+    case that cost a measured run every prompt it had, because each command in
+    the subproject was a `cd` the key had never seen.
 
     The program **and the place it was to run in**, because ``_one_program``
     skips a leading directory change and the operand it skipped is part of what
@@ -3036,15 +3273,26 @@ def _approval_key(command: str) -> str:
     safe direction, and it avoids deciding that two spellings "are the same" --
     ``_git_reject``'s docstring has what a second definition of that costs.
 
-    The measured win survives whole: all eight prompts in the run this was built
-    for began ``cd escalation-timer &&``, so they share one key and ``a`` still
-    answers five of them.
+    The measured win survives whole, and the reason is narrower than this used
+    to claim. All eight prompts in the run this was built for began ``cd
+    escalation-timer &&``, but they do **not** share one key: ``timeout 60 npm
+    install`` keys on ``timeout``, because that is the program the line runs.
+    Six share the ``npm`` key, so one ``a`` there still answers five. The number
+    was right and the stated reason was not -- the class of thing
+    ``_NEAR_MISS_RATIO``'s comment was added to catch.
     """
     program = _one_program(command)
     if not program:
         return ""
-    # NUL, so no directory operand can collide with the separator.
-    return f"{_directory_target(command)}\0{program}"
+    # **Both locations, always.** Taking the argument *instead of* the `cd`
+    # operand would reopen the hole this docstring was written about: an `a` on
+    # (portfolio, npm) would then also cover `cd C:\elsewhere && npm run
+    # whatever` sent with the same `directory`, because the key could not tell
+    # the two apart. Each slot is one place the command was shown to go, and an
+    # approval covers the pair.
+    #
+    # NUL, so no directory operand can collide with a separator.
+    return f"{as_text(directory).strip()}\0{_directory_target(command)}\0{program}"
 
 
 def _looks_absolute(target: str) -> bool:
@@ -3229,7 +3477,37 @@ def _refuse_listing(command: str) -> str:
     )
 
 
-#: Shell programs this project has a dedicated tool for, and what to say.
+#: Shell programs this project has a dedicated tool for, or no need for, and
+#: what to say.
+#:
+#: The first two rows redirect to a tool that does the same job. The ``mkdir``
+#: rows redirect to one that makes the job unnecessary, which is a *different*
+#: argument rather than a sloppier one — see the entry.
+#:
+#: ── WHAT IS DELIBERATELY NOT IN HERE ─────────────────────────────────────
+#: A measured session ran ``mkdir``, ``dir``, ``del``, ``rmdir``, ``move`` and
+#: ``echo "x" > temp.txt`` while holding ``write_file``, ``delete_file`` and
+#: ``list_files``. Only ``dir`` (in ``_refuse_listing``) and ``mkdir`` below
+#: belong here, and the rest were each rejected for a reason:
+#:
+#: - ``del``, ``erase`` -- ``delete_file`` is **gated**, so the half of
+#:   ``Tool.reject``'s wider boundary that matters here, an *exactly equivalent
+#:   free* tool, does not transfer. No approval is saved and nothing is gained.
+#: - ``rmdir``, ``rm`` -- no equivalent exists at all. ``delete_file`` refuses a
+#:   directory outright and its docstring names this route as the intended one:
+#:   *"run_command remains available for the rare case that really is a tree."*
+#:   Refusing it would contradict a deliberate design decision.
+#: - ``copy``, ``move``, ``ren`` -- no equivalent, and emulating one is three
+#:   calls, two approvals, and silent corruption of anything ``read_file``
+#:   refuses as binary.
+#: - ``type``, ``cat``, ``findstr`` -- excluded on the record in
+#:   ``_LISTING_PROGRAMS``' comment, as "pipeline and redirection citizens";
+#:   and ``agent._INSPECTION_COMMANDS`` and ``BROWSING_NOTE``'s tests depend on
+#:   these *reaching the gate*, so refusing them would silently gut that
+#:   coverage rather than break it.
+#: - ``echo "x" > f`` -- redirection, which ``_refuse_listing`` declines to
+#:   touch because ``ls -R > tree.txt`` creates a file and refusing it "would
+#:   destroy work on the grounds that it looked like browsing".
 _SHADOWED_PROGRAMS = {
     "git": (
         "the git tool, which runs it without a shell — and runs status, log, "
@@ -3241,6 +3519,39 @@ _SHADOWED_PROGRAMS = {
         "repo list, pr view, pr list, pr diff, issue view, issue list and "
         'search without asking anyone. Pass ["repo", "list", "<user>"]-style '
         "arguments as a list."
+    ),
+    # ── THE ONE ROW ON A DIFFERENT ARGUMENT ──────────────────────────────
+    # Not "an ungated tool does this", which is the ground `_refuse_listing`
+    # and the two rows above stand on. The claim is narrower and older: **this
+    # call cannot help**, which is `Tool.reject`'s original purpose. Nothing
+    # can be inside an empty directory until something writes into it, and
+    # `write_file` makes the directory when it does — `target.parent.mkdir(
+    # parents=True, exist_ok=True)`, advertised in its own description.
+    #
+    # What is new is that the refused call *succeeds*. Every previous
+    # "cannot help" refusal was about a call that would have failed. Said here
+    # rather than discovered later, because this file keeps a ledger of each
+    # widening of `reject` and this is the third.
+    #
+    # Measured: `mkdir -p C:\...\portfolio` on cmd.exe — POSIX syntax on the
+    # wrong shell, which exits 0 and creates a directory called `-p` beside the
+    # one that was wanted.
+    #
+    # Still not a boundary. `cmd /c mkdir`, `New-Item -ItemType Directory` and
+    # `python -c "os.makedirs(...)"` all reach the same place and none of them
+    # is caught. One spelling is redirected; nothing is policed.
+    "mkdir": (
+        "the write_file tool, which creates missing parent directories — so "
+        "there is no folder to make first. Write the file you actually want "
+        "and the folder arrives with it. That is the same answer write_file "
+        "gives when asked to create a path with no extension."
+    ),
+    # cmd.exe's own spelling. Not a program on POSIX, so the row costs nothing
+    # there.
+    "md": (
+        "the write_file tool, which creates missing parent directories — so "
+        "there is no folder to make first. Write the file you actually want "
+        "and the folder arrives with it."
     ),
 }
 
@@ -3314,11 +3625,106 @@ def _reject_command(root: Path, command: FromModel) -> str:
     )
 
 
-def run_command(root: Path, command: FromModel = "", **_ignored) -> str:
-    refusal = _reject_command(root, command)
+def run_command(
+    root: Path, command: FromModel = "", directory: FromModel = "", **_ignored
+) -> str:
+    return _command_in(root, command, directory, COMMAND_TIMEOUT)
+
+
+def _command_in(
+    root: Path,
+    command: FromModel,
+    directory: FromModel,
+    timeout: int,
+    keep_waiting: Callable[[str], bool] | None = None,
+) -> str:
+    """Settle *where* the command runs, then run it. The shared body.
+
+    ── WHY THERE IS A ``directory`` AT ALL ──────────────────────────────────
+    Measured on a real conversation. The agent's root was ``Downloads`` and the
+    project it had just created was ``Downloads\\portfolio``, one level down, so:
+
+        npm install    ->  exit 0, "up to date, audited 1266 packages"
+        npm run dev    ->  exit 1, npm ERR! Missing script: "dev"
+
+    The install walked up to a ``node_modules`` above and gave the project
+    nothing **while reporting success**, which is worse than failing. And the
+    second error reads as a *file* problem, so the model spent three steps
+    trying to add a ``dev`` script to a `package.json` that already had one.
+
+    Everything below the root was reachable only as ``cd portfolio && …``, and
+    ``_approval_key`` keys on the ``cd`` operand as well as the program -- for a
+    good reason, stated there -- so that is a different key from the ``npm`` the
+    user had already approved. Every command in the subproject was a fresh
+    prompt, the user declined one, and the run died re-sending it.
+
+    So the location becomes an *argument* rather than a shell trick: one
+    approval covers the program in that folder, the gate can show where it will
+    run before anyone answers, and ``_one_program`` sees one clause.
+
+    ── CONFINED BY THE SAME RULE AS EVERY OTHER PATH ────────────────────────
+    ``resolve`` -- not a new check. A ``directory`` of ``..`` or an absolute
+    path elsewhere is refused exactly as ``read_file``'s ``path`` would be, and
+    the command string itself stays outside the path rules for the reason this
+    module states twice: parsing arbitrary shell for paths is worse than honest.
+
+    The refused and the missing cases are told apart, because they are different
+    mistakes: one is a boundary, the other is a typo or a folder not made yet.
+    """
+    where, refusal = _where_to_run(root, directory)
+    if where is None:
+        return refusal
+    refusal = _reject_command(where, command)
     if refusal:
         return refusal
-    return _run_command(root, command, COMMAND_TIMEOUT)
+    return _run_command(where, command, timeout, keep_waiting)
+
+
+def _where_to_run(root: Path, directory: FromModel) -> tuple[Path | None, str]:
+    """The directory a command will run in, or ``None`` and why not.
+
+    Separate from running it because **two** callers need the answer and they
+    must not disagree: the handler, and the pre-gate ``reject`` the ``Tool``
+    carries. Without the second, a ``directory`` that is not there would be
+    announced, approved by a person, and only then refused -- the exact defect
+    ``_run_one``'s comment records about ``git (bad arguments)``: *"a prompt
+    approving nothing, spending the only thing the gate has, which is being
+    worth reading."*
+    """
+    named = as_text(directory).strip()
+    if not named:
+        return Path(root), ""
+    try:
+        where = resolve(root, named)
+    except (OutsideProject, Sensitive) as exc:
+        return None, f"ERROR: {exc}"
+    if not where.is_dir():
+        # Said as absence, and with the root named, because the commonest cause
+        # is a folder the task has not created yet.
+        return None, (
+            f"ERROR: there is no directory {named!r} in {Path(root).resolve()}."
+            f" Commands run in the project directory unless you name one below"
+            f" it."
+        )
+    return where, ""
+
+
+def _reject_call(root: Path, arguments: dict) -> str:
+    """The pre-gate screen for a whole ``run_command`` call, directory and all.
+
+    The directory check is the load-bearing half. Handing ``where`` rather than
+    ``root`` to ``_reject_command`` below is **advisory only**, and worth saying
+    so rather than implying more: ``_refuse_missing_directory`` tests an
+    absolute ``cd`` target with ``Path(target).is_dir()`` and uses the root only
+    for the near-miss comparison in its message, while ``_refuse_listing`` and
+    ``_refuse_tool_shadowing`` ignore the root entirely. It is passed because it
+    is the honest answer to "where will this run", not because anything turns
+    on it today.
+    """
+    where, refusal = _where_to_run(root, arguments.get("directory", ""))
+    if where is None:
+        return refusal
+    return _reject_command(where, arguments.get("command", ""))
 
 
 def command_runner(
@@ -3341,11 +3747,12 @@ def command_runner(
     ``Config``.
     """
 
-    def run(root: Path, command: FromModel = "", **_ignored) -> str:
-        refusal = _reject_command(root, command)
-        if refusal:
-            return refusal
-        return _run_command(root, command, timeout, keep_waiting)
+    def run(
+        root: Path, command: FromModel = "", directory: FromModel = "", **_ignored
+    ) -> str:
+        # The same body as the bare `run_command`, so the two spellings of this
+        # tool cannot disagree about where a command runs or what is refused.
+        return _command_in(root, command, directory, timeout, keep_waiting)
 
     return run
 
@@ -3384,6 +3791,31 @@ def ask_user(_root: Path, question: FromModel = "", **_ignored) -> str:
     model looking for a different spelling.
     """
     return CANNOT_ASK
+
+
+def progress(
+    _root: Path,
+    step: FromModel = 0,
+    state: FromModel = "done",
+    note: FromModel = "",
+    **_ignored,
+) -> str:
+    """Placeholder so ``HANDLERS`` has an entry. Replaced per run by
+    ``progress_tracker``.
+
+    The parameters are spelled out rather than swallowed by ``**_ignored``,
+    because ``test_every_declared_parameter_is_one_the_handler_accepts`` checks
+    the schema against the *signature* — and it caught this one being a bare
+    ``**_ignored``, which is exactly the schema/handler divergence it exists to
+    notice.
+
+    Unreachable in a real run, for ``ask_user``'s reason above: the step list is
+    the task's and is captured in a closure, so the model cannot reach it. What
+    it answers if it ever is reached is ``NO_STEPS``, which is also the right
+    answer for a task with no numbered steps — so a missing override degrades to
+    the honest case rather than to a crash.
+    """
+    return NO_STEPS
 
 
 def asker(ask: Callable[[str], str] | None) -> Callable[..., str]:
@@ -3442,6 +3874,115 @@ def asker(ask: Callable[[str], str] | None) -> Callable[..., str]:
         return answer or "The user did not answer. Decide with what you have."
 
     return ask_user
+
+
+#: What a ``progress`` call with no numbered steps to mark is told.
+#:
+#: ``TOOLS`` is built at import and the schema is the same for every run, so the
+#: model is offered this tool whether or not the task spelled any steps out. The
+#: seed only describes it when there are some, so this is reachable mainly by a
+#: model that guessed — and it says the thing that stops it guessing again.
+NO_STEPS = (
+    "ERROR: this task was not written as numbered steps, so there is nothing "
+    "to mark. Say what you changed when you are done, as usual."
+)
+
+
+def step_number(value: FromModel) -> int | None:
+    """``value`` as a step number, or ``None`` if it is not one.
+
+    Models send ``2``, ``"2"`` and ``"step 2"``. The first two are the same
+    number and coercing them is not a guess; the third is, so it is refused.
+
+    Public, like ``program_in``, because ``chat`` reads the same argument back
+    out of a saved run to say which steps are finished. Two coercions of one
+    argument is how the resume line and the tool come to disagree about what the
+    model marked.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    text = as_text(value).strip()
+    return int(text) if text.isdigit() else None
+
+
+def progress_tracker(steps: list[str]) -> Callable[..., str]:
+    """``progress`` with this run's step list captured. For ``agent.run``.
+
+    ── WHAT IT IS FOR ───────────────────────────────────────────────────────
+    The run's own answer to "which step am I on", which nothing could answer
+    before. Every guard in ``agent`` asks whether one *call* worked —
+    ``_already_failed`` on byte-identity, ``_churning`` on one path, ``stuck``
+    on a run of unproductive steps — and none of them could ask which *goal*
+    the steps had gone to, because no goal existed as an object. Measured:
+    thirty-eight steps across three runs, about twenty-four of them inside step
+    two of a seven-step brief, and nothing anywhere knew that.
+
+    A closure for ``asker``'s stated reason: handlers are called
+    ``handler(project, **call.arguments)``, so anything reachable that way is
+    something the model can set. The step list is the *task's*, and the model
+    must not be able to rewrite it mid-run — an agent that can edit its own
+    plan can excuse itself from it.
+
+    ── WHY THE MARKS ARE ALSO KEPT HERE, AND WHY THAT IS NOT THE RECORD ─────
+    ``marked`` composes the roll-up, nothing more. The *authority* on what has
+    been marked is the step history — ``agent._stalled_on_a_step`` reads the
+    ``progress`` calls back out of ``earlier``, which ``steps_from_messages``
+    reconstructs from a saved conversation. So a resumed run's guard is right
+    even though this closure is new and empty, and the two cannot disagree about
+    anything that matters, because only one of them is consulted for a decision.
+
+    Free and ungated: it changes nothing on disk and interrupts nobody. It is
+    also deliberately un-limited, unlike ``ask_user`` — marking the same step
+    twice returns the same string, which ``_is_unproductive`` already counts as
+    a byte-identical repeat, so the existing guard covers the only abuse.
+    """
+    marked: dict[int, str] = {}
+
+    def progress(
+        _root: Path,
+        step: FromModel = 0,
+        state: FromModel = "done",
+        note: FromModel = "",
+        **_ignored,
+    ) -> str:
+        if not steps:
+            return NO_STEPS
+
+        number = step_number(step)
+        if number is None or not 1 <= number <= len(steps):
+            return (
+                f"ERROR: `step` must be a number from 1 to {len(steps)} — the "
+                f"steps in this task are numbered, and that is the number to "
+                f"send."
+            )
+
+        wanted = as_text(state).strip().casefold() or "done"
+        if wanted not in ("done", "blocked"):
+            return (
+                'ERROR: `state` must be "done" or "blocked". Use "blocked" '
+                "when you cannot finish a step, and say what you need in "
+                "`note`."
+            )
+
+        already = marked.get(number)
+        marked[number] = wanted
+        still_open = [n for n in range(1, len(steps) + 1) if marked.get(n) != "done"]
+
+        said = f"step {number} of {len(steps)} marked {wanted}"
+        if already == wanted:
+            # Information, not a complaint: a model re-marking a step has lost
+            # track of what it already said, and the answer is the open list.
+            said += " (it was already)"
+        remark = as_text(note).strip()
+        if remark:
+            said += f" — {_one_line(remark)}"
+        if still_open:
+            return f"{said}. still open: {', '.join(str(n) for n in still_open)}."
+        return f"{said}. every step is marked done — say what you changed and stop."
+
+    return progress
 
 
 def _one_line(text: str) -> str:
@@ -3747,6 +4288,22 @@ def _run_command(
     formatted = _format_result(
         subprocess.CompletedProcess(command, process.returncode, out, err)
     )
+    if process.returncode != 0 and not _missed_a_path(command, err):
+        # **A statement of fact, never a diagnosis**, and that is why it is a
+        # second line rather than a wider condition on the hint below.
+        #
+        # Measured: `npm run dev` in the wrong folder answered `npm ERR!
+        # Missing script: "dev"`, which names no path, so the hint below -- the
+        # only thing that mentions the working directory -- stayed silent. The
+        # model read it as a *file* problem and spent three steps adding a
+        # script to a `package.json` that already had one.
+        #
+        # `_missed_a_path`'s narrowness is right and stays: on a non-zero exit
+        # "no such file or directory" is one of the commonest *legitimate*
+        # outputs in this workload, and the hint below points somewhere. This
+        # one cannot be wrong, because it only says where the command ran --
+        # which is the fact that was missing and the one nothing else carried.
+        formatted += f"\n(ran in {Path(root).resolve()})"
     if process.returncode != 0 and _missed_a_path(command, err):
         # The `gh auth` pattern: a tool that knows a narrower way in says so
         # itself, after the truncation, on its own line.
@@ -3761,6 +4318,14 @@ def _run_command(
             f"prefix. To look around, list_files and grep take a path and ask "
             f"nobody.)"
         )
+    # Last, and the only one of the three that is not conditional on a non-zero
+    # exit — which is the whole point of it. The two notes above answer a
+    # failure the model can already see; this one answers `exit code 0` on a
+    # command that did nothing, which is the result that read as success and
+    # cost a measured session 24 of its 38 steps.
+    asked = _wanted_input(out, err, process.returncode)
+    if asked:
+        formatted += "\n" + WANTED_INPUT.format(asked=asked)
     return formatted
 
 
@@ -3810,6 +4375,235 @@ def _missed_a_path(command: str, stderr: str) -> bool:
     )
 
 
+#: Colour and cursor movement, removed before any shape test below.
+#:
+#: **Measured, and the reason the first version of this detector could not have
+#: worked.** ``npx create-next-app@latest --ts --tailwind --app --yes`` with
+#: stdin closed writes exactly this to stdout and nothing to stderr::
+#:
+#:     '\x1b[2K\x1b[1G\x1b[36m?\x1b[39m \x1b[1mWhat is your project named?'
+#:     '\x1b[22m \x1b[90m»\x1b[39m \x1b[90mmy-app\x1b[39m\x1b7\x1b8'
+#:
+#: ``prompts`` colours its question whether or not anything is a terminal, so a
+#: pattern anchored on ``?`` at the start of the line never reaches it: the line
+#: starts with an erase-line and a cursor-home. I had built the pattern against
+#: the *rendering* in a transcript and it matched nothing at all.
+#:
+#: The second alternative catches the two-character escapes — ``\x1b7`` and
+#: ``\x1b8``, save and restore cursor — because they are what this line *ends*
+#: with and they are not whitespace, so ``strip()`` leaves them in place.
+_ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[][()#%]?[0-9A-Za-z=><]")
+
+#: Question shapes, each a literal some known prompt library emits, matched only
+#: in the structural position it emits it in.
+#:
+#: Every arm is narrow on purpose, because this feeds a refusal: three of these
+#: in one run stops a command from running at all (``agent._still_wanting_input``),
+#: so a false positive here does not add noise, it blocks real work.
+#:
+#: Rejected arms, and why — each one was tested against this project's own
+#: workload before being dropped:
+#:
+#: - **A bare trailing colon** (``Project name: ``, ``package name: (majordomo)``,
+#:   ``Password:``). Right about every one of those and ruinous in general:
+#:   ``hint:``, ``stdout:``, ``stderr:`` and every log line ending in a label
+#:   would match. PowerShell's case is covered by its literal above instead.
+#: - **``›``, ``│``, ``●``, ``>`` as prompt glyphs.** This project's own chat
+#:   prompt is ``you › ``, and that string is in ``README.md`` and in
+#:   ``keys.py``'s comments — so these arms would fire when the agent reads this
+#:   repository's own files.
+#: - **A bare ``»`` anywhere on the line.** Same trap one step along: the
+#:   guillemet is in this very table, so ``grep``ing or printing *this file*
+#:   would match. It is accepted only as ``\s»\s``, the position ``prompts``
+#:   writes it in.
+#: - **``✔``, ``✓``, ``√``.** These mark an *answered* prompt. ``create-next-app``
+#:   prints ``✔ What is your project named? … my-app`` on a **successful** run,
+#:   so matching them would fire the note on every clean scaffold and then refuse
+#:   the third legitimate one.
+#: - **``Press any key to continue``.** The shape is right and the meaning is
+#:   wrong: a ``.bat`` ending in ``pause`` prints it *after doing all of its
+#:   work*, and the note below would then say that what came after did not
+#:   happen, about a script that had just finished. A wrong note is worse than
+#:   a missing one, and on the third such call it would refuse a script that has
+#:   been succeeding every time.
+_PROMPT_TAIL = re.compile(
+    r"""
+      ^\?\s+\S                      # prompts / inquirer / enquirer
+    | \s»\s                         # prompts' pending-default pointer, in position
+    | ^[◆◇]\s+\S                    # @clack/prompts — create-vite, create-astro
+    | [(\[][yY]/[nN][)\]]\s*\??$    # "Overwrite? (y/N)" — the classic confirm,
+                                    #   and pip's "Proceed (Y/n)?" rides it: the
+                                    #   trailing `\??` is what covers the
+                                    #   question mark *after* the bracket, so a
+                                    #   separate pip arm could never fire.
+    | \[Y,N\]\?$                    # cmd.exe `choice` — a comma, not a slash,
+                                    #   so the arm above cannot reach it
+    """,
+    re.VERBOSE,
+)
+
+
+def _last_frame(stream: str) -> str:
+    """The text a stream left the cursor sitting on, escapes removed.
+
+    ── AND THIS IS THE PRECISION, NOT THE PATTERN ───────────────────────────
+    What makes a prompt a prompt is that it is written **without a terminating
+    newline**: the cursor has to stay on the line for the answer that is coming.
+    Measured — the real bytes above end in ``\\x1b8``, not in ``\\n``.
+
+    Taking the text *after* the last line break is that fact, rather than a
+    separate test of it. Output that ends in a newline has nothing after the
+    break, so it answers ``""`` here and never reaches a shape at all. That is
+    what keeps every ordinary result out: ``git status --short``'s ``?? file``,
+    every test and type-check summary, and — the one that matters, because the
+    agent reads source for a living — every file whose contents contain
+    ``[y/N]``, which includes ``agent.py``'s own docstrings.
+
+    I had this as an explicit ``stream.endswith(("\\n", "\\r"))`` guard as well,
+    called it the load-bearing half, and the canary pass disagreed: disabling it
+    changed nothing, because the two say the same thing and this one says it
+    first. One spelling of the rule, in the place that enforces it.
+
+    The ``\\r`` split is a second, unrelated job: a progress display redraws one
+    physical line dozens of times, so the whole of it is "the last line" and
+    without this the text tested is a stale frame from the middle of an install.
+    """
+    return _ANSI.sub("", stream).split("\n")[-1].split("\r")[-1].strip()
+
+
+def _ends_mid_prompt(stream: str) -> str:
+    """The question this stream stopped in the middle of, or "".
+
+    The trailing-newline rule lives in ``_last_frame``, which this rests on.
+    """
+    line = _last_frame(stream) if stream else ""
+    return line if line and _PROMPT_TAIL.search(line) else ""
+
+
+def _wanted_input(out: str, err: str, returncode: int) -> str:
+    """The unanswered question a command ended on, or "".
+
+    Asked of the **decoded but untruncated** streams, separately, at the point
+    ``_missed_a_path`` is asked and for the same reason it records:
+    ``_format_result`` appends stdout before stderr, strips both, and truncates
+    the join — so by the time there is a formatted result, the ordering, the
+    trailing newline *and* the tail itself may all be gone.
+
+    ── WHY A ZERO EXIT IS REQUIRED ──────────────────────────────────────────
+    Not as detection: the measured command exited **0**, so the exit code
+    cannot find this. It is required because of who needs telling. On a
+    non-zero exit the result already leads with ``exit code 1`` and the model
+    treats it as a failure; the case this exists for is the one where the
+    result says ``exit code 0`` and the model reads success. Requiring it
+    halves what a false positive can reach, over output the model was already
+    handling correctly.
+
+    ── AND WHAT THAT RULED OUT ──────────────────────────────────────────────
+    A fourth arm was planned and dropped: the literal runtime messages a program
+    emits *after* its prompt — python's ``EOFError: EOF when reading a line``
+    and PowerShell's ``Supply values for the following parameters`` — which are
+    the only honest way to catch a program that asks and then throws, since the
+    question is then not the last thing on the stream.
+
+    Measured, both exit **non-zero**: ``python -c "input('? Pick one')"`` with
+    stdin closed returns 1. So the zero-exit requirement above rules the whole
+    arm out by construction, and it would have been a guard no canary could
+    ever fail — which is worse than no guard. It is also unnecessary: those two
+    results say ``EOFError`` in as many words, on a non-zero exit, which is
+    already the case the model reads correctly.
+    """
+    if returncode != 0:
+        return ""
+    return _ends_mid_prompt(out) or _ends_mid_prompt(err)
+
+
+#: Appended when a command stopped on a question. ``WANTED_INPUT_HEAD`` is the
+#: stable head, so ``agent._still_wanting_input`` can recognise one of these
+#: coming back out of a step — including out of a *saved* conversation on a
+#: resume, which is why the fact lives in the text rather than on the ``Step``.
+#:
+#: A **statement of fact, not a diagnosis**, by the rule the ``(ran in …)`` line
+#: records: it says the program asked and that whatever came after the question
+#: did not happen. It does not say the command achieved nothing — a program may
+#: ask half way through real work, and that claim would be wrong exactly where
+#: the stakes are highest.
+#:
+#: It keeps its redirect, unlike the refusal in ``agent.py`` that counts these.
+#: A note is not a refusal, so ``agent.SYSTEM``'s rule about what to do with one
+#: does not reach it, and on a *first* occurrence "write the files yourself" is
+#: the right next move.
+WANTED_INPUT = (
+    "(this program asked a question — {asked!r} — and nothing here can answer "
+    "one: commands run with no input attached. Whatever it would have done "
+    "after that question did not happen. Pass the answer as an argument or a "
+    "flag, write the files yourself — write_file creates parent directories — "
+    "or use ask_user to have the user run it in their own terminal.)"
+)
+WANTED_INPUT_HEAD = WANTED_INPUT.split("{")[0]
+
+
+def program_in(command: str) -> str:
+    """The one program a command line runs, or "" if it is not one program.
+
+    A public name for ``_one_program``, which ``agent.py`` needs in order to ask
+    whether two commands are the same program. Exported rather than reached for
+    directly, because nothing in ``agent.py`` reads a private from this module
+    and the first one to do it should have to justify itself.
+    """
+    return _one_program(command)
+
+
+def asking_key(command: str) -> str:
+    """What ``agent`` counts unanswered questions against, or "".
+
+    ``program_in`` is the wrong key for that one job, and ``npx`` is why.
+    Measured, after two ``npx create-next-app`` prompts on a Node project::
+
+        npx tsc --noEmit                   refused
+        npx vitest run                     refused
+        npx eslint . --max-warnings 0      refused
+        npx playwright test                refused
+
+    None of those asks a question, so none of them was ever *counted* — and all
+    of them were *refused*, because the refusal applied the budget to the
+    current call by program alone. The run lost typecheck, lint and tests for
+    the rest of its life, and since the refusal is ``ERROR``-prefixed every
+    attempt fed ``_is_unproductive`` and walked it toward ``stuck``. ``npx`` is
+    the one program name that is simultaneously every interactive scaffolder and
+    every non-interactive tool in the ecosystem.
+
+    So: the program **and the first argument that is not a flag**, which for a
+    runner is the package it runs. ``program_in``'s rules all still apply first
+    — a leading ``cd`` is dropped, a chained line answers ``""`` — so varying
+    the directory or the flags still does not escape the budget, which is the
+    hole the budget was written for::
+
+        npx create-next-app@latest site --yes   ->  "npx create-next-app@latest"
+        npx --yes create-next-app@latest site   ->  "npx create-next-app@latest"
+        npx tsc --noEmit                        ->  "npx tsc"
+
+    What it gives up is carry-over between *packages*: ``npx create-vite`` gets
+    one attempt of its own after ``npx create-next-app`` has spent the budget.
+    That is the right side of the trade — it costs one step, where the program
+    key costs every verification command the run has — and it is what makes
+    ``STILL_WANTING_INPUT``'s claim that *"the next attempt would stop at the
+    same one"* true, which it was not before.
+
+    A program with no non-flag argument keys on itself, so ``npm init`` and a
+    bare ``npx`` behave as they did.
+    """
+    program = _one_program(command)
+    if not program:
+        return ""
+    clauses = _clauses(command)
+    if clauses and _starts_by_changing_directory(clauses[0]):
+        clauses = clauses[1:]
+    for token in clauses[0].split()[1:]:
+        if token[:1] not in ("-", "/"):
+            return f"{program} {token}"
+    return program
+
+
 def _argv(args, program: str) -> list[str] | str:
     """Model-supplied arguments as a clean argv, or an ERROR string.
 
@@ -3848,7 +4642,19 @@ def _argv(args, program: str) -> list[str] | str:
 
 
 def repaired_arguments(name: str, arguments: dict) -> dict:
-    """``arguments``, with a bare list put under the key it belongs to.
+    """``arguments``, with a misplaced list put under the key it belongs to.
+
+    Two shapes, both measured, both with one reading. The second is the mirror
+    of the first and arrived in the same conversation::
+
+        ["search", "repos", "x"]              -> {"args": [...]}
+        {"args": {"args": ["search", ...]}}   -> {"args": [...]}
+
+    The double wrap cost a step: the model sent it, got
+    ``args must be a list of strings, not dict``, and retried correctly. A
+    correct retry is the good case and it is still a step spent learning
+    nothing, on a payload whose intent nobody could mistake.
+
 
     ``llm._parse_tool_calls`` hands back ``{"__not_object__": [...]}`` for a
     payload that was valid JSON and not an object. For the two tools that take a
@@ -3865,9 +4671,25 @@ def repaired_arguments(name: str, arguments: dict) -> dict:
     Lives here rather than in ``llm`` because it needs ``TOOLS``, and transport
     does not know about tools -- an import edge worth keeping absent.
     """
-    if set(arguments) != {"__not_object__"}:
+    if len(arguments) != 1:
         return arguments
-    value = arguments["__not_object__"]
+    sent, value = next(iter(arguments.items()))
+
+    # The double wrap: the key is already right and the value is the whole
+    # arguments object again. Unwrapped before the type check below, so it joins
+    # the one path -- and only when the inner key is the same one, because
+    # `{"args": {"path": [...]}}` is a model saying two different things and is
+    # not something to pick a winner from.
+    if (
+        sent != "__not_object__"
+        and isinstance(value, dict)
+        and set(value) == {sent}
+        and isinstance(value[sent], (list, tuple))
+    ):
+        value = value[sent]
+    elif sent != "__not_object__":
+        return arguments
+
     if not isinstance(value, (list, tuple)):
         return arguments
 
@@ -3890,6 +4712,15 @@ def repaired_arguments(name: str, arguments: dict) -> dict:
 REPAIRED_NOTE = (
     "(note: your arguments arrived as a bare list; they were read as "
     '{{"{key}": [...]}}. Send a JSON object next time.)'
+)
+
+#: The same, for the double wrap. Two notes rather than one vaguer one, for the
+#: reason ``llm._parse_tool_calls`` records about its two sentinels: a message
+#: that describes the wrong fault sends the model round in circles fixing it.
+#: ``agent._run_one`` picks between them from the sentinel it can still see.
+REWRAPPED_NOTE = (
+    '(note: your arguments arrived as {{"{key}": {{"{key}": [...]}}}} — one '
+    'wrap too many; they were read as {{"{key}": [...]}}.)'
 )
 
 
@@ -4118,6 +4949,7 @@ HANDLERS: dict[str, Callable[..., str]] = {
     "git": git,
     "github": github,
     "ask_user": ask_user,
+    "progress": progress,
     "system_info": system_info,
 }
 
@@ -4301,7 +5133,11 @@ def describe_call(name: str, arguments: dict) -> str:
     if name == "delete_file":
         return f"delete {arguments.get('path')}"
     if name == "run_command":
-        return f"run: {arguments.get('command')}"
+        # The directory is part of what is being approved, so it is part of what
+        # is shown. Only when there is one: "(in .)" on every ordinary command
+        # would be noise, and the seed already names the project directory.
+        where = as_text(arguments.get("directory")).strip()
+        return f"run: {arguments.get('command')}" + (f"  (in {where})" if where else "")
     # The three read tools had no branch, so they fell through to the generic
     # repr at the bottom — which made `· read_file(path='…')` the most frequent
     # path-bearing line in the product and the least readable. They are never
@@ -4314,6 +5150,13 @@ def describe_call(name: str, arguments: dict) -> str:
         return f"read {arguments.get('path')}{_window_label(arguments)}"
     if name == "list_files":
         return f"list {arguments.get('directory') or '.'}"
+    if name == "progress":
+        # A branch rather than the generic repr at the bottom, for the reason
+        # the three read tools got theirs: this line is about to be one of the
+        # most frequent in the product, and `progress(step=2, state='done')` is
+        # the least readable way to say it.
+        state = as_text(arguments.get("state")).strip() or "done"
+        return f"step {arguments.get('step')} {state}"
     if name == "grep":
         where = arguments.get("directory") or "."
         return f"grep {arguments.get('pattern')!r} in {where}"
