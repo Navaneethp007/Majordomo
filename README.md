@@ -152,7 +152,7 @@ whole run — the report and everything the run did are still shown, and you are
 conversation. At `still running after 120s - keep waiting?` it stops only that command,
 keeps what it printed, and the run carries on.
 
-The file tools stay confined to the directory you launched from. A shell command runs
+Write tools (`write_file`, `edit_file`, `delete_file`) are confined to the directory you launched from. `read_file` can reach outside it with an absolute path — by default anywhere in your home directory, narrowed by `brain.agent_read_root` in config. `list_files` and `grep` stay within the project. A shell command runs
 *in* that directory but is not otherwise confined: `run_command` sets the working
 directory and does not inspect the paths inside the command, so a command naming an
 absolute path elsewhere will reach it. `--yes` approves every local write without asking,

@@ -623,7 +623,13 @@ def agent_trail(outcome, report: AgentReport) -> str:
     from majordomo import agent
 
     if outcome.answer and not outcome.stopped_because:
-        return ""
+        # Clean run: the agent's own answer is better prose than a projection,
+        # so the full trail is not shown. Outside reads are the exception — the
+        # user's rule is "tell me afterwards what was read beyond the project".
+        outside = agent.digest_outside_reads(outcome)
+        if not outside:
+            return ""
+        return "\n\n" + outside
 
     parts = []
     if outcome.stopped_because and outcome.stopped_because not in report.text:
@@ -2214,6 +2220,14 @@ def _offer_agent(session, config, reply, asked_for, terminal: Terminal = HEADLES
         if root is None:
             return True
         terminal.write(f"  (the agent will work in {root})")
+        _named = file_parent_named_in(task)
+        if _named:
+            _np = Path(_named).resolve()
+            _rp = Path(root).resolve()
+            if _np != _rp and _rp not in _np.parents:
+                terminal.write(
+                    f"  (it will also read from {_named}, which the task names)"
+                )
 
         try:
             go = terminal.yes("  Run it? [y/N] ")
@@ -2866,6 +2880,14 @@ def _offer_plan(session, config, plan: str, terminal: Terminal = HEADLESS) -> No
         return
 
     terminal.write(f"  (the agent will work in {root})")
+    _named = file_parent_named_in(plan)
+    if _named:
+        _np = Path(_named).resolve()
+        _rp = Path(root).resolve()
+        if _np != _rp and _rp not in _np.parents:
+            terminal.write(
+                f"  (it will also read from {_named}, which the task names)"
+            )
     try:
         go = terminal.yes("  Run this plan? [y/N] ")
     except KeyboardInterrupt:

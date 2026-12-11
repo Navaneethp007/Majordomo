@@ -221,6 +221,12 @@ def _format_result(result: subprocess.CompletedProcess) -> str:
     callers differ: ``_run`` knows it is talking to git or ``gh`` and can demand
     UTF-8, while ``run_command`` runs anything and has to sniff. Both end up
     here so the ``exit code N`` / ``stdout:`` / ``stderr:`` shape is written once.
+
+    When both streams are non-empty, stderr gets a reserved share of the
+    budget taken from its **tail** — failure summaries live there, and a long
+    stdout would swallow them entirely under the naive join-then-truncate.
+    ``_truncate`` is not touched: ``read_file`` depends on head-keeping and on
+    ``_whole_lines_kept`` finding the notice at the end.
     """
 
     def text(stream) -> str:
@@ -230,10 +236,25 @@ def _format_result(result: subprocess.CompletedProcess) -> str:
 
     parts = [f"exit code {result.returncode}"]
     out, err = text(result.stdout), text(result.stderr)
-    if out.strip():
-        parts.append("stdout:\n" + out.strip())
-    if err.strip():
-        parts.append("stderr:\n" + err.strip())
+    out_s, err_s = out.strip(), err.strip()
+    if out_s and err_s:
+        # Reserve a quarter of the budget for stderr so a long stdout cannot
+        # displace it. Take stderr from the tail — failure summaries live there.
+        # The notice is inserted when stdout is cut: a shortened string that does
+        # not say so reads as the whole of a shorter thing.
+        err_budget = MAX_RESULT_CHARS // 4
+        stdout_budget = MAX_RESULT_CHARS - err_budget
+        if len(out_s) > stdout_budget:
+            out_s = out_s[:stdout_budget] + f"\n{TRUNCATION_NOTICE}"
+        if len(err_s) > err_budget:
+            err_s = err_s[-err_budget:]
+        parts.append("stdout:\n" + out_s)
+        parts.append("stderr:\n" + err_s)
+        return "\n".join(parts)
+    if out_s:
+        parts.append("stdout:\n" + out_s)
+    if err_s:
+        parts.append("stderr:\n" + err_s)
     return _truncate("\n".join(parts))
 
 
@@ -937,7 +958,7 @@ TOOLS: dict[str, Tool] = {
             "what is actually there."
         ),
         parameters=_obj(
-            path={"type": "string", "description": "Path within the project"},
+            path={"type": "string", "description": "Path to read — relative to the project, or absolute for a file outside it"},
             from_line={
                 "type": "integer",
                 "description": "First line to read, 1-based. Omit to start at the top.",
@@ -1517,7 +1538,8 @@ def resolve(root: Path, candidate: str, *, read_base: Path | None = None) -> Pat
     if not _at_or_below(base, target):
         if read_base is None:
             raise OutsideProject(
-                f"{candidate!r} is outside the project directory ({base})"
+                f"{candidate!r} is outside the project directory ({base}). "
+                f"Writes are confined to the project; reads can use an absolute path."
             )
         wider = Path(read_base).resolve()
         if not _at_or_below(wider, target):
@@ -1681,6 +1703,22 @@ WALK_CEILING_NOTICE = (
     f"… stopped after looking at {MAX_WALK_FILES:,} files. "
     "Narrow it to a subdirectory, or use a tighter pattern."
 )
+
+#: Appended to a successful read whose file lived outside the project root.
+#: Named so a caller can ask — the same pattern ``TRUNCATION_NOTICE`` set.
+OUTSIDE_PROJECT_NOTICE = "(read from outside the project directory)"
+
+
+def read_was_outside(text: str) -> bool:
+    """Did this read reach a file outside the project directory?
+
+    Asked of the result, not derived from the path at digest time: the path
+    is what the model supplied, not necessarily where the file resolved to,
+    and re-resolving at digest time would be filesystem I/O inside a function
+    documented as a pure projection, whose answer can differ from the answer
+    at read time.
+    """
+    return OUTSIDE_PROJECT_NOTICE in text
 
 
 @dataclass(frozen=True)
@@ -2249,7 +2287,7 @@ def _no_such(kind: str, given: str, target: Path) -> str:
     """
     return (
         f"ERROR: no {kind} at {given} — resolved to {target}. "
-        f"Paths are relative to the project directory."
+        f"Relative paths are resolved from the project directory."
     )
 
 
@@ -2293,6 +2331,10 @@ def _read_file_in(
         target = resolve(root, path, read_base=read_base)
     except Refused as exc:
         return f"ERROR: {exc}"
+    # True when the file resolved outside the project root but within the read
+    # base. `read_base is None` means confined: an outside file would have
+    # raised `OutsideProject` above, so it can never be True in that case.
+    outside = read_base is not None and not _at_or_below(Path(root).resolve(), target)
     if not target.is_file():
         return _no_such("file", path, target)
 
@@ -2313,7 +2355,10 @@ def _read_file_in(
                 f"range over. Read it whole, or use grep to find a passage."
             )
         try:
-            return _truncate(documents.extract(target)) or "(no text)"
+            body = _truncate(documents.extract(target)) or "(no text)"
+            if outside:
+                body += f"\n{OUTSIDE_PROJECT_NOTICE}"
+            return body
         except documents.ExtractionError as exc:
             return f"ERROR: {exc}"
 
@@ -2331,7 +2376,7 @@ def _read_file_in(
 
     lines = text.splitlines()
     if not lines:
-        return "(empty file)"
+        return f"(empty file)\n{OUTSIDE_PROJECT_NOTICE}" if outside else "(empty file)"
 
     # Numbered from the real position in the file, never from 1 — a slice whose
     # numbers restart is worse than no numbers, because `edit_file` matches on
@@ -2380,6 +2425,10 @@ def _read_file_in(
         # slice cannot swallow the part that says what it is — the ordering
         # `list_files` uses for its walk notice.
         out += f"\n(lines {first}-{end} of {len(lines)})"
+    # Appended last — after `_truncate` and after the window note — so the cap
+    # cannot eat it and nothing sandwiches it between lines it doesn't belong to.
+    if outside:
+        out += f"\n{OUTSIDE_PROJECT_NOTICE}"
     return out
 
 
@@ -4853,9 +4902,9 @@ def _check_toplevel(root: Path) -> str:
 
     return (
         f"ERROR: the git repository here is {toplevel}, which is outside the "
-        f"project directory ({Path(root).resolve()}). Reading it would reach "
-        f"files the project does not contain. Ask the user if this is what they "
-        f"meant."
+        f"project directory ({Path(root).resolve()}). git operations on it would "
+        f"reach files the project does not contain. Ask the user if this is what "
+        f"they meant."
     )
 
 

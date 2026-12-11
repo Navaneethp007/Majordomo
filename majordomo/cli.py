@@ -1205,6 +1205,15 @@ def cmd_config(args) -> None:
         f"    {'':<14}   "
         "raise brain.agent_command_timeout if installs need longer"
     )
+    # Shown because it is a safety setting: a read base absent from this report
+    # is an invisible expansion of what the agent can reach.
+    _read_root = brain.agent_read_root or "(home directory)"
+    safe_print(f"    {'reads from':<14} {_read_root}")
+    safe_print(
+        f"    {'':<14}   "
+        "read_file may reach here outside the project "
+        "(brain.agent_read_root)"
+    )
     _print_folding(config)
     _print_quota(config)
     _print_voice(config)

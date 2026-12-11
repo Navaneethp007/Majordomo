@@ -419,6 +419,8 @@ SYSTEM = (
     "responses:\n"
     "- It runs. Reading is free — files, listings, searches, git status, git "
     "log, diff --stat, branch listings, and reading pull requests and issues. "
+    "read_file accepts an absolute path for a file outside the project; "
+    "list_files and grep stay within it. "
     "Batch these; nobody is interrupted by them.\n"
     "- It is shown to the user for approval first. Writes, commands, commits, "
     "pushes, and anything posted to GitHub, along with git commands that print "
@@ -791,6 +793,13 @@ def digest(outcome) -> str:
             # and silently dropping it would make the trail a claim rather than a
             # record.
             verb = "tried"
+        elif verb == "read" and step.name == "read_file" and tools.read_was_outside(step.result):
+            # Outside reads get their own verb so they appear separately in the
+            # trail — without it, the ninth outside file would be elided behind
+            # eight inside reads, and MAX_SUBJECT_CHARS can chop a long absolute
+            # Windows path. `read_was_outside` is asked of the result, not
+            # re-derived from the path, for the reason `digest`'s docstring gives.
+            verb = "read_outside"
         subject = _subject(step)
         seen = groups.setdefault(verb, [])
         if subject not in seen:
@@ -821,6 +830,7 @@ def digest(outcome) -> str:
         for verb in (
             "finished",
             "read",
+            "read_outside",
             "wrote",
             "edited",
             "deleted",
@@ -842,6 +852,30 @@ def digest(outcome) -> str:
         # Labelled rather than silent, the rule `_truncate` states: a shortened
         # string that does not say so reads as the whole of a shorter thing.
         body = body[:MAX_DIGEST_CHARS].rstrip() + " (trail shortened)"
+    return f"{DIGEST_MARKER}\n{body}"
+
+
+def digest_outside_reads(outcome) -> str:
+    """The ``read_outside`` digest line alone, for clean runs.
+
+    A clean run's answer is better prose than a projection, so the full trail
+    is not shown. But the user's rule for outside reads is "tell me afterwards",
+    and that one line is what this produces. ``""`` when nothing was read outside
+    the project.
+    """
+    subjects: list[str] = []
+    for step in outcome.steps:
+        if step.gated and not step.approved:
+            continue
+        if step.result.startswith("ERROR"):
+            continue
+        if step.name == "read_file" and tools.read_was_outside(step.result):
+            subject = _subject(step)
+            if subject not in subjects:
+                subjects.append(subject)
+    if not subjects:
+        return ""
+    body = _digest_line("read_outside", subjects)
     return f"{DIGEST_MARKER}\n{body}"
 
 
@@ -1008,6 +1042,20 @@ def always_allow(_name: str, _arguments: dict) -> bool:
     return True
 
 
+def _resolve_read_base(raw: str) -> Path:
+    """Resolve ``brain.agent_read_root`` to a ``Path``.
+
+    Empty means ``Path.home()`` — the conventional default. It cannot be
+    resolved with ``Path("").expanduser()`` because that returns ``"."`` on most
+    platforms (the process cwd), not the home directory. The empty case is
+    therefore handled explicitly, the same pattern ``agent_shell`` uses for its
+    own coercion in ``DEFAULTS``.
+    """
+    if not raw:
+        return Path.home().resolve()
+    return Path(raw).expanduser().resolve()
+
+
 def run(
     task: str,
     config: Config,
@@ -1110,14 +1158,13 @@ def run(
             tools.PROJECT_MAP_CHARS, limits.agent_threshold(config) * 4 // 16
         ),
     )
-    # The second directory `read_file` may read from. `None` is confined to the
-    # project, which is every run's behaviour until the setting that fills this
-    # in lands in the next slice.
-    read_base: Path | None = None
     # Resolved here, like `shell` above and for the same reason: `tools` knows
     # nothing about `Config`, so this module reads the value and hands it down.
     # `command_runner`'s docstring says why it is captured rather than passed as
     # an argument — an argument would be one the model could set.
+    # `_resolve_read_base` handles the empty-string landmine: Path("").expanduser()
+    # is "." on most platforms, so the empty case must be caught before coercion.
+    read_base: Path = _resolve_read_base(config.brain.agent_read_root)
     handlers = {
         **tools.HANDLERS,
         "run_command": tools.command_runner(
@@ -1130,10 +1177,9 @@ def run(
         # cannot reach it. `progress_tracker`'s docstring has why that matters:
         # an agent that can rewrite its own plan can excuse itself from it.
         "progress": tools.progress_tracker(steps),
-        # The one tool that may read outside the project. `None` means confined,
-        # so this line changes nothing until there is a configured base to hand
-        # it -- which is deliberate: the seam goes in first and is proved by the
-        # suite staying green, then the policy fills it in.
+        # The one tool that may read outside the project. The base defaults to
+        # Path.home() so the agent can read a resume from Downloads, a config
+        # from AppData, or any file the user names by absolute path.
         #
         # `reader`'s docstring says why the base is captured rather than passed:
         # arguments reaching a handler are the model's, so a `read_base`

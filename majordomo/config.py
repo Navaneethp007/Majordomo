@@ -291,6 +291,14 @@ DEFAULTS: dict[str, Any] = {
         # — rather than to paper over a loop, which a bigger number only
         # makes more expensive.
         "agent_max_steps": 24,
+        # Where `read_file` may reach beyond the project directory. Empty means
+        # the user's profile (Path.home()). Set to an absolute path to widen or
+        # narrow the reach; leave empty to get the default.
+        #
+        # Note: `str(Path("").expanduser())` is `"."` on most platforms, not
+        # home. `agent.run` resolves this with `_resolve_read_base`, which catches
+        # the empty case explicitly rather than passing it to `expanduser`.
+        "agent_read_root": "",
         "timeout": 120.0,
         "temperature": 0.3,
     },
@@ -611,6 +619,9 @@ class BrainConfig:
     # Model calls one agent task may take. See DEFAULTS for why 24, and
     # why it is not 0-means-derive.
     agent_max_steps: int = 24
+    # Empty means Path.home() — resolved by agent._resolve_read_base, never by
+    # build(), because Path("").expanduser() gives "." (the cwd), not home.
+    agent_read_root: str = ""
     # ── Where the fallback model lives ──────────────────────────────────────
     # Empty means "inherit the primary's", exactly as `asr_*` does for voice —
     # and, as there, empty means *inherit* and not *keyless*. Keyless is spelled
@@ -1458,6 +1469,7 @@ def build(data: dict[str, Any]) -> Config:
             agent_max_steps=int(
                 brain.get("agent_max_steps", d_brain["agent_max_steps"])
             ),
+            agent_read_root=str(brain.get("agent_read_root", d_brain["agent_read_root"])),
             timeout=float(brain.get("timeout", d_brain["timeout"])),
             temperature=float(brain.get("temperature", d_brain["temperature"])),
         ),

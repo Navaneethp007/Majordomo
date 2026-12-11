@@ -204,6 +204,16 @@ brain:
   # same loop cost at 24.
   agent_max_steps: 24
 
+  # Where read_file may reach beyond the project directory.
+  #
+  # Empty means the user's home directory — anything on the machine the agent
+  # has read access to that is not a credential file. Set to an absolute path
+  # to narrow or redirect the reach (e.g. a shared network drive).
+  #
+  # list_files and grep are not affected: they stay within the project.
+  # Writes are never widened by this setting.
+  agent_read_root: ""
+
   timeout: 120.0
   # Low on purpose. Every role here reports facts; none of them is writing
   # prose you want surprised by.

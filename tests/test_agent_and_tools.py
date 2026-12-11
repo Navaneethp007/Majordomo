@@ -4739,7 +4739,7 @@ def test_the_five_misses_name_what_they_resolved_to(project):
     for out in misses:
         assert out.startswith("ERROR: no ")
         assert str(Path(project).resolve()) in out
-        assert "relative to the project directory" in out
+        assert "Relative paths are resolved from the project directory" in out
 
     # The substrings the rest of the suite matches on are still there.
     assert "ERROR: no file" in misses[0]
@@ -4752,7 +4752,7 @@ def test_the_miss_steers_back_to_the_relative_form(project):
     paths into results without saying which form to send leans on that."""
     out = tools.read_file(project, path="nope.py")
 
-    assert "Paths are relative to the project directory." in out
+    assert "Relative paths are resolved from the project directory." in out
 
 
 # ---------------------------------------------------------------------------
@@ -8625,3 +8625,190 @@ def test_the_shell_verbs_that_stay_available(command, project):
     browsing note's own tests depend on it reaching the gate.
     """
     assert tools._reject_command(project, command) == ""
+
+
+# ---------------------------------------------------------------------------
+# Round 31 — read_file widened to reach outside the project
+# ---------------------------------------------------------------------------
+
+
+def test_read_was_outside_true_on_notice():
+    """`read_was_outside` asks the result, not the path."""
+    assert tools.read_was_outside(f"content\n{tools.OUTSIDE_PROJECT_NOTICE}")
+
+
+def test_read_was_outside_false_on_ordinary_result():
+    assert not tools.read_was_outside("content without the notice")
+    assert not tools.read_was_outside("")
+
+
+def test_outside_project_notice_appended_to_outside_read(isolated_user_profile, tmp_path):
+    """A file outside the project root but within the read base gets the notice
+    appended *after* `_truncate` so the cap cannot eat it.
+
+    The project is a *subdirectory* of `tmp_path`, not `tmp_path` itself,
+    because `isolated_user_profile` is `tmp_path / "user-profile"` — a child
+    of `tmp_path`. A project rooted at `tmp_path` would contain the profile,
+    so the file would not be "outside" and the test would prove nothing.
+    """
+    project_root = tmp_path / "myproject"
+    project_root.mkdir()
+    outside_file = isolated_user_profile / "resume.txt"
+    outside_file.write_text("my resume", encoding="utf-8")
+
+    result = tools._read_file_in(
+        project_root,
+        str(outside_file),
+        None,
+        None,
+        None,
+        isolated_user_profile,
+    )
+
+    assert tools.OUTSIDE_PROJECT_NOTICE in result
+    assert "my resume" in result
+
+
+def test_outside_project_notice_not_added_for_inside_reads(project):
+    """A file inside the project root must NOT get the notice (read_base=None)."""
+    result = tools._read_file_in(project, "app.py", None, None, None, None)
+    assert tools.OUTSIDE_PROJECT_NOTICE not in result
+    assert tools.read_was_outside(result) is False
+
+
+def test_outside_read_appears_as_read_outside_in_digest(isolated_user_profile):
+    """An outside read must appear under its own verb, not merged with reads
+    inside the project — the ninth outside file would be elided if it shared
+    the ``read`` group."""
+    outcome = agent.Outcome()
+    outcome.steps = [
+        agent.Step(
+            "read_file",
+            {"path": str(isolated_user_profile / "resume.pdf")},
+            f"content\n{tools.OUTSIDE_PROJECT_NOTICE}",
+        ),
+        agent.Step("read_file", {"path": "app.py"}, "1  x"),
+    ]
+    outcome.stopped_because = "cap"
+
+    trail = agent.digest(outcome)
+
+    assert "read_outside:" in trail
+    assert "read:" in trail
+    # Outside and inside reads are in separate groups.
+    assert trail.index("read_outside:") != trail.index("read:")
+
+
+def test_read_outside_in_emission_tuple():
+    """`read_outside` has to be in `digest`'s emission tuple or the line is
+    silently dropped — the same hazard `test_a_mark_reaches_the_digest_as_what_landed`
+    covers for `finished`."""
+    outcome = agent.Outcome()
+    outcome.steps = [
+        agent.Step(
+            "read_file",
+            {"path": "/home/user/resume.pdf"},
+            f"content\n{tools.OUTSIDE_PROJECT_NOTICE}",
+        ),
+    ]
+    outcome.stopped_because = "stopped"
+
+    trail = agent.digest(outcome)
+
+    assert "read_outside:" in trail
+
+
+def test_every_verb_reachable_from__VERBS_is_in_the_emission_tuple():
+    """A verb absent from the emission tuple is silently dropped from every
+    digest — the one hazard `digest` names for adding one. This test fails the
+    moment a new verb is added to `_VERBS` without also adding it to the tuple,
+    so the hazard is caught at commit time rather than at triage time."""
+    # _VERBS maps tool name -> verb. `read_outside` is derived from the result
+    # rather than the tool name alone, so it is listed here explicitly.
+    all_verbs = set(agent._VERBS.values()) | {"read_outside"}
+    # `tried` is the fallback for unknown tools — always needed in the tuple
+    # even though nothing in `_VERBS` maps to it.
+    all_verbs.add("tried")
+
+    # The emission tuple (the for-loop in `digest`) must contain all of them.
+    # We verify by producing one step per verb and asserting each reaches the
+    # trail.
+    STEP_FOR_VERB = {
+        "finished": agent.Step("progress", {"step": 1}, "step 1 done."),
+        "read": agent.Step("read_file", {"path": "app.py"}, "1  x"),
+        "read_outside": agent.Step(
+            "read_file",
+            {"path": "/home/u/f.txt"},
+            f"content\n{tools.OUTSIDE_PROJECT_NOTICE}",
+        ),
+        "wrote": agent.Step("write_file", {"path": "out.txt", "content": "x"}, "written", gated=True, approved=True),
+        "edited": agent.Step("edit_file", {"path": "app.py", "old": "a", "new": "b"}, "edited", gated=True, approved=True),
+        "deleted": agent.Step("delete_file", {"path": "tmp.py"}, "deleted", gated=True, approved=True),
+        "ran": agent.Step("run_command", {"command": "echo hi"}, "exit code 0", gated=True, approved=True),
+        "asked": agent.Step("ask_user", {"question": "where?"}, "here"),
+        "tried": agent.Step("unknown_tool_xyz", {}, "tried"),
+    }
+
+    for verb in sorted(all_verbs):
+        step = STEP_FOR_VERB.get(verb)
+        assert step is not None, f"no test step defined for verb {verb!r}"
+        outcome = agent.Outcome()
+        outcome.steps = [step]
+        outcome.stopped_because = "stopped"
+        trail = agent.digest(outcome)
+        assert f"{verb}:" in trail, (
+            f"verb {verb!r} is reachable but not in the emission tuple — "
+            f"add it or the digest silently drops it. Full trail: {trail!r}"
+        )
+
+
+def test_digest_outside_reads_empty_when_no_outside_reads():
+    """`digest_outside_reads` returns "" on a run that never read outside."""
+    outcome = agent.Outcome()
+    outcome.steps = [
+        agent.Step("read_file", {"path": "app.py"}, "1  x"),
+        agent.Step("write_file", {"path": "out.txt", "content": "x"}, "written", gated=True, approved=True),
+    ]
+    outcome.answer = "Done."  # clean run
+
+    assert agent.digest_outside_reads(outcome) == ""
+
+
+def test_digest_outside_reads_non_empty_when_outside_read(isolated_user_profile):
+    """`digest_outside_reads` returns the read_outside line even on a clean run."""
+    outcome = agent.Outcome()
+    outcome.steps = [
+        # Use a short path so MAX_SUBJECT_CHARS does not shorten it in the trail.
+        agent.Step(
+            "read_file",
+            {"path": str(isolated_user_profile / "cv.pdf")},
+            f"content\n{tools.OUTSIDE_PROJECT_NOTICE}",
+        ),
+    ]
+    outcome.answer = "Done."  # clean run
+
+    result = agent.digest_outside_reads(outcome)
+
+    assert result != ""
+    assert "read_outside:" in result
+    # The pytest temp path is longer than MAX_SUBJECT_CHARS so it is shown
+    # shortened — the subject is present but clipped. The verb is enough to
+    # confirm the right group was produced.
+
+
+def test_resolve_read_base_empty_gives_home_not_cwd(isolated_user_profile, tmp_path, monkeypatch):
+    """``Path("").expanduser()`` is ``"."`` on most platforms — the cwd, not home.
+    ``_resolve_read_base`` must handle the empty case explicitly rather than
+    passing it to ``expanduser``."""
+    monkeypatch.chdir(tmp_path)  # cwd is tmp_path, home is isolated_user_profile
+    result = agent._resolve_read_base("")
+    assert result == isolated_user_profile.resolve()
+    assert result != tmp_path.resolve()
+
+
+def test_resolve_read_base_non_empty_expands_path(isolated_user_profile, tmp_path):
+    """A non-empty ``agent_read_root`` is expanded and resolved normally."""
+    sub = isolated_user_profile / "docs"
+    sub.mkdir()
+    result = agent._resolve_read_base(str(sub))
+    assert result == sub.resolve()
