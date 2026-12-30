@@ -1126,25 +1126,6 @@ def run(
     # read again on every step; by then it is a dict hit.
     limits.agent_threshold(config)
     schemas = list(tools.schemas())  # copy so MCP extensions don't mutate the constant
-    # Connect MCP servers and merge their tools into schemas + handlers.
-    # Failed servers are warned about by connect_all and silently skipped here.
-    if config.mcp.servers:
-        from majordomo import mcp as mcp_mod
-
-        mcp_clients = mcp_mod.connect_all(config)
-        for server_name, mcp_client in mcp_clients.items():
-            try:
-                mcp_tool_defs = mcp_client.list_tools()
-            except Exception as exc:
-                import sys
-                print(f"warning: MCP {server_name!r}: {exc}", file=sys.stderr)
-                continue
-            for mcp_tool_def in mcp_tool_defs:
-                full_name = f"{server_name}/{mcp_tool_def.name}"
-                schemas.append(mcp_mod.to_openai_schema(full_name, mcp_tool_def))
-                handlers[full_name] = mcp_mod.make_handler(
-                    mcp_client, mcp_tool_def.name, list(config.mcp.auto_approve)
-                )
 
     # One user message, not two. Two consecutive `user` turns is a shape the
     # OpenAI API tolerates and several local chat templates reject outright —
@@ -1206,6 +1187,27 @@ def run(
         # parameter would let it widen its own base to the whole disk.
         "read_file": tools.reader(read_base),
     }
+    # Connect MCP servers now that `handlers` exists. MCP tools are added to both
+    # `schemas` (so the model knows about them) and `handlers` (so _run_one can
+    # call them). Failed servers are warned about by connect_all and skipped here.
+    if config.mcp.servers:
+        from majordomo import mcp as mcp_mod
+
+        mcp_clients = mcp_mod.connect_all(config)
+        for server_name, mcp_client in mcp_clients.items():
+            try:
+                mcp_tool_defs = mcp_client.list_tools()
+            except Exception as exc:
+                import sys
+                print(f"warning: MCP {server_name!r}: {exc}", file=sys.stderr)
+                continue
+            for mcp_tool_def in mcp_tool_defs:
+                full_name = f"{server_name}/{mcp_tool_def.name}"
+                schemas.append(mcp_mod.to_openai_schema(full_name, mcp_tool_def))
+                handlers[full_name] = mcp_mod.make_handler(
+                    mcp_client, mcp_tool_def.name, list(config.mcp.auto_approve)
+                )
+
     seed_head = (
         f"Project directory: {project}\n"
         f"run_command runs: {shell} - use its syntax, and no other shell's\n"
@@ -2412,7 +2414,28 @@ def _run_one(call, project: Path, confirm, write, handlers=None, earlier=None) -
         handlers = tools.HANDLERS
     tool = tools.TOOLS.get(call.name)
     if tool is None:
-        # Not fatal: hand it back so the model can pick a real one.
+        # Check whether the name is a dynamically registered tool (e.g. MCP).
+        # These live in `handlers` but not in `tools.TOOLS` — dispatching them
+        # requires a separate path that skips the Tool-specific validation steps
+        # (unusable, repaired_arguments, canonical_paths) which need a Tool object.
+        handler = handlers.get(call.name)
+        if handler is not None:
+            # Gate: MCP tools require confirmation unless auto_approve opted them out.
+            is_free = getattr(handler, "mcp_free", False)
+            gated = not is_free
+            if gated:
+                if not confirm(call.name, call.arguments):
+                    return Step(call.name, call.arguments, DECLINED, approved=False, gated=True)
+            described = tools.describe_call(call.name, call.arguments)
+            write(f"  · {described}")
+            try:
+                result = handler(project, **call.arguments)
+            except TypeError as exc:
+                result = f"ERROR: bad arguments for {call.name}: {exc}"
+            except Exception as exc:  # pragma: no cover - defensive
+                result = f"ERROR: {call.name} failed: {exc}"
+            return Step(call.name, call.arguments, result, gated=gated)
+        # Genuinely unknown — not in TOOLS or handlers.
         return Step(
             call.name,
             call.arguments,

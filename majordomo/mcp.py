@@ -168,16 +168,31 @@ class StdioMCPClient(MCPClient):
 
     The process is started on construction and kept alive for the agent run.
     stdout lines are read one at a time; each is a complete JSON-RPC message.
-    stderr is captured silently and surfaced only on a protocol error.
+
+    Lifecycle guarantees:
+    - A ``threading.Lock`` serializes all request/response pairs so concurrent
+      callers (e.g. auto-approved tools running via ``_run_parallel``) cannot
+      interleave their writes and reads.
+    - stdout reads run in a daemon thread with a 30-second timeout; a hung
+      server raises ``TimeoutError`` rather than blocking the agent forever.
+    - A daemon thread drains stderr continuously so the subprocess pipe buffer
+      never fills and blocks the server process.
     """
 
+    #: Seconds to wait for a response before giving up.
+    _READ_TIMEOUT = 30.0
+
     def __init__(self, server_name: str, command: list[str]) -> None:
+        import threading
         super().__init__(server_name)
         self._proc: subprocess.Popen | None = None
         self._command = command
+        self._lock = threading.Lock()
         self._start()
 
     def _start(self) -> None:
+        import threading
+
         try:
             self._proc = subprocess.Popen(
                 self._command,
@@ -193,55 +208,94 @@ class StdioMCPClient(MCPClient):
                 f"MCP {self.server_name}: could not start {self._command[0]!r}: {exc}"
             ) from exc
 
+        # Drain stderr continuously so the pipe buffer never fills.
+        def _drain_stderr() -> None:
+            try:
+                assert self._proc is not None and self._proc.stderr is not None
+                for _ in self._proc.stderr:
+                    pass  # read and discard
+            except OSError:
+                pass
+
+        t = threading.Thread(target=_drain_stderr, daemon=True, name=f"mcp-stderr-{self.server_name}")
+        t.start()
+
+    def _readline_with_timeout(self) -> str:
+        """Read one line from stdout with a deadline. Raises TimeoutError on hang."""
+        import queue
+        import threading
+
+        result_q: queue.Queue = queue.Queue()
+
+        def _read() -> None:
+            try:
+                assert self._proc is not None and self._proc.stdout is not None
+                result_q.put(("ok", self._proc.stdout.readline()))
+            except Exception as exc:
+                result_q.put(("err", exc))
+
+        t = threading.Thread(target=_read, daemon=True)
+        t.start()
+        try:
+            tag, value = result_q.get(timeout=self._READ_TIMEOUT)
+        except queue.Empty:
+            raise TimeoutError(
+                f"MCP {self.server_name}: no response within {self._READ_TIMEOUT:.0f}s"
+            )
+        if tag == "err":
+            raise RuntimeError(
+                f"MCP {self.server_name}: read from process failed: {value}"
+            )
+        # `value` is `str` here (tag == "ok" branch), but mypy cannot narrow
+        # through the queue — the Union includes the Exception from the error branch.
+        return value  # type: ignore[return-value]
+
     def _send(self, payload: dict) -> dict:
-        if self._proc is None or self._proc.poll() is not None:
-            raise RuntimeError(
-                f"MCP {self.server_name}: process has exited"
-            )
-        line = json.dumps(payload, ensure_ascii=False) + "\n"
-        try:
-            assert self._proc.stdin is not None
-            self._proc.stdin.write(line)
-            self._proc.stdin.flush()
-        except OSError as exc:
-            raise RuntimeError(
-                f"MCP {self.server_name}: write to process failed: {exc}"
-            ) from exc
+        # Lock so concurrent callers (auto-approved parallel reads) cannot
+        # interleave their write→readline pairs.
+        with self._lock:
+            if self._proc is None or self._proc.poll() is not None:
+                raise RuntimeError(
+                    f"MCP {self.server_name}: process has exited"
+                )
+            line = json.dumps(payload, ensure_ascii=False) + "\n"
+            try:
+                assert self._proc.stdin is not None
+                self._proc.stdin.write(line)
+                self._proc.stdin.flush()
+            except OSError as exc:
+                raise RuntimeError(
+                    f"MCP {self.server_name}: write to process failed: {exc}"
+                ) from exc
 
-        # Notifications have no id — no response expected.
-        if "id" not in payload:
-            return {}
+            # Notifications have no id — no response expected.
+            if "id" not in payload:
+                return {}
 
-        try:
-            assert self._proc.stdout is not None
-            response_line = self._proc.stdout.readline()
-        except OSError as exc:
-            raise RuntimeError(
-                f"MCP {self.server_name}: read from process failed: {exc}"
-            ) from exc
-
-        if not response_line:
-            raise RuntimeError(
-                f"MCP {self.server_name}: process closed stdout unexpectedly"
-            )
-        try:
-            return json.loads(response_line)
-        except (ValueError, TypeError) as exc:
-            raise RuntimeError(
-                f"MCP {self.server_name}: invalid JSON response: {response_line[:200]!r}"
-            ) from exc
+            response_line = self._readline_with_timeout()
+            if not response_line:
+                raise RuntimeError(
+                    f"MCP {self.server_name}: process closed stdout unexpectedly"
+                )
+            try:
+                return json.loads(response_line)
+            except (ValueError, TypeError) as exc:
+                raise RuntimeError(
+                    f"MCP {self.server_name}: invalid JSON response: {response_line[:200]!r}"
+                ) from exc
 
     def _send_notification(self, payload: dict) -> None:
-        """Notifications have no id; just write them and don't readline."""
-        if self._proc is None or self._proc.poll() is not None:
-            return
-        line = json.dumps(payload, ensure_ascii=False) + "\n"
-        try:
-            assert self._proc.stdin is not None
-            self._proc.stdin.write(line)
-            self._proc.stdin.flush()
-        except OSError:
-            pass
+        """Notifications have no id; just write them under the lock."""
+        with self._lock:
+            if self._proc is None or self._proc.poll() is not None:
+                return
+            line = json.dumps(payload, ensure_ascii=False) + "\n"
+            try:
+                assert self._proc.stdin is not None
+                self._proc.stdin.write(line)
+                self._proc.stdin.flush()
+            except OSError:
+                pass
 
     def close(self) -> None:
         """Terminate the server process. Best-effort."""
@@ -385,5 +439,19 @@ def connect_all(config) -> dict[str, MCPClient]:
                 f"warning: MCP server {name!r} failed to connect: {exc}",
                 file=sys.stderr,
             )
+
+    # Register atexit cleanup for stdio clients so their processes are not
+    # orphaned when the agent run ends normally. Best-effort: atexit handlers
+    # do not run on SIGKILL, but they cover the common exit paths.
+    if clients:
+        import atexit
+
+        stdio_clients = [c for c in clients.values() if isinstance(c, StdioMCPClient)]
+        if stdio_clients:
+            def _cleanup() -> None:
+                for c in stdio_clients:
+                    c.close()
+
+            atexit.register(_cleanup)
 
     return clients

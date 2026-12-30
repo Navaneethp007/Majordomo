@@ -1108,6 +1108,14 @@ def stream_with_tools(
         if not text_chunks and not tc_acc:
             # Nothing received — clean fallback to the blocking path.
             error_before_data = True
+        else:
+            # Partial data received. Discard any partially-accumulated tool calls:
+            # an incomplete arguments JSON blob must not become an executable call.
+            # Text already yielded as tokens can remain; only tool calls are unsafe.
+            if tc_acc:
+                tc_acc.clear()
+            # Mark the finish reason so callers know the stream was cut short.
+            finish_reason = "interrupted"
 
     if error_before_data:
         reply = complete_with_tools(messages, brain, model, tools)
