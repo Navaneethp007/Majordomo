@@ -1462,7 +1462,30 @@ def run(
 
         messages.append(reply.raw)
 
-        for index, call in enumerate(reply.tool_calls):
+        # Partition into free reads (parallelisable) and gated calls (sequential).
+        # Free calls run concurrently via ThreadPoolExecutor; gated calls stay
+        # sequential so the user sees each confirmation prompt in turn.
+        # Results are always applied in original order — the API requires a
+        # tool-result message for every tool_call in the assistant message,
+        # and the model uses position to match them.
+        call_list = reply.tool_calls
+        earlier_snapshot = prior + outcome.steps  # snapshot before any parallel work
+
+        free_indices  = [i for i, c in enumerate(call_list) if not _needs_gate(c, handlers)]
+        gated_indices = [i for i, c in enumerate(call_list) if     _needs_gate(c, handlers)]
+
+        steps_by_index: dict[int, Step] = {}
+
+        # Run free reads concurrently.
+        if free_indices:
+            free_calls = [call_list[i] for i in free_indices]
+            parallel_results = _run_parallel(free_calls, project, write, handlers, earlier_snapshot)
+            for i, step in zip(free_indices, parallel_results):
+                steps_by_index[i] = step
+
+        # Run gated calls sequentially with the full confirmation protocol.
+        for i in gated_indices:
+            call = call_list[i]
             try:
                 step = _run_one(
                     call,
@@ -1473,13 +1496,33 @@ def run(
                     earlier=prior + outcome.steps,
                 )
             except tools.StopRun:
-                # Ctrl+C at the gate. The run ends here and everything it did is
-                # still reported -- the half of this that `tools.StopRun`
+                # Ctrl+C at the gate. The run ends here and everything it did
+                # is still reported — the half of this that `tools.StopRun`
                 # explains, because letting the interrupt through once cost a
                 # run its outcome, its report and both turns.
-                _close_unrun(messages, reply.tool_calls[index:])
+                #
+                # Flush all completed results (free reads + gated calls before
+                # this one) into messages — they have results but have not
+                # been applied yet. The stopped call and any after it get
+                # STOPPED_UNRUN so the conversation stays sendable.
+                for j in sorted(steps_by_index.keys()):
+                    s = steps_by_index[j]
+                    outcome.steps.append(s)
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": call_list[j].id,
+                        "content": s.note + s.result,
+                    })
+                unrun = [call_list[j] for j in range(len(call_list)) if j not in steps_by_index]
+                _close_unrun(messages, unrun)
                 outcome.stopped_because = STOPPED_BY_HAND
                 return _finish(outcome, messages, notes)
+            steps_by_index[i] = step
+
+        # Apply results in original order.
+        for index in range(len(call_list)):
+            call = call_list[index]
+            step = steps_by_index[index]
 
             # Counted here, before the notes below mutate `step.result`.
             # Consecutive rather than cumulative: a run that fails twice,
@@ -1508,7 +1551,7 @@ def run(
             # Last of the batch only, so one turn carries one copy. `turn + 1`
             # rather than `outcome.turns_used` so this does not depend on the
             # order of two assignments in the same loop body.
-            if index == len(reply.tool_calls) - 1:
+            if index == len(call_list) - 1:
                 _note_if_running_out(step, turn + 1, steps_allowed)
             outcome.steps.append(step)
             messages.append(
@@ -2276,6 +2319,61 @@ def _what_arrived(payload) -> str:
     head = text[:_ARRIVED_CHARS]
     tail = "…" if len(text) > _ARRIVED_CHARS else ""
     return f" What arrived began: {head}{tail}"
+
+
+def _needs_gate(call, handlers: dict) -> bool:
+    """Does this tool call need a human before it runs?
+
+    Reads ``Tool.needs_confirmation`` for static tools and ``requires_approval``
+    for argument-sensitive ones (``git``, ``github``). Unknown tool names are
+    treated as gated — the error result is not dangerous, but asking is cheap.
+
+    Used by ``_run_parallel`` to partition a batch into free reads (may run
+    concurrently) and gated writes / commands (must run sequentially and in
+    order so the user sees them one at a time).
+    """
+    tool = tools.TOOLS.get(call.name)
+    if tool is None:
+        return True  # unknown → gate conservatively
+    if not tool.needs_confirmation:
+        return False
+    return tool.requires_approval(call.arguments)
+
+
+def _run_parallel(
+    calls: list,
+    project: Path,
+    write,
+    handlers: dict,
+    earlier: list[Step],
+) -> list[Step]:
+    """Run a batch of free (ungated) tool calls concurrently.
+
+    Thread safety:
+    - ``_run_one`` is side-effect-free — it returns a ``Step`` and touches
+      nothing shared.
+    - ``handlers`` and ``project`` are read-only during the batch.
+    - ``earlier`` is a snapshot taken before dispatch; it is not updated as
+      workers complete, which is correct: free reads do not depend on each
+      other's results.
+    - Results are collected and returned in original call order, so the
+      message list ordering is preserved.
+
+    Bounded by the number of calls; each call is one filesystem or git read.
+    """
+    import concurrent.futures
+
+    if len(calls) == 1:
+        # No concurrency needed — bypass the executor for the common case.
+        return [_run_one(calls[0], project, always_allow, write, handlers, earlier)]
+
+    futures = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(calls), 8)) as pool:
+        for call in calls:
+            futures.append(
+                pool.submit(_run_one, call, project, always_allow, write, handlers, earlier)
+            )
+    return [f.result() for f in futures]
 
 
 def _run_one(call, project: Path, confirm, write, handlers=None, earlier=None) -> Step:
