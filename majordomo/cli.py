@@ -31,7 +31,7 @@ from pathlib import Path
 from majordomo import __version__
 
 
-def safe_print(text: str = "", file=None) -> None:
+def safe_print(text: str = "", end: str = "\n", file=None, **_ignored) -> None:
     """Print text that came from outside, without letting the console kill us.
 
     ``sys.stdout.encoding`` is **cp1252** on a default Windows console, and
@@ -42,22 +42,26 @@ def safe_print(text: str = "", file=None) -> None:
     Losing a glyph is a cosmetic failure; losing the whole briefing to a
     traceback is not. So unprintable characters degrade to a replacement mark
     and the text still lands.
+
+    ``end`` mirrors ``print``'s own parameter: the streaming path in
+    ``agent.run`` and ``chat.run`` calls ``write(chunk, end="", flush=True)``
+    for each token so they appear without an intervening newline.
+    ``**_ignored`` absorbs ``flush=True`` and any other ``print``-style
+    kwargs passed by callers — the flush is always on here.
     """
     stream = file or sys.stdout
     if stream is None:  # pythonw.exe: no console at all
         return
     try:
-        # Flushed, because the other half of this program's output goes to
-        # stderr, which is not buffered. Without it, a redirected run showed the
-        # "stopped:" line *before* the work it stopped after — the failure
-        # arriving ahead of the result it was reporting on.
-        print(text, file=stream, flush=True)
+        # Always flushed — the other half of this program's output goes to
+        # stderr, which is not buffered. Without it, a redirected run showed
+        # the "stopped:" line *before* the work it stopped after.
+        print(text, end=end, file=stream, flush=True)
     except UnicodeEncodeError:
         encoding = getattr(stream, "encoding", None) or "ascii"
-        stream.write(text.encode(encoding, errors="replace").decode(encoding) + "\n")
-        # Flushed here too. This branch exists *for* emoji-bearing lines, so
-        # without it the stderr-arrives-first ordering bug survived in exactly
-        # the case the flush above was added to fix.
+        encoded = text.encode(encoding, errors="replace").decode(encoding)
+        stream.write(encoded + end)
+        # Flushed here too — this branch exists for emoji-bearing lines.
         try:
             stream.flush()
         except (OSError, ValueError):

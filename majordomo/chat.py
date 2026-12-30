@@ -110,8 +110,9 @@ class Terminal:
     conversation also needs.
     """
 
-    #: One line of output.
-    write: Callable[[str], None] = lambda _text: None
+    #: One line of output. Accepts ``end`` and ``flush`` kwargs (like ``print``)
+    #: so the streaming path can pass ``end="", flush=True`` for live tokens.
+    write: Callable[..., None] = lambda *_a, **_k: None
     #: A question, returning whatever was typed. "" means no answer.
     ask: Callable[[str], str] = lambda _question: ""
     #: Approval for a tool call the agent wants to make: ``(name, arguments)``.
@@ -361,14 +362,31 @@ def run(
             _continue_the_agent(session, config, terminal)
             continue
 
+        # Streaming path: tokens are written live as they arrive. The first
+        # token triggers the "mj  › " prefix so the cursor never hangs
+        # silently for the whole TTFT. If streaming fails before the first
+        # token, `send` falls back to blocking and `tokens_shown` stays False.
+        tokens_shown = False
+
+        def _on_token(chunk: str) -> None:
+            nonlocal tokens_shown
+            if not tokens_shown:
+                terminal.write("\nmj  › ", end="", flush=True)
+                tokens_shown = True
+            terminal.write(chunk, end="", flush=True)
+
         try:
-            with Waiting():
-                material, kind = _as_material(line)
-                reply = send(session, material, config, kind=kind)
+            material, kind = _as_material(line)
+            reply = send(session, material, config, kind=kind, on_token=_on_token)
         except ChatFailed as exc:
+            if tokens_shown:
+                terminal.write("")  # close the partial streaming line
             terminal.write(f"\n[the model call failed: {exc}]")
             terminal.write("[your message was not sent — try again]\n")
             continue
+
+        if tokens_shown:
+            terminal.write("")  # trailing newline after streamed tokens
 
         # Strip the marker first — it was never meant to be read, and
         # storing it would put the protocol token in the transcript.
@@ -421,10 +439,15 @@ def run(
         # ignored: it asks its own question and restates the stored turn.
         handled = False if plan else _offer_agent(session, config, reply, line, terminal)
         if not handled:
-            # Rendered, not raw: models write markdown regardless of
-            # instruction, and literal `**bold**` reads worse than the
-            # prose would have.
-            terminal.write(f"\nmj  › {render_mod.render(reply)}\n")
+            if tokens_shown:
+                # Tokens were already written live; just add the trailing blank
+                # line for visual separation. Re-displaying would duplicate the
+                # output, and markdown rendering was sacrificed for immediacy.
+                terminal.write("")
+            else:
+                # Blocking path (streaming fell back or is disabled): render
+                # markdown and display normally.
+                terminal.write(f"\nmj  › {render_mod.render(reply)}\n")
         save(session)
 
         # Asked *after* the answer is on screen. It used to block before it,

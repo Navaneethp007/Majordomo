@@ -419,18 +419,22 @@ def refresh_date(session: Session, today: str = "") -> bool:
     return True
 
 
-def send(session: Session, text: str, config: Config, kind: str = "") -> str:
+def send(session: Session, text: str, config: Config, kind: str = "", *, on_token=None) -> str:
     """Add a user turn, get a reply, add it. Raises ChatFailed on a bad call.
 
     On failure the user turn is removed again, so a retry does not stack two
     copies of the same message into the history.
 
     Args:
-        kind: recorded on the turn, for content whose origin cannot be read back
-            out of it. See ``Turn.kind``.
+        kind:     recorded on the turn, for content whose origin cannot be read
+                  back out of it. See ``Turn.kind``.
+        on_token: when provided, called as ``on_token(chunk: str)`` for each
+                  streamed text chunk as it arrives. ``None`` uses the blocking
+                  ``complete_detailed`` path unchanged — all existing callers
+                  get the same behaviour they always had.
     """
     from majordomo import tools
-    from majordomo.llm import LLMError, MissingApiKey, as_text, complete_detailed
+    from majordomo.llm import LLMError, MissingApiKey, as_text, complete_detailed, stream_complete_detailed
 
     # Cleared first, every time. A hand-off left over from the previous turn
     # would fire on this one -- the reader cannot tell a stale field from a
@@ -453,11 +457,12 @@ def send(session: Session, text: str, config: Config, kind: str = "") -> str:
         session.compaction_failed = not compact(session, config)
 
     try:
-        completion = complete_detailed(
+        completion = stream_complete_detailed(
             session.messages(),
             config.brain,
             config.brain.chat_model,
             tools=tools.chat_schemas(),
+            on_token=on_token,
         )
     except (LLMError, MissingApiKey) as exc:
         # MissingApiKey is a bare Exception, not an LLMError. `cmd_do` and

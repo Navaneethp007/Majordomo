@@ -3574,7 +3574,7 @@ def _one_turn(line):
     """Drive one REPL turn with `line` typed, and report what was sent."""
     sent = {}
 
-    def fake_send(_session, text, _config, kind=""):
+    def fake_send(_session, text, _config, kind="", *, on_token=None):
         sent["text"] = text
         return "ok"
 
@@ -3757,7 +3757,7 @@ def test_a_dictated_line_is_sent_like_a_typed_one():
              mock.patch.object(asr, "listen", fake_listen):
             return real_read_line(prompt, trigger, dictate=dictate)
 
-    with mock.patch("majordomo.chat.send", side_effect=lambda s, t, c, kind="": sent.append(t) or "ok"), \
+    with mock.patch("majordomo.chat.send", side_effect=lambda s, t, c, kind="", *, on_token=None: sent.append(t) or "ok"), \
          mock.patch("majordomo.chat.new_session", return_value=chat.Session(system="S")), \
          mock.patch("majordomo.chat.save"), \
          mock.patch("majordomo.chat._can_listen", return_value=True), \
@@ -3904,7 +3904,7 @@ def _repl_turn(reply, answer="n"):
     session = chat.Session(system="SYS")
     lines = iter(["go", "/exit"])
 
-    def fake_send(sess, text, _config, kind=""):
+    def fake_send(sess, text, _config, kind="", *, on_token=None):
         # Appends both turns, as the real `send` does. `_restate_last_answer`
         # *replaces* the stored assistant turn, so a mock that stores nothing
         # makes every transcript assertion vacuously true — which is how the
@@ -4230,7 +4230,7 @@ def test_the_plan_path_saves_the_agents_record(tmp_path, monkeypatch):
     session = chat.Session(system="S", path=tmp_path / "c.jsonl")
     lines = iter(["go", "/exit"])
 
-    def fake_send(sess, text, _config, kind=""):
+    def fake_send(sess, text, _config, kind="", *, on_token=None):
         for role, content in (("user", text), ("assistant", reply)):
             turn = chat.Turn(role=role, content=content, at="x")
             sess.turns.append(turn)

@@ -296,6 +296,42 @@ def _post(url: str, headers: dict, json: dict, timeout: float) -> httpx.Response
     return _client.post(url, headers=headers, json=json, timeout=timeout)
 
 
+def _stream_post(url: str, headers: dict, payload: dict, timeout: float):
+    """POST with server-sent events. Yields raw SSE lines. The seam tests patch.
+
+    Uses the same shared ``_client`` pool as ``_post``, so both paths share one
+    TCP connection per process — a streaming reply does not open a second one.
+    The caller is responsible for including ``"stream": true`` in the payload.
+    """
+    global _client
+    if _client is None:
+        _client = httpx.Client(follow_redirects=True)
+    with _client.stream("POST", url, headers=headers, json=payload, timeout=timeout) as response:
+        response.raise_for_status()
+        for line in response.iter_lines():
+            yield line
+
+
+def _parse_sse_chunk(line: str) -> dict | None:
+    """One ``data: {...}`` SSE line → parsed dict, or None.
+
+    Returns ``None`` for the terminal ``[DONE]`` sentinel, for lines that do
+    not start with ``data:``, and for lines whose payload is not valid JSON.
+    Those are silently skipped: a provider that sends comment lines or empty
+    keep-alive frames is well-behaved, and a JSON error on one chunk does not
+    mean the stream is broken.
+    """
+    if not line.startswith("data: "):
+        return None
+    payload = line[6:]
+    if payload.strip() == "[DONE]":
+        return None
+    try:
+        return json.loads(payload)
+    except (ValueError, TypeError):
+        return None
+
+
 #: Names for "the whole account is out", as distinct from "this model's pool is
 #: busy". There is no structural signal for that difference — a reset stamp
 #: cannot say whose limit it is — so this is the one place a provider's own
@@ -752,6 +788,45 @@ class ToolCall:
 
 
 @dataclass(frozen=True)
+class StreamedReply:
+    """Final result of a streaming call — same contract as ``Reply``.
+
+    Built by ``stream_with_tools`` from the accumulated SSE chunks after the
+    stream ends. ``raw`` is the reconstructed assistant message, produced by
+    the same ``_parse_tool_calls`` / ``_sendable`` pass that
+    ``complete_with_tools`` applies, so the echo-back contract is identical.
+
+    Structurally the same as ``Reply`` so callers can treat the two
+    interchangeably without knowing which path produced the result.
+    """
+
+    text: str
+    tool_calls: list[ToolCall]
+    raw: dict
+    finish_reason: str = ""
+
+    @property
+    def truncated(self) -> bool:
+        """Did the provider stop this because it ran out of budget?"""
+        return self.finish_reason == "length"
+
+
+def _streamed_reply_from(reply: "Reply") -> StreamedReply:
+    """Convert a blocking ``Reply`` to a ``StreamedReply`` for the fallback path.
+
+    ``stream_with_tools`` falls back to ``complete_with_tools`` on any error
+    before data arrives, and always returns a ``StreamedReply`` — so the
+    caller never has to know which path ran.
+    """
+    return StreamedReply(
+        text=reply.text,
+        tool_calls=reply.tool_calls,
+        raw=reply.raw,
+        finish_reason=reply.finish_reason,
+    )
+
+
+@dataclass(frozen=True)
 class Reply:
     """What came back: text, tool calls, or both.
 
@@ -915,6 +990,160 @@ def complete_with_tools(
         tool_calls=calls,
         raw=_sendable(message, broken),
         finish_reason=str(raw.get("finish_reason") or ""),
+    )
+
+
+def stream_with_tools(
+    messages: list[dict],
+    brain: BrainConfig,
+    model: str,
+    tools: list[dict],
+):
+    """Stream a tool-using completion.
+
+    Yields three event types so the caller can handle narration, tools and the
+    final result independently:
+
+    - ``("token", chunk)`` — a text chunk as it arrives; the caller may display
+      it immediately or buffer it.
+    - ``("tool_seen", None)`` — the first tool-call chunk was received; any text
+      buffered before this point is narration and should be flushed.
+    - ``("done", StreamedReply)`` — the stream is complete; always the last event.
+
+    ``brain.agent_reasoning`` is honoured: when disabled the same
+    ``reasoning: {enabled: false}`` flag is sent that ``complete_with_tools``
+    sends. The briefing pipeline (worker / fuser / reducer) uses the blocking
+    path and is unaffected.
+
+    On any error that occurs *before the first chunk arrives*, falls back to
+    the blocking ``complete_with_tools`` and yields only ``("done", StreamedReply)``
+    with no preceding events.  On a mid-stream error, reconstructs from whatever
+    was accumulated and yields ``("done", StreamedReply)`` from that partial data.
+    """
+    payload_extra: dict = {"stream": True}
+    if tools:
+        payload_extra["tools"] = tools
+    if not brain.agent_reasoning:
+        payload_extra["reasoning"] = {"enabled": False}
+
+    primary_leg = config_mod.primary_leg(brain)
+    api_key = config_mod.resolve_api_key(primary_leg.api_key_env)
+
+    if api_key is None and primary_leg.api_key_env:
+        # Key is required but absent. Route through complete_with_tools so that
+        # the proper MissingApiKey is raised with its full explanation, AND so
+        # test patches on complete_with_tools are honoured here — otherwise the
+        # auth check fires before the patch has any effect.
+        reply = complete_with_tools(messages, brain, model, tools)
+        yield "done", _streamed_reply_from(reply)
+        return
+
+    url = f"{primary_leg.base_url}/chat/completions"
+    headers = {
+        "Accept": "text/event-stream",
+        "HTTP-Referer": "https://github.com/Navaneethp007/majordomo",
+        "X-Title": "Majordomo",
+    }
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    payload = {
+        "model": model,
+        "messages": messages,
+        "temperature": brain.temperature,
+        "max_tokens": limits.MAX_REPLY_TOKENS,
+        **payload_extra,
+    }
+
+    text_chunks: list[str] = []
+    # Accumulates tool call data keyed by index position in the reply.
+    tc_acc: dict[int, dict] = {}
+    finish_reason = ""
+    tool_seen_emitted = False
+    error_before_data = False
+
+    try:
+        for line in _stream_post(url, headers, payload, brain.timeout):
+            chunk = _parse_sse_chunk(line)
+            if chunk is None:
+                continue
+            choices = chunk.get("choices") or []
+            if not choices:
+                continue
+            choice = choices[0]
+            if not isinstance(choice, dict):
+                continue
+            finish_reason = str(choice.get("finish_reason") or "") or finish_reason
+            delta = choice.get("delta") or {}
+            if not isinstance(delta, dict):
+                continue
+
+            # Text content — emit so the caller can display it live.
+            content = delta.get("content")
+            if isinstance(content, str) and content:
+                text_chunks.append(content)
+                yield "token", content
+
+            # Tool call chunks — accumulate by index, emit tool_seen on first.
+            for tc_delta in delta.get("tool_calls") or []:
+                if not isinstance(tc_delta, dict):
+                    continue
+                if not tool_seen_emitted:
+                    yield "tool_seen", None
+                    tool_seen_emitted = True
+                idx = int(tc_delta.get("index") or 0)
+                if idx not in tc_acc:
+                    tc_acc[idx] = {"id": "", "name": "", "args": []}
+                entry = tc_acc[idx]
+                entry["id"] = entry["id"] or str(tc_delta.get("id") or "")
+                fn = tc_delta.get("function") or {}
+                if not isinstance(fn, dict):
+                    continue
+                entry["name"] = entry["name"] or str(fn.get("name") or "")
+                args_piece = fn.get("arguments") or ""
+                if args_piece:
+                    entry["args"].append(str(args_piece))
+
+    except Exception:
+        if not text_chunks and not tc_acc:
+            # Nothing received — clean fallback to the blocking path.
+            error_before_data = True
+
+    if error_before_data:
+        reply = complete_with_tools(messages, brain, model, tools)
+        yield "done", _streamed_reply_from(reply)
+        return
+
+    # Reconstruct the full assistant message in the shape the echo-back needs.
+    full_text = "".join(text_chunks)
+    raw_tool_calls = [
+        {
+            "id": str(v["id"]),
+            "type": "function",
+            "function": {
+                "name": str(v["name"]),
+                "arguments": "".join(v["args"]),
+            },
+        }
+        for _, v in sorted(tc_acc.items())
+    ]
+    raw_message: dict = {
+        "role": "assistant",
+        # None when no text — matches what a non-streaming provider sends for a
+        # tool-only reply, so the echo-back is structurally identical.
+        "content": full_text if full_text else None,
+    }
+    if raw_tool_calls:
+        raw_message["tool_calls"] = raw_tool_calls
+
+    calls, broken = _parse_tool_calls(raw_message)
+    raw_sendable = _sendable(raw_message, broken)
+
+    yield "done", StreamedReply(
+        text=as_text(full_text),
+        tool_calls=calls,
+        raw=raw_sendable,
+        finish_reason=finish_reason,
     )
 
 
@@ -1386,6 +1615,134 @@ def complete_detailed(
     # continuations ran out and the caller should still say so.
     return Completion(
         text="".join(pieces), finish_reason=finish, tool_calls=calls
+    )
+
+
+def stream_complete_detailed(
+    messages: list[dict],
+    brain: BrainConfig,
+    model: str,
+    tools: list[dict] | None = None,
+    *,
+    on_token=None,
+) -> "Completion":
+    """Like ``complete_detailed`` but streams text tokens to ``on_token`` live.
+
+    Args:
+        on_token: called as ``on_token(chunk: str)`` for each text chunk as it
+            arrives. ``None`` degrades to the blocking ``complete_detailed``
+            path — so this is a drop-in replacement for all existing callers.
+
+    Returns the same ``Completion`` as ``complete_detailed``, preserving all
+    downstream logic (truncation detection, hand-off tool call handling, etc.)
+
+    Reasoning is *not* disabled here — this path is for chat, where the user
+    may benefit from the model reasoning. ``stream_with_tools`` is for the
+    agent and handles the agent-specific ``brain.agent_reasoning`` flag.
+    """
+    if on_token is None:
+        return complete_detailed(messages, brain, model, tools)
+
+    payload_extra: dict = {}
+    if tools:
+        payload_extra["tools"] = tools
+    payload_extra["stream"] = True
+
+    primary_leg = config_mod.primary_leg(brain)
+    api_key = config_mod.resolve_api_key(primary_leg.api_key_env)
+
+    if api_key is None and primary_leg.api_key_env:
+        # Key absent — fall back to blocking so the proper MissingApiKey surfaces.
+        return complete_detailed(messages, brain, model, tools)
+
+    url = f"{primary_leg.base_url}/chat/completions"
+    headers = {
+        "Accept": "text/event-stream",
+        "HTTP-Referer": "https://github.com/Navaneethp007/majordomo",
+        "X-Title": "Majordomo",
+    }
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    payload = {
+        "model": model,
+        "messages": messages,
+        "temperature": brain.temperature,
+        "max_tokens": limits.MAX_REPLY_TOKENS,
+        **payload_extra,
+    }
+
+    text_chunks: list[str] = []
+    tc_acc: dict[int, dict] = {}
+    finish_reason = ""
+
+    try:
+        for line in _stream_post(url, headers, payload, brain.timeout):
+            chunk = _parse_sse_chunk(line)
+            if chunk is None:
+                continue
+            choices = chunk.get("choices") or []
+            if not choices:
+                continue
+            choice = choices[0]
+            if not isinstance(choice, dict):
+                continue
+            finish_reason = str(choice.get("finish_reason") or "") or finish_reason
+            delta = choice.get("delta") or {}
+            if not isinstance(delta, dict):
+                continue
+
+            content = delta.get("content")
+            if isinstance(content, str) and content:
+                text_chunks.append(content)
+                on_token(content)
+
+            # Tool call chunks (hand-off tool).
+            for tc_delta in delta.get("tool_calls") or []:
+                if not isinstance(tc_delta, dict):
+                    continue
+                idx = int(tc_delta.get("index") or 0)
+                if idx not in tc_acc:
+                    tc_acc[idx] = {"id": "", "name": "", "args": []}
+                entry = tc_acc[idx]
+                entry["id"] = entry["id"] or str(tc_delta.get("id") or "")
+                fn = tc_delta.get("function") or {}
+                if not isinstance(fn, dict):
+                    continue
+                entry["name"] = entry["name"] or str(fn.get("name") or "")
+                args_piece = fn.get("arguments") or ""
+                if args_piece:
+                    entry["args"].append(str(args_piece))
+
+    except Exception:
+        if not text_chunks and not tc_acc:
+            # Nothing received — clean fallback to blocking.
+            return complete_detailed(messages, brain, model, tools)
+        # Partial data — reconstruct from what arrived.
+
+    # Reconstruct a Completion compatible with what complete_detailed returns.
+    full_text = "".join(text_chunks)
+    raw_tool_calls = [
+        {
+            "id": str(v["id"]),
+            "type": "function",
+            "function": {
+                "name": str(v["name"]),
+                "arguments": "".join(v["args"]),
+            },
+        }
+        for _, v in sorted(tc_acc.items())
+    ]
+    raw_message: dict = {"role": "assistant", "content": full_text if full_text else None}
+    if raw_tool_calls:
+        raw_message["tool_calls"] = raw_tool_calls
+
+    calls, _broken = _parse_tool_calls(raw_message)
+
+    return Completion(
+        text=as_text(full_text),
+        finish_reason=finish_reason,
+        tool_calls=tuple(calls),
     )
 
 

@@ -1109,7 +1109,7 @@ def run(
     exception that discards the trail.
     """
     from majordomo import prompts
-    from majordomo.llm import LLMError, complete_with_tools
+    from majordomo.llm import LLMError, complete_with_tools, stream_with_tools
 
     project = Path(root).resolve()
     #: The task's own numbered steps, or ``[]`` if it did not spell any out.
@@ -1380,48 +1380,72 @@ def run(
         # the ones that return early.
         outcome.turns_used = turn + 1
 
+        # Stream the model's reply. Text tokens that arrive before any tool call
+        # are narration — buffered until "tool_seen" confirms they are not the
+        # final answer, then flushed. Text that arrives with no tool calls is
+        # the final answer and is *not* flushed here; the normal agent_report
+        # path displays it so markdown rendering and salvage logic still work.
+        reply = None
+        text_buffer: list[str] = []
+        narration_started = False
+
         try:
-            reply = complete_with_tools(messages, config.brain, model, schemas)
+            for _event, _payload in stream_with_tools(
+                messages, config.brain, model, schemas
+            ):
+                if _event == "token":
+                    if narration_started:
+                        write(_payload, end="", flush=True)
+                    else:
+                        text_buffer.append(_payload)
+                elif _event == "tool_seen":
+                    # First tool-call chunk: buffered text is narration, flush it.
+                    if text_buffer:
+                        write("".join(text_buffer), end="", flush=True)
+                        text_buffer.clear()
+                    narration_started = True
+                else:  # "done"
+                    reply = _payload
+                    # Defensive: if tool calls arrived but tool_seen wasn't
+                    # emitted yet (shouldn't happen), flush the buffer now.
+                    if reply.tool_calls and not narration_started and text_buffer:
+                        write("".join(text_buffer), end="", flush=True)
+                        text_buffer.clear()
+                        narration_started = True
         except KeyboardInterrupt:
-            # Ctrl+C while the model is thinking. Nothing is half-done -- no
-            # tool call has been made and `messages` is exactly as the last
-            # completed step left it -- so this is the cheapest possible place
-            # to stop, and the trail is already complete.
+            # Ctrl+C while streaming. Nothing is half-done — no tool call has
+            # been made and `messages` is exactly as the last completed step
+            # left it — so this is the cheapest possible place to stop.
+            if narration_started:
+                write("")  # close the partial narration line
             outcome.stopped_because = STOPPED_BY_HAND
             return _finish(outcome, messages, notes)
         except LLMError as exc:
+            if narration_started:
+                write("")
             outcome.stopped_because = f"the model call failed: {exc.headline}"
-            # `exc.headline` is a field the raising site set, not
-            # `str(exc).split("\n")[0]`. The difference matters: a headline that
-            # is parsed back out of the message is a second encoding of where
-            # the split is, and it silently returns the whole thing the moment a
-            # message is composed in some new way.
             detail = str(exc)
             outcome.stopped_detail = detail if detail != exc.headline else ""
             return _finish(outcome, messages, notes)
 
+        # Narration was shown live; add a trailing newline so tool-call
+        # announcements ("  · read file.py") start on their own line.
+        if narration_started:
+            write("")
+
+        # Fallback path: when streaming fell back to complete_with_tools (no
+        # API key in env, or connection error before first token), narration
+        # arrives in reply.text rather than as token events. Show it now,
+        # mirroring what the original non-streaming code did.
+        if not narration_started and reply.tool_calls and reply.text.strip():
+            write(reply.text.strip())
+
         if not reply.tool_calls:
+            # Final answer — not streamed. text_buffer holds the raw tokens but
+            # we set outcome.answer from the full reply text so agent_report and
+            # the display logic downstream work unchanged.
             outcome.answer = reply.text.strip()
             if not outcome.answer:
-                # What you saw twice in one SoundScape session: nine tool calls,
-                # then `markers.NO_SUMMARY` and a dump of
-                # babel.config.js. The work had happened; the model just never
-                # wrote it up, and nothing said so.
-                #
-                # The cause is the reply budget, and reasoning shares it. On a
-                # trivial task this model spent 206 of 347 completion tokens
-                # thinking — so with enough context to deliberate over, the
-                # whole allowance can go before a word of the answer is written.
-                #
-                # The reasoning text is *not* shown instead. It is the model
-                # muttering to itself — "Let me analyze what this does:" and
-                # then trailing off — and presenting that as a report would make
-                # an unfinished thought look like a deliberate answer.
-                # "Budget" was the first wording and it was read as money: the
-                # first person to see it asked whether their daily limit was
-                # gone. It is not — this is the per-reply length cap, it resets
-                # on the next request, and nothing has been used up. So the
-                # sentence says what to do instead of naming a limit.
                 outcome.stopped_because = (
                     "the model ran out of reply length before writing a summary"
                     " - nothing is used up, just ask it to carry on"
@@ -1429,19 +1453,12 @@ def run(
                     else "the model returned an empty answer - try again"
                 )
             elif reply.truncated:
-                # A partial answer is still the answer, so it is kept — but a
-                # severed one must not read as a finished one.
                 outcome.stopped_because = (
                     "the answer was cut off at the reply length limit"
                     " - ask for the rest"
                 )
                 outcome.answer_cut_off = True
             return _finish(outcome, messages, notes)
-
-        # Any prose alongside tool calls is the model narrating its plan. Worth
-        # showing — it is the only window into why it is doing what it does.
-        if reply.text.strip():
-            write(reply.text.strip())
 
         messages.append(reply.raw)
 
