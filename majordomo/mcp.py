@@ -239,16 +239,20 @@ class StdioMCPClient(MCPClient):
         try:
             tag, value = result_q.get(timeout=self._READ_TIMEOUT)
         except queue.Empty:
+            # The reader thread is still alive and will consume the late response,
+            # corrupting the next request/response pair. Kill the process so the
+            # thread's read fails and dies, then mark this client as permanently dead.
+            self._kill()
             raise TimeoutError(
                 f"MCP {self.server_name}: no response within {self._READ_TIMEOUT:.0f}s"
+                " — connection closed"
             )
         if tag == "err":
             raise RuntimeError(
                 f"MCP {self.server_name}: read from process failed: {value}"
             )
-        # `value` is `str` here (tag == "ok" branch), but mypy cannot narrow
-        # through the queue — the Union includes the Exception from the error branch.
-        return value  # type: ignore[return-value]
+        assert isinstance(value, str)  # narrowed: tag == "ok" branch
+        return value
 
     def _send(self, payload: dict) -> dict:
         # Lock so concurrent callers (auto-approved parallel reads) cannot
@@ -297,15 +301,27 @@ class StdioMCPClient(MCPClient):
             except OSError:
                 pass
 
-    def close(self) -> None:
-        """Terminate the server process. Best-effort."""
+    def _kill(self) -> None:
+        """Hard-kill the subprocess immediately. Used after a read timeout so the
+        lingering reader thread cannot consume a future request's response."""
         if self._proc and self._proc.poll() is None:
             try:
-                self._proc.terminate()
-                self._proc.wait(timeout=5)
+                self._proc.kill()
+            except OSError:
+                pass
+        self._proc = None  # mark dead; subsequent _send calls will raise immediately
+
+    def close(self) -> None:
+        """Terminate the server process. Best-effort."""
+        proc = self._proc
+        self._proc = None
+        if proc and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=5)
             except (OSError, subprocess.TimeoutExpired):
                 try:
-                    self._proc.kill()
+                    proc.kill()
                 except OSError:
                     pass
 
@@ -439,19 +455,20 @@ def connect_all(config) -> dict[str, MCPClient]:
                 f"warning: MCP server {name!r} failed to connect: {exc}",
                 file=sys.stderr,
             )
-
-    # Register atexit cleanup for stdio clients so their processes are not
-    # orphaned when the agent run ends normally. Best-effort: atexit handlers
-    # do not run on SIGKILL, but they cover the common exit paths.
-    if clients:
-        import atexit
-
-        stdio_clients = [c for c in clients.values() if isinstance(c, StdioMCPClient)]
-        if stdio_clients:
-            def _cleanup() -> None:
-                for c in stdio_clients:
-                    c.close()
-
-            atexit.register(_cleanup)
+            # Close any stdio client that was started but failed initialization
+            # so its subprocess does not become an orphan.
+            if isinstance(client, StdioMCPClient):
+                client.close()
 
     return clients
+
+
+def close_all(clients: dict) -> None:
+    """Terminate all stdio MCP clients in ``clients``. Call at the end of an
+    agent run so server processes are cleaned up per-run rather than at exit.
+
+    HTTP clients have no persistent state and need no cleanup.
+    """
+    for client in clients.values():
+        if isinstance(client, StdioMCPClient):
+            client.close()

@@ -1190,11 +1190,14 @@ def run(
     # Connect MCP servers now that `handlers` exists. MCP tools are added to both
     # `schemas` (so the model knows about them) and `handlers` (so _run_one can
     # call them). Failed servers are warned about by connect_all and skipped here.
+    # Clients are stored so they can be closed at run end rather than at process
+    # exit (atexit is too coarse when the user runs many consecutive tasks).
+    _mcp_clients: dict = {}
     if config.mcp.servers:
         from majordomo import mcp as mcp_mod
 
-        mcp_clients = mcp_mod.connect_all(config)
-        for server_name, mcp_client in mcp_clients.items():
+        _mcp_clients = mcp_mod.connect_all(config)
+        for server_name, mcp_client in _mcp_clients.items():
             try:
                 mcp_tool_defs = mcp_client.list_tools()
             except Exception as exc:
@@ -1352,6 +1355,14 @@ def run(
     ) or MAX_TURNS
     outcome.steps_allowed = steps_allowed
 
+    # Local wrapper so MCP clients are closed on every exit path without
+    # indenting the entire loop body.
+    def _finish_run(outcome: Outcome, msgs: list[dict], nts: str) -> Outcome:
+        if _mcp_clients:
+            from majordomo import mcp as _mcp_mod
+            _mcp_mod.close_all(_mcp_clients)
+        return _finish(outcome, msgs, nts)
+
     for turn in range(steps_allowed):
         # Before the call, not after: the point is to make *this* request
         # smaller. Measured against size rather than step count, because one
@@ -1441,19 +1452,37 @@ def run(
             if narration_started:
                 write("")  # close the partial narration line
             outcome.stopped_because = STOPPED_BY_HAND
-            return _finish(outcome, messages, notes)
+            return _finish_run(outcome, messages, notes)
         except LLMError as exc:
             if narration_started:
                 write("")
             outcome.stopped_because = f"the model call failed: {exc.headline}"
             detail = str(exc)
             outcome.stopped_detail = detail if detail != exc.headline else ""
-            return _finish(outcome, messages, notes)
+            return _finish_run(outcome, messages, notes)
 
         # Narration was shown live; add a trailing newline so tool-call
         # announcements ("  · read file.py") start on their own line.
         if narration_started:
             write("")
+
+        # Guard against a stream that completed without yielding "done".
+        # This should not happen with a correct stream_with_tools, but mypy
+        # requires the narrowing and a defensive check is cheap.
+        if reply is None:
+            outcome.stopped_because = "the model returned no reply — try again"
+            return _finish_run(outcome, messages, notes)
+
+        # An interrupted stream: the SSE connection was cut before [DONE].
+        # Partial tool calls were already discarded in stream_with_tools.
+        # Partial text is not useful enough to surface as an answer.
+        if reply.finish_reason == "interrupted":
+            if narration_started:
+                write("")
+            outcome.stopped_because = (
+                "the stream was cut short — nothing is used up, try again"
+            )
+            return _finish_run(outcome, messages, notes)
 
         # Fallback path: when streaming fell back to complete_with_tools (no
         # API key in env, or connection error before first token), narration
@@ -1480,7 +1509,7 @@ def run(
                     " - ask for the rest"
                 )
                 outcome.answer_cut_off = True
-            return _finish(outcome, messages, notes)
+            return _finish_run(outcome, messages, notes)
 
         messages.append(reply.raw)
 
@@ -1538,7 +1567,7 @@ def run(
                 unrun = [call_list[j] for j in range(len(call_list)) if j not in steps_by_index]
                 _close_unrun(messages, unrun)
                 outcome.stopped_because = STOPPED_BY_HAND
-                return _finish(outcome, messages, notes)
+                return _finish_run(outcome, messages, notes)
             steps_by_index[i] = step
 
         # Apply results in original order.
@@ -1593,13 +1622,13 @@ def run(
                     count=stuck,
                     subject=tools.describe_call(step.name, step.arguments),
                 )
-                return _finish(outcome, messages, notes)
+                return _finish_run(outcome, messages, notes)
 
     outcome.stopped_because = (
         f"reached the {steps_allowed}-step limit without finishing — the "
         f"task may be too large, or it may be going in circles"
     )
-    return _finish(outcome, messages, notes)
+    return _finish_run(outcome, messages, notes)
 
 
 #: Appended when a call returns exactly what the same call returned before.

@@ -1117,6 +1117,14 @@ def stream_with_tools(
             # Mark the finish reason so callers know the stream was cut short.
             finish_reason = "interrupted"
 
+    # Premature EOF: the connection closed without sending [DONE] and without
+    # raising an exception. The for-loop exits normally, leaving finish_reason=""
+    # and potentially partial tool calls accumulated. Treat this like an interrupted
+    # stream so partial tool-call JSON blobs cannot proceed to execution.
+    if not error_before_data and finish_reason == "" and tc_acc:
+        tc_acc.clear()
+        finish_reason = "interrupted"
+
     if error_before_data:
         reply = complete_with_tools(messages, brain, model, tools)
         yield "done", _streamed_reply_from(reply)
@@ -1726,7 +1734,14 @@ def stream_complete_detailed(
         if not text_chunks and not tc_acc:
             # Nothing received — clean fallback to blocking.
             return complete_detailed(messages, brain, model, tools)
-        # Partial data — reconstruct from what arrived.
+        # Partial data — discard partial tool calls, same as stream_with_tools.
+        if tc_acc:
+            tc_acc.clear()
+
+    # Premature EOF: connection closed without [DONE], no exception raised.
+    # Clear partial tool calls so incomplete argument blobs don't proceed.
+    if finish_reason == "" and tc_acc:
+        tc_acc.clear()
 
     # Reconstruct a Completion compatible with what complete_detailed returns.
     full_text = "".join(text_chunks)
