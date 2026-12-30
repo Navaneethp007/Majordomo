@@ -1125,7 +1125,27 @@ def run(
     # rather than between two steps of a task the user is watching. The value is
     # read again on every step; by then it is a dict hit.
     limits.agent_threshold(config)
-    schemas = tools.schemas()
+    schemas = list(tools.schemas())  # copy so MCP extensions don't mutate the constant
+    # Connect MCP servers and merge their tools into schemas + handlers.
+    # Failed servers are warned about by connect_all and silently skipped here.
+    if config.mcp.servers:
+        from majordomo import mcp as mcp_mod
+
+        mcp_clients = mcp_mod.connect_all(config)
+        for server_name, mcp_client in mcp_clients.items():
+            try:
+                mcp_tool_defs = mcp_client.list_tools()
+            except Exception as exc:
+                import sys
+                print(f"warning: MCP {server_name!r}: {exc}", file=sys.stderr)
+                continue
+            for mcp_tool_def in mcp_tool_defs:
+                full_name = f"{server_name}/{mcp_tool_def.name}"
+                schemas.append(mcp_mod.to_openai_schema(full_name, mcp_tool_def))
+                handlers[full_name] = mcp_mod.make_handler(
+                    mcp_client, mcp_tool_def.name, list(config.mcp.auto_approve)
+                )
+
     # One user message, not two. Two consecutive `user` turns is a shape the
     # OpenAI API tolerates and several local chat templates reject outright —
     # and `base_url` is a config value, so a local server is a supported target.
@@ -2334,7 +2354,12 @@ def _needs_gate(call, handlers: dict) -> bool:
     """
     tool = tools.TOOLS.get(call.name)
     if tool is None:
-        return True  # unknown → gate conservatively
+        # MCP or unknown tool. Check whether the handler declared itself free
+        # (via mcp.auto_approve); otherwise gate conservatively.
+        handler = handlers.get(call.name)
+        if getattr(handler, "mcp_free", False):
+            return False
+        return True
     if not tool.needs_confirmation:
         return False
     return tool.requires_approval(call.arguments)

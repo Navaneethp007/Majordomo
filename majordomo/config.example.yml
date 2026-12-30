@@ -433,3 +433,35 @@ router:
   # to the fuser. Drop it to something small to watch that path fire:
   #   mj brief --no-speak --explain      # routing should read `escalated`
   size_threshold_tokens: 50000
+
+# ---------------------------------------------------------------------------
+# mcp — external tool servers for the agent
+# ---------------------------------------------------------------------------
+#
+# MCP (Model Context Protocol) servers expose tools via JSON-RPC 2.0. The agent
+# discovers their tool lists at startup and routes calls to them. The gate model
+# is unchanged — all MCP tools require confirmation by default.
+#
+# Two transports:
+#
+#   stdio  spawn a local process, exchange JSON-RPC over stdin/stdout
+#   http   POST JSON-RPC to a URL (server must already be running)
+#
+# Examples:
+#
+# mcp:
+#   servers:
+#     - name: filesystem
+#       transport: stdio
+#       command: ["npx", "-y", "@modelcontextprotocol/server-filesystem", "C:/projects"]
+#
+#     - name: custom-api
+#       transport: http
+#       url: http://localhost:9000/mcp
+#       api_key_env: CUSTOM_MCP_KEY     # optional; empty means no auth header
+#
+#   # Tools listed here run without asking — treat them as free reads.
+#   # Use the namespaced form: "server_name/tool_name"
+#   auto_approve:
+#     - filesystem/read_file
+#     - filesystem/list_directory

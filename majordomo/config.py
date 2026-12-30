@@ -722,6 +722,34 @@ class ScaffoldConfig:
 
 
 @dataclass(frozen=True)
+class MCPServerConfig:
+    """One entry under ``mcp.servers`` in the config file.
+
+    ``transport`` is ``"stdio"`` (spawn a process) or ``"http"`` (POST requests).
+    ``command`` is used for stdio; ``url`` and ``api_key_env`` for http.
+    """
+
+    name: str
+    transport: str = "stdio"
+    command: tuple = ()   # sequence of strings; tuple because frozen
+    url: str = ""
+    api_key_env: str = ""
+
+
+@dataclass(frozen=True)
+class MCPConfig:
+    """The ``mcp:`` top-level section.
+
+    ``servers`` lists external tool servers to connect at agent startup.
+    ``auto_approve`` lists ``server/tool`` names that run without asking —
+    treat these the same as native free reads.
+    """
+
+    servers: tuple = ()        # tuple[MCPServerConfig, ...]
+    auto_approve: tuple = ()   # tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class Config:
     brain: BrainConfig
     voice: VoiceConfig
@@ -730,6 +758,7 @@ class Config:
     # Defaulted so a Config built before these existed still constructs.
     memory: MemoryConfig = MemoryConfig()
     scaffold: ScaffoldConfig = ScaffoldConfig()
+    mcp: MCPConfig = MCPConfig()
 
 
 # ---------------------------------------------------------------------------
@@ -1391,6 +1420,32 @@ def _keep_fallback_together(file_data: dict) -> dict:
     return merged
 
 
+def _build_mcp(raw: dict) -> MCPConfig:
+    """Build an ``MCPConfig`` from the ``mcp:`` section of a config file.
+
+    Unknown keys are ignored; missing keys fall back to empty / sensible
+    defaults so an ``mcp:`` block with only ``servers:`` still loads.
+    """
+    servers_raw = raw.get("servers") or []
+    servers = []
+    for s in servers_raw:
+        if not isinstance(s, dict):
+            continue
+        cmd_raw = s.get("command") or []
+        servers.append(
+            MCPServerConfig(
+                name=str(s.get("name", "")),
+                transport=str(s.get("transport", "stdio")),
+                command=tuple(str(c) for c in cmd_raw),
+                url=str(s.get("url", "")),
+                api_key_env=str(s.get("api_key_env", "")),
+            )
+        )
+    auto_approve_raw = raw.get("auto_approve") or []
+    auto_approve = tuple(str(x) for x in auto_approve_raw if isinstance(x, str))
+    return MCPConfig(servers=tuple(servers), auto_approve=auto_approve)
+
+
 def build(data: dict[str, Any]) -> Config:
     """Build a Config from a fully-merged dict.
 
@@ -1563,4 +1618,5 @@ def build(data: dict[str, Any]) -> Config:
                 Path(str(scaffold.get("root", d_scaffold["root"]))).expanduser()
             ),
         ),
+        mcp=_build_mcp(data.get("mcp") or {}),
     )
