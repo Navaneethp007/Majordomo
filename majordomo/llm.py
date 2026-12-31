@@ -1119,10 +1119,14 @@ def stream_with_tools(
 
     # Premature EOF: the connection closed without sending [DONE] and without
     # raising an exception. The for-loop exits normally, leaving finish_reason=""
-    # and potentially partial tool calls accumulated. Treat this like an interrupted
-    # stream so partial tool-call JSON blobs cannot proceed to execution.
-    if not error_before_data and finish_reason == "" and tc_acc:
-        tc_acc.clear()
+    # regardless of whether tool calls or only text was accumulated. Mark it
+    # interrupted so the agent stops rather than treats partial output as a
+    # complete reply. Partial tool-call JSON blobs are also cleared.
+    if not error_before_data and finish_reason == "":
+        if tc_acc:
+            tc_acc.clear()
+        # Text-only streams are also affected: a reply with no finish_reason
+        # was cut short and must not be treated as a successful completion.
         finish_reason = "interrupted"
 
     if error_before_data:
@@ -1734,14 +1738,18 @@ def stream_complete_detailed(
         if not text_chunks and not tc_acc:
             # Nothing received — clean fallback to blocking.
             return complete_detailed(messages, brain, model, tools)
-        # Partial data — discard partial tool calls, same as stream_with_tools.
+        # Partial data — discard partial tool calls and mark interrupted, same
+        # as stream_with_tools does in its exception branch.
         if tc_acc:
             tc_acc.clear()
+        finish_reason = "interrupted"
 
     # Premature EOF: connection closed without [DONE], no exception raised.
-    # Clear partial tool calls so incomplete argument blobs don't proceed.
-    if finish_reason == "" and tc_acc:
-        tc_acc.clear()
+    # Applies to text-only streams too — finish_reason="" means cut short.
+    if finish_reason == "":
+        if tc_acc:
+            tc_acc.clear()
+        finish_reason = "interrupted"
 
     # Reconstruct a Completion compatible with what complete_detailed returns.
     full_text = "".join(text_chunks)

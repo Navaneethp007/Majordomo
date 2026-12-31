@@ -420,6 +420,13 @@ def connect_all(config) -> dict[str, MCPClient]:
 
     for server_cfg in config.mcp.servers:
         name = server_cfg.name or server_cfg.transport
+        # Initialised to None so the except block below can safely call
+        # client.close() without risk of UnboundLocalError (construction
+        # failure) or accidentally closing the previous iteration's healthy
+        # client (which is already in `clients` and should not be touched).
+        # Using Optional[MCPClient] avoids a re-def annotation conflict with the
+        # narrowed assignments in the branches below.
+        client: "MCPClient | None" = None
         try:
             if server_cfg.transport == "stdio":
                 if not server_cfg.command:
@@ -428,7 +435,7 @@ def connect_all(config) -> dict[str, MCPClient]:
                         file=sys.stderr,
                     )
                     continue
-                client: MCPClient = StdioMCPClient(name, server_cfg.command)
+                client = StdioMCPClient(name, server_cfg.command)
             elif server_cfg.transport == "http":
                 if not server_cfg.url:
                     print(
@@ -446,7 +453,9 @@ def connect_all(config) -> dict[str, MCPClient]:
                 )
                 continue
 
-            # Handshake. If this fails the server is unusable.
+            # Handshake. If this fails the server is unusable. At this point
+            # `client` is always set (the else/continue branches exit above).
+            assert client is not None
             client.initialize()
             clients[name] = client
 
@@ -456,9 +465,11 @@ def connect_all(config) -> dict[str, MCPClient]:
                 file=sys.stderr,
             )
             # Close any stdio client that was started but failed initialization
-            # so its subprocess does not become an orphan.
+            # so its subprocess does not become an orphan. `client` is None when
+            # construction itself raised (e.g. the command was not found).
             if isinstance(client, StdioMCPClient):
                 client.close()
+            client = None  # prevent any accidental reuse across iterations
 
     return clients
 

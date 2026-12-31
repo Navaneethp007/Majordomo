@@ -1355,10 +1355,15 @@ def run(
     ) or MAX_TURNS
     outcome.steps_allowed = steps_allowed
 
-    # Local wrapper so MCP clients are closed on every exit path without
-    # indenting the entire loop body.
+    # Local wrapper so MCP clients are closed on every explicit exit path.
+    # Idempotent: the flag prevents double-cleanup when a finally block also
+    # fires (e.g. after MissingApiKey or KeyboardInterrupt escapes the loop).
+    _mcp_cleaned = False
+
     def _finish_run(outcome: Outcome, msgs: list[dict], nts: str) -> Outcome:
-        if _mcp_clients:
+        nonlocal _mcp_cleaned
+        if _mcp_clients and not _mcp_cleaned:
+            _mcp_cleaned = True
             from majordomo import mcp as _mcp_mod
             _mcp_mod.close_all(_mcp_clients)
         return _finish(outcome, msgs, nts)
@@ -1460,6 +1465,17 @@ def run(
             detail = str(exc)
             outcome.stopped_detail = detail if detail != exc.headline else ""
             return _finish_run(outcome, messages, notes)
+        except BaseException:
+            # MissingApiKey and any other unexpected exception — clean up MCP
+            # clients before the exception propagates to the caller (cli.cmd_do
+            # handles MissingApiKey; nothing else should normally escape here).
+            if narration_started:
+                write("")
+            if _mcp_clients and not _mcp_cleaned:
+                _mcp_cleaned = True
+                from majordomo import mcp as _mcp_mod
+                _mcp_mod.close_all(_mcp_clients)
+            raise
 
         # Narration was shown live; add a trailing newline so tool-call
         # announcements ("  · read file.py") start on their own line.
@@ -1530,7 +1546,17 @@ def run(
         # Run free reads concurrently.
         if free_indices:
             free_calls = [call_list[i] for i in free_indices]
-            parallel_results = _run_parallel(free_calls, project, write, handlers, earlier_snapshot)
+            try:
+                parallel_results = _run_parallel(
+                    free_calls, project, write, handlers, earlier_snapshot
+                )
+            except KeyboardInterrupt:
+                # Ctrl+C while waiting for concurrent reads. Nothing has been
+                # written — free reads are side-effect-free — so this is a
+                # clean stopping point.
+                _close_unrun(messages, call_list)
+                outcome.stopped_because = STOPPED_BY_HAND
+                return _finish_run(outcome, messages, notes)
             for i, step in zip(free_indices, parallel_results):
                 steps_by_index[i] = step
 
