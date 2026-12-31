@@ -288,11 +288,23 @@ RETRYABLE_STATUS = frozenset({408, 409, 425, 429, 500, 502, 503, 504, 529})
 _client: httpx.Client | None = None
 
 
+def _ssl_verify() -> bool:
+    """Whether to verify TLS certificates on outbound requests.
+
+    ``MJ_SSL_VERIFY=0`` (or ``false``) disables verification — useful on
+    corporate networks that intercept HTTPS with a self-signed CA.  Any other
+    value (or the variable being absent) leaves verification on, which is the
+    correct default everywhere else.
+    """
+    raw = os.environ.get("MJ_SSL_VERIFY", "").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
 def _post(url: str, headers: dict, json: dict, timeout: float) -> httpx.Response:
     """POST through the shared client. The seam tests patch."""
     global _client
     if _client is None:
-        _client = httpx.Client(follow_redirects=True)
+        _client = httpx.Client(follow_redirects=True, verify=_ssl_verify())
     return _client.post(url, headers=headers, json=json, timeout=timeout)
 
 
@@ -305,7 +317,7 @@ def _stream_post(url: str, headers: dict, payload: dict, timeout: float):
     """
     global _client
     if _client is None:
-        _client = httpx.Client(follow_redirects=True)
+        _client = httpx.Client(follow_redirects=True, verify=_ssl_verify())
     with _client.stream("POST", url, headers=headers, json=payload, timeout=timeout) as response:
         response.raise_for_status()
         for line in response.iter_lines():
@@ -942,6 +954,23 @@ def _finished_reply(
     return {**raw, "message": {**final, "content": "".join(pieces)}}
 
 
+def _supports_reasoning_param(brain: BrainConfig) -> bool:
+    """Does this endpoint understand ``reasoning: {enabled: false}``?
+
+    OpenRouter and NVIDIA's own endpoint accept this OpenRouter extension to
+    suppress thinking tokens. LiteLLM proxies, Ollama, llama-server, and most
+    other OpenAI-compatible endpoints reject the field outright. Sending it to
+    them causes a 400 — "extra inputs are not permitted" from Anthropic via
+    LiteLLM being the most common example.
+
+    ``False`` is the safe default for any provider not explicitly listed; the
+    worst-case outcome is that a reasoning model thinks before answering, which
+    wastes tokens but does not break the request.
+    """
+    url = brain.base_url.lower()
+    return "openrouter.ai" in url or "integrate.api.nvidia.com" in url
+
+
 def complete_with_tools(
     messages: list[dict],
     brain: BrainConfig,
@@ -954,7 +983,7 @@ def complete_with_tools(
     busy pool whether or not tools are in the request.
     """
     payload_extra: dict = {"tools": tools} if tools else {}
-    if not brain.agent_reasoning:
+    if not brain.agent_reasoning and _supports_reasoning_param(brain):
         # Measured, not preferred. At a 600-token budget this model spent 717
         # tokens reasoning and wrote **zero** characters of answer — and
         # `reasoning: {effort: "low"}` and `reasoning: {max_tokens: 100}` were
@@ -969,6 +998,10 @@ def complete_with_tools(
         # `enabled: false` rather than `exclude: true` — exclude hides the text
         # but still spends the tokens on producing it, which is the half of the
         # problem that matters here.
+        #
+        # Only sent to providers that accept this OpenRouter-style extension.
+        # LiteLLM and other proxies reject it; the default for most providers
+        # is no reasoning, so skipping it is harmless.
         payload_extra["reasoning"] = {"enabled": False}
 
     # The agent's own fallback, not the one the other four roles share.
@@ -1023,7 +1056,7 @@ def stream_with_tools(
     payload_extra: dict = {"stream": True}
     if tools:
         payload_extra["tools"] = tools
-    if not brain.agent_reasoning:
+    if not brain.agent_reasoning and _supports_reasoning_param(brain):
         payload_extra["reasoning"] = {"enabled": False}
 
     primary_leg = config_mod.primary_leg(brain)
